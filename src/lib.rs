@@ -214,6 +214,42 @@ pub mod validation;
 #[doc(hidden)]
 pub mod plan;
 
+/// What a generated validation module refers to. Not a public API: its
+/// contents follow the crate version, and a generated module checks that it
+/// was written by the same build ([`plan::abi::abi_check`]).
+#[cfg(feature = "plan")]
+#[doc(hidden)]
+pub mod __plan {
+    pub use crate::plan::abi::abi_check;
+    pub use crate::plan::model::{
+        Alphabet, AttrUse, Bound, Bounds, CheckKind, CheckPlan, ChildPlan, Content, Lex, NameEntry,
+        PatternStep, PatternTable, PlanRef, Root, Span, StatePlan, Transition, TypePlan,
+        UniquePlan, Ws,
+    };
+}
+
+/// Declares the validation module a build script generated for a schema:
+/// `include_validator!(pub invoice)` is `pub mod invoice`, its contents read
+/// from `$OUT_DIR/invoice.rs`, which `codegen::Configuration` with
+/// `.module("invoice")` wrote (feature `codegen` of the build dependency).
+/// Attributes and doc comments before the visibility go to the module.
+///
+/// The build dependency and the dependency must be the same version of this
+/// crate: a module written by another version does not compile, with a
+/// message that says so.
+#[cfg(feature = "plan")]
+#[macro_export]
+macro_rules! include_validator {
+    ($(#[$attr:meta])* $vis:vis $name:ident) => {
+        $(#[$attr])*
+        $vis mod $name {
+            #[allow(unused_imports)]
+            use $crate::__plan as __xsd_plan;
+            include!(concat!(env!("OUT_DIR"), "/", stringify!($name), ".rs"));
+        }
+    };
+}
+
 // Re-export primary types
 pub use error::{FacetError, FacetResult, SchemaError, SchemaLimit, SchemaResult};
 pub use ids::*;

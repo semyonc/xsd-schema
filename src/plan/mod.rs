@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod abi;
 mod interp;
 pub mod model;
 mod values;

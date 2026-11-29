@@ -21,4 +21,70 @@ fn main() {
         .emit_rerun_directives(true)
         .process()
         .expect("Failed to process LALRPOP grammar");
+
+    // With the `plan` feature: the fingerprint of the crate's sources that
+    // the version lock of generated validation tables compares, so that
+    // tables written by one copy of the crate are not read by another copy
+    // under the same version.
+    if std::env::var_os("CARGO_FEATURE_PLAN").is_some() {
+        plan_source_fingerprint();
+    }
+}
+
+/// A 64-bit FNV-1a hash of every source file under `src` and `assets` (Rust
+/// sources, grammars, embedded schemas), in the order of their paths
+/// relative to the crate root, each with its path: as
+/// `XSD_SCHEMA_PLAN_SOURCE`, in 16 hexadecimal digits.
+fn plan_source_fingerprint() {
+    use std::path::{Path, PathBuf};
+
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("rs" | "lalrpop" | "xsd")
+            ) {
+                out.push(path);
+            }
+        }
+    }
+
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for dir in ["src", "assets"] {
+        collect(&root.join(dir), &mut files);
+        println!("cargo:rerun-if-changed={dir}");
+    }
+    let mut keyed: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .filter_map(|p| {
+            let rel = p.strip_prefix(&root).ok()?;
+            let key: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            Some((key.join("/"), p))
+        })
+        .collect();
+    keyed.sort();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (key, path) in &keyed {
+        let content = std::fs::read(path).expect("read a source file");
+        eat(key.as_bytes());
+        eat(&[0]);
+        eat(&(content.len() as u64).to_le_bytes());
+        eat(&content);
+    }
+    println!("cargo:rustc-env=XSD_SCHEMA_PLAN_SOURCE={h:016x}");
 }
