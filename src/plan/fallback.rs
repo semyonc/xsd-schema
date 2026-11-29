@@ -436,24 +436,42 @@ impl Fallback {
         }
     }
 
-    /// The compiled set, compiled now if this is the first need of the
-    /// thread, unless another thread found that the documents do not
-    /// compile in this build. (Nothing inside runs the caller's code, so no
-    /// call reaches here again before the cell is set.)
+    /// This thread's set, compiled now if this is its first need, unless
+    /// the process already knows that the documents do not compile in this
+    /// build. (Nothing inside runs the caller's code, so no call of this
+    /// thread reaches here again before the cell is set; the process-wide
+    /// outcome is not touched here, so this may run inside its
+    /// initialization.)
+    fn compile_here(&self, module: &Module) -> &Result<Compiled, SchemaUnavailable> {
+        self.compiled.get_or_init(|| match module.outcome.get() {
+            Some(Err(e)) => Err(e.clone()),
+            _ => Compiled::compile(&module.documents()),
+        })
+    }
+
+    /// This thread's set, for a document the dynamic validator must see; the
+    /// process-wide outcome is set from it if no thread has set it yet.
     fn compiled(&self, module: &Module) -> Result<&Compiled, SchemaUnavailable> {
-        self.compiled
+        let here = self.compile_here(module);
+        let _ = module
+            .outcome
+            .get_or_init(|| here.as_ref().map(|_| ()).map_err(Clone::clone));
+        here.as_ref().map_err(Clone::clone)
+    }
+
+    /// Whether the documents compile in this build, known once for the
+    /// process: the first thread to ask compiles its set (and keeps it), the
+    /// others wait for its answer and compile nothing.
+    fn outcome(&self, module: &Module) -> Result<(), SchemaUnavailable> {
+        module
+            .outcome
             .get_or_init(|| {
-                if let Some(Err(e)) = module.outcome.get() {
-                    return Err(e.clone());
-                }
-                let compiled = Compiled::compile(&module.documents());
-                let _ = module
-                    .outcome
-                    .set(compiled.as_ref().map(|_| ()).map_err(Clone::clone));
-                compiled
+                self.compile_here(module)
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(Clone::clone)
             })
-            .as_ref()
-            .map_err(Clone::clone)
+            .clone()
     }
 
     fn validate(&self, module: &Module, input: &[u8]) -> Result<(), ValidateError> {
@@ -469,14 +487,11 @@ impl Fallback {
             // generator is that build, and it compiled these documents from
             // memory before it wrote the module. Without `xsd11` the
             // documents are compiled by another engine, so the first such
-            // answer of the process waits for one thread to compile them.
-            if cfg!(feature = "xsd11") || matches!(module.outcome.get(), Some(Ok(()))) {
+            // answer of the process waits until one thread has compiled them.
+            if cfg!(feature = "xsd11") {
                 return Ok(());
             }
-            return self
-                .compiled(module)
-                .map(|_| ())
-                .map_err(ValidateError::Schema);
+            return self.outcome(module).map_err(ValidateError::Schema);
         }
         self.compiled(module)
             .map_err(ValidateError::Schema)?
@@ -809,6 +824,32 @@ mod tests {
         });
         assert!(f.validate(m, b"<r/>").is_err());
         assert!(f.compiled.get().is_some());
+    }
+
+    /// Without `xsd11`, threads that answer valid documents before the
+    /// process knows whether the documents compile wait for one of them to
+    /// compile its set: one compile, not one per thread. With `xsd11` none
+    /// compiles.
+    #[test]
+    fn valid_documents_compile_at_most_one_set_in_the_process() {
+        let m = module(SCHEMA, &[("main.xsd", SCHEMA)], false);
+        let valid = INPUTS[0].as_bytes();
+        let barrier = std::sync::Barrier::new(8);
+        let compiled = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let f = Fallback::new();
+                    barrier.wait();
+                    assert!(f.validate(m, valid).is_ok());
+                    if f.compiled.get().is_some() {
+                        compiled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let expected = if cfg!(feature = "xsd11") { 0 } else { 1 };
+        assert_eq!(compiled.into_inner(), expected);
     }
 
     #[test]
