@@ -588,10 +588,26 @@ pub fn resolve_all_references(schema_set: &mut SchemaSet) -> SchemaResult<Resolu
             stats.errors += 1;
         }
     }
-    for key in simple_type_keys {
+    for &key in &simple_type_keys {
         if let Err(e) = resolve_simple_type_references(schema_set, key, &mut stats) {
             errors.push(e);
             stats.errors += 1;
+        }
+    }
+    // A restriction of a list or union type has its base's variety, item
+    // type and member types, and so has a restriction of that restriction.
+    // The two runs above give them to a type whose base comes later in the
+    // arena, not to one whose base's base does: repeat the inheritance until
+    // nothing changes — one round per link of the longest chain that is
+    // written derived type first, and one round in all for a schema whose
+    // types follow their bases.
+    for _ in 0..schema_set.type_chain_bound() {
+        let mut changed = false;
+        for &key in &simple_type_keys {
+            changed |= inherit_simple_type_structure(schema_set, key);
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -1454,10 +1470,12 @@ fn resolve_simple_type_references(
             Some(TypeRefResult::QName(qname)) => Some(qname.clone()),
             _ => None,
         };
+        // One entry per member type, in order: the QName of a `memberTypes`
+        // entry, `None` for an inline `<xs:simpleType>` child.
         let member_qnames: Vec<_> = type_def
             .member_types
             .iter()
-            .filter_map(|tr| match tr {
+            .map(|tr| match tr {
                 TypeRefResult::QName(qname) => Some(qname.clone()),
                 _ => None,
             })
@@ -1537,13 +1555,26 @@ fn resolve_simple_type_references(
 
     // Resolve member type references (for union)
     // Per XSD spec, memberTypes attribute members come first, then inline simpleType children
-    let mut resolved_members = Vec::new();
-    for qname in &member_qnames {
-        let type_key = resolver.resolve_type_ref(qname, source.as_ref())?;
-        stats.types_resolved += 1;
-        resolved_members.push(type_key);
+    // Each member type is listed once, at its own position ({member type
+    // definitions}, Datatypes §4.1.2). An inline member was stored at that
+    // position when the inline types were assembled (the slots before it
+    // hold placeholders until now), and an earlier run of this function —
+    // simple types are resolved twice, `resolve_all_references` — left the
+    // whole list in place, so the list is rebuilt by position, not added
+    // to: a `memberTypes` entry listed again on each run would be a member
+    // twice, and a walk over nested unions would take time exponential in
+    // their depth.
+    let mut resolved_members = Vec::with_capacity(member_qnames.len());
+    for (idx, member) in member_qnames.iter().enumerate() {
+        match member {
+            Some(qname) => {
+                let type_key = resolver.resolve_type_ref(qname, source.as_ref())?;
+                stats.types_resolved += 1;
+                resolved_members.push(type_key);
+            }
+            None => resolved_members.extend(already_resolved_members.get(idx).copied()),
+        }
     }
-    resolved_members.extend(already_resolved_members);
 
     // For list and union types without an explicit base, the XSD spec defines the
     // {base type definition} to be anySimpleType (§4.1.2 / §3.16.2.2).
@@ -1574,45 +1605,72 @@ fn resolve_simple_type_references(
         type_def.deferred_item_type_error = deferred_item_error;
     }
 
-    // Inherit variety and structural properties from base type for restriction-derived types.
-    // Parser sets variety=Atomic for all restrictions, but restrictions of union/list types
-    // must inherit the base type's variety and member types / item type.
-    if let Some(TypeKey::Simple(base_sk)) = resolved_base {
-        let (base_variety, base_members, base_item, base_deferred_item) = {
-            if let Some(base_def) = schema_set.arenas.simple_types.get(base_sk) {
-                (
-                    base_def.variety,
-                    base_def.resolved_member_types.clone(),
-                    base_def.resolved_item_type,
-                    base_def.deferred_item_type_error.clone(),
-                )
-            } else {
-                (SimpleTypeVariety::Atomic, Vec::new(), None, None)
-            }
-        };
-        if let Some(type_def) = schema_set.arenas.entries_mut().simple_types.get_mut(key) {
-            if type_def.variety == SimpleTypeVariety::Atomic
-                && base_variety != SimpleTypeVariety::Atomic
-            {
-                type_def.variety = base_variety;
-            }
-            if base_variety == SimpleTypeVariety::Union && type_def.resolved_member_types.is_empty()
-            {
-                type_def.resolved_member_types = base_members;
-            }
-            if base_variety == SimpleTypeVariety::List && type_def.resolved_item_type.is_none() {
-                type_def.resolved_item_type = base_item;
-                // Propagate the base's deferred itemType miss so a derived
-                // list type doesn't silently fall through to "untyped" at
-                // validation time when the base's itemType was lazy-resolved.
-                if type_def.deferred_item_type_error.is_none() {
-                    type_def.deferred_item_type_error = base_deferred_item;
-                }
-            }
-        }
-    }
+    inherit_simple_type_structure(schema_set, key);
 
     Ok(())
+}
+
+/// Give a restriction of a list or union type the structure of its base: the
+/// variety, and with it the item type or the member types. The parser sets
+/// variety = atomic for every restriction; a restriction of a list or union
+/// type has its base's (Datatypes 1.1 §4.1.2, the {variety}, {item type
+/// definition} and {member type definitions} of a `<restriction>`: those of
+/// the {base type definition}). A type that names an item type or member
+/// types of its own (a `<list>`, a `<union>`) keeps them.
+///
+/// The base must have its own structure by then, so this is repeated over
+/// all types until nothing changes (`resolve_all_references`): a type may be
+/// defined before its base, and its base before that one's. What a type has
+/// from an earlier look at its base is replaced, never kept as it is. Returns
+/// whether the type changed.
+fn inherit_simple_type_structure(schema_set: &mut SchemaSet, key: SimpleTypeKey) -> bool {
+    let Some(type_def) = schema_set.arenas.simple_types.get(key) else {
+        return false;
+    };
+    let Some(TypeKey::Simple(base_sk)) = type_def.resolved_base_type else {
+        return false;
+    };
+    let Some(base_def) = schema_set.arenas.simple_types.get(base_sk) else {
+        return false;
+    };
+    let base_variety = base_def.variety;
+    let variety = if type_def.variety == SimpleTypeVariety::Atomic {
+        base_variety
+    } else {
+        type_def.variety
+    };
+    let members = (base_variety == SimpleTypeVariety::Union && type_def.member_types.is_empty())
+        .then(|| base_def.resolved_member_types.clone())
+        .filter(|members| *members != type_def.resolved_member_types);
+    // Propagate the base's deferred itemType miss with its item type, so a
+    // derived list type doesn't silently fall through to "untyped" at
+    // validation time when the base's itemType was lazy-resolved.
+    let item = (base_variety == SimpleTypeVariety::List && type_def.item_type.is_none())
+        .then(|| {
+            (
+                base_def.resolved_item_type,
+                base_def.deferred_item_type_error.clone(),
+            )
+        })
+        .filter(|(item, deferred)| {
+            *item != type_def.resolved_item_type
+                || deferred.is_some() != type_def.deferred_item_type_error.is_some()
+        });
+    if variety == type_def.variety && members.is_none() && item.is_none() {
+        return false;
+    }
+    let Some(type_def) = schema_set.arenas.entries_mut().simple_types.get_mut(key) else {
+        return false;
+    };
+    type_def.variety = variety;
+    if let Some(members) = members {
+        type_def.resolved_member_types = members;
+    }
+    if let Some((item, deferred)) = item {
+        type_def.resolved_item_type = item;
+        type_def.deferred_item_type_error = deferred;
+    }
+    true
 }
 
 /// Resolve references in a complex type definition

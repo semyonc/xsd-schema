@@ -651,6 +651,25 @@ corpora give the same results.
   none) now has no valid value, where every value was valid. Documents that
   were valid become invalid, a few invalid ones become valid, and schemas
   that were accepted are refused; every earlier release has the defect.
+- A restriction of a list or union type is a list or a union whatever the
+  order of the definitions in the schema document (Datatypes 1.1 §4.1.2: a
+  restriction has the {variety}, {item type definition} and {member type
+  definitions} of its base). The structure reached a type whose base is
+  defined after it, but not one whose base's base is. With three such
+  restrictions written derived type first, the last one was validated as no
+  datatype at all and every value was valid (`<doc>x</doc>` for a union of
+  `xs:int` and `xs:boolean`, `1 x` for a list of `xs:int`); with two, a union
+  had no member types and refused every value, and a list had no item type
+  and took every value. Such types are now the list or union their chain
+  defines. Documents that were valid become invalid, and some that were
+  invalid valid; every earlier release has the defect.
+- A union's member types are each listed once. Every type named in
+  `memberTypes` was a member twice, and a `<xs:simpleType>` child beside
+  them more often still, so a walk over unions nested in unions visited each
+  level at least twice: refusing a value that no member accepts took 1.6 s
+  for unions nested 20 deep, twice that for each level more, and it now
+  takes microseconds at any depth. No verdict changes;
+  `SimpleTypeDefData::resolved_member_types` is shorter for such unions.
 
 ### Performance
 
