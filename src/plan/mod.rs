@@ -75,6 +75,8 @@
 
 #![forbid(unsafe_code)]
 
+// The version lock a generated module checks at compile time.
+#[doc(hidden)]
 pub mod abi;
 // What a generated module calls, the harness's owned form of it, and the
 // error types (re-exported below).
@@ -95,7 +97,9 @@ pub mod builder;
 #[cfg(feature = "plan-build")]
 #[doc(hidden)]
 pub mod delegate;
+// The tables as Rust source, for the generator and the harness.
 #[cfg(feature = "plan-build")]
+#[doc(hidden)]
 pub mod emit;
 #[cfg(feature = "plan-build")]
 #[doc(hidden)]
