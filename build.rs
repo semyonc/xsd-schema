@@ -31,10 +31,12 @@ fn main() {
     }
 }
 
-/// A 64-bit FNV-1a hash of every source file under `src` and `assets` (Rust
-/// sources, grammars, embedded schemas), in the order of their paths
-/// relative to the crate root, each with its path: as
-/// `XSD_SCHEMA_PLAN_SOURCE`, in 16 hexadecimal digits.
+/// A 64-bit FNV-1a hash of the crate's manifest, this script and every
+/// source file under `src` and `assets` (Rust sources, grammars, embedded
+/// schemas), in the order of their paths relative to the crate root, each
+/// with its path: as `XSD_SCHEMA_PLAN_SOURCE`, in 16 hexadecimal digits.
+/// Regular files only, and none whose name starts with `.` (an editor's
+/// lock or backup file, which may be a link to nothing).
 fn plan_source_fingerprint() {
     use std::path::{Path, PathBuf};
 
@@ -44,19 +46,25 @@ fn plan_source_fingerprint() {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             if path.is_dir() {
                 collect(&path, out);
-            } else if matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("rs" | "lalrpop" | "xsd")
-            ) {
+            } else if path.is_file()
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("rs" | "lalrpop" | "xsd")
+                )
+            {
                 out.push(path);
             }
         }
     }
 
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
+    let mut files = vec![root.join("Cargo.toml"), root.join("build.rs")];
+    println!("cargo:rerun-if-changed=Cargo.toml");
     for dir in ["src", "assets"] {
         collect(&root.join(dir), &mut files);
         println!("cargo:rerun-if-changed={dir}");

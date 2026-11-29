@@ -396,6 +396,11 @@ fn tables_of_another_version_do_not_compile() {
         |m| m.replacen(&version, "version = \"0.99.0\"", 1),
         "",
     );
+    // An editor's lock file, a link to nothing, among the sources: the
+    // fingerprint of the sources passes it by.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("nobody@host.1:2", other.join("src/plan/.#emit.rs"))
+        .expect("lock file");
     let fixture = fixture_against(&dir, &other);
     let out = cargo(&fixture, None, &["build"]);
     let t = text(&out);
