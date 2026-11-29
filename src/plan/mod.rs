@@ -24,6 +24,8 @@ pub mod builder;
 #[cfg(feature = "codegen")]
 pub mod delegate;
 #[cfg(feature = "codegen")]
+pub mod emit;
+#[cfg(feature = "codegen")]
 pub mod pattern;
 
 #[cfg(all(test, feature = "codegen", feature = "xsd11"))]
