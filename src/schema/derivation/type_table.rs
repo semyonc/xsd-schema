@@ -399,41 +399,15 @@ pub fn validate_wildcard_element_type_table_consistency(
         true
     }
 
-    for (_key, ct) in schema_set.arenas.complex_types.iter() {
-        let target_ns = ct.target_namespace;
-        let ComplexContentResult::Complex(cc) = &ct.content else {
-            continue;
-        };
-        let Some(particle) = cc.particle.as_ref() else {
-            continue;
-        };
-
-        let mut local_elems: Vec<Local> = Vec::new();
-        let mut wildcards: Vec<&WildcardResult> = Vec::new();
-        let mut alone: Vec<(Vec<Local>, Vec<&WildcardResult>)> = Vec::new();
-        let mut flat_idx = 0usize;
-        walk_collect(
-            particle,
-            target_ns,
-            schema_set,
-            &ct.resolved_content_particle_elements,
-            &mut flat_idx,
-            &mut local_elems,
-            &mut wildcards,
-            &mut alone,
-            0,
-        );
-
-        // Open-content wildcards also count.
-        if let Some(oc) = cc.open_content.as_ref() {
-            if let Some(wc) = oc.wildcard.as_ref() {
-                wildcards.push(wc);
-            }
-        }
-
-        for (local_elems, wildcards) in
-            std::iter::once((&local_elems, &wildcards)).chain(alone.iter().map(|(l, w)| (l, w)))
-        {
+    /// Checks each set of local declarations against the wildcards of the
+    /// same set.
+    fn check_sets<'s, 'a: 's>(
+        schema_set: &SchemaSet,
+        sets: impl Iterator<Item = (&'s Vec<Local>, &'s Vec<&'a WildcardResult>)>,
+        target_ns: Option<NameId>,
+        fallback: Option<&SourceRef>,
+    ) -> SchemaResult<()> {
+        for (local_elems, wildcards) in sets {
             if wildcards.is_empty() {
                 continue;
             }
@@ -471,7 +445,7 @@ pub fn validate_wildcard_element_type_table_consistency(
                 {
                     let location = schema_set
                         .locate(l_source.as_ref())
-                        .or_else(|| schema_set.locate(ct.source.as_ref()));
+                        .or_else(|| schema_set.locate(fallback));
                     let qname = match l_ns {
                         Some(ns) => format!(
                             "{{{}}}:{}",
@@ -494,6 +468,80 @@ pub fn validate_wildcard_element_type_table_consistency(
                 }
             }
         }
+        Ok(())
+    }
+
+    for (_key, ct) in schema_set.arenas.complex_types.iter() {
+        let target_ns = ct.target_namespace;
+        let ComplexContentResult::Complex(cc) = &ct.content else {
+            continue;
+        };
+        let Some(particle) = cc.particle.as_ref() else {
+            continue;
+        };
+
+        let mut local_elems: Vec<Local> = Vec::new();
+        let mut wildcards: Vec<&WildcardResult> = Vec::new();
+        let mut alone: Vec<(Vec<Local>, Vec<&WildcardResult>)> = Vec::new();
+        let mut flat_idx = 0usize;
+        walk_collect(
+            particle,
+            target_ns,
+            schema_set,
+            &ct.resolved_content_particle_elements,
+            &mut flat_idx,
+            &mut local_elems,
+            &mut wildcards,
+            &mut alone,
+            0,
+        );
+
+        // Open-content wildcards also count.
+        if let Some(oc) = cc.open_content.as_ref() {
+            if let Some(wc) = oc.wildcard.as_ref() {
+                wildcards.push(wc);
+            }
+        }
+
+        check_sets(
+            schema_set,
+            std::iter::once((&local_elems, &wildcards)).chain(alone.iter().map(|(l, w)| (l, w))),
+            target_ns,
+            ct.source.as_ref(),
+        )?;
+    }
+
+    // Every model group definition, on its own, whether a content model
+    // references it or not.
+    for (mg_key, mg) in schema_set.arenas.model_groups.iter() {
+        let Some(mg_name) = mg.name else {
+            continue;
+        };
+        if schema_set.lookup_model_group(mg.target_namespace, mg_name) != Some(mg_key) {
+            continue;
+        }
+        let (mut own_elems, mut own_wildcards) = (Vec::new(), Vec::new());
+        let mut alone: Vec<(Vec<Local>, Vec<&WildcardResult>)> = Vec::new();
+        let mut idx = 0usize;
+        for child in &mg.particles {
+            walk_collect(
+                child,
+                mg.target_namespace,
+                schema_set,
+                &mg.resolved_particle_elements,
+                &mut idx,
+                &mut own_elems,
+                &mut own_wildcards,
+                &mut alone,
+                0,
+            );
+        }
+        check_sets(
+            schema_set,
+            std::iter::once((&own_elems, &own_wildcards)).chain(alone.iter().map(|(l, w)| (l, w))),
+            mg.target_namespace,
+            mg.source.as_ref(),
+        )?;
     }
 
     Ok(())

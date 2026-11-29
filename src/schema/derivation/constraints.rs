@@ -1353,5 +1353,50 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
             }
         }
     }
+    // Every model group definition, on its own (Element Declarations
+    // Consistent holds for every model group, §3.8.6.3), whether a content
+    // model references it or not.
+    for (mg_key, mg) in schema_set.arenas.model_groups.iter() {
+        let Some(mg_name) = mg.name else {
+            continue;
+        };
+        if schema_set.lookup_model_group(mg.target_namespace, mg_name) != Some(mg_key) {
+            continue;
+        }
+        let mut own = Entries::new();
+        let mut alone: Vec<Entries> = Vec::new();
+        let mut idx = 0usize;
+        for child in &mg.particles {
+            walk_particle(
+                schema_set,
+                child,
+                mg.target_namespace,
+                &mg.resolved_particle_elements,
+                &mut idx,
+                &subst_index,
+                &mut own,
+                &mut alone,
+                0,
+            );
+        }
+        for ((ns, name), list) in std::iter::once(&own).chain(&alone).flatten() {
+            let first_type = list[0].0;
+            if let Some((_, other_src)) = list[1..].iter().find(|(t, _)| *t != first_type) {
+                let qn_str = format_type_name(schema_set, Some(*name), *ns);
+                let location = schema_set
+                    .locate(other_src.as_ref())
+                    .or_else(|| schema_set.locate(mg.source.as_ref()));
+                return Err(SchemaError::structural(
+                    "cos-element-consistent",
+                    format!(
+                        "Element declarations for '{}' in model group definition have \
+                         different {{type definition}}s (§3.8.6.3 / cos-element-consistent)",
+                        qn_str
+                    ),
+                    location,
+                ));
+            }
+        }
+    }
     Ok(())
 }

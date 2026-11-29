@@ -372,6 +372,13 @@ corpora give the same results.
   processContents="lax"/>` and a global `e1` of type `xs:string`, `<e1>x</e1>`
   was refused (`cvc-complex-type.5`); beside a live `e1` of type `xs:string`
   the verdict depended on which of the two declarations came first.
+- Element Declarations Consistent (Structures §3.8.6.3) is checked for every
+  model group definition on its own, whether a content model references it or
+  not: a group whose two `e1` declarations have different types is refused
+  (`cos-element-consistent`) when no type uses it too, and with the `xsd11`
+  feature, under XSD 1.1, so is a group that breaks the type-table rule.
+  Schemas that were accepted are now refused; every earlier release accepted
+  them.
 - With the `xsd11` feature, an XSD 1.0 schema with a wildcard inside `xs:all`
   is refused for the XSD 1.0 reason (`cos-all-limited`), as without the
   feature. The XSD 1.1 check of a restriction of an all group that keeps a
