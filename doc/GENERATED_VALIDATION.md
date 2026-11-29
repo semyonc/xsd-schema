@@ -20,6 +20,36 @@ Every error message still comes from the dynamic validator: the tables answer
 only "valid" or "don't know", and a document they do not accept is validated
 again by the dynamic validator, which reports exactly what it reports today.
 
+## In brief
+
+1. In `Cargo.toml`, name this crate twice: as a dependency with the feature
+   `plan`, and as a build dependency with the feature `codegen`.
+2. In `build.rs`, name the schema and a module:
+   `Configuration::new().schema("schemas/order.xsd").module("order").process()`.
+3. In the program, declare the module with
+   `xsd_schema::include_validator!(order);` and call `order::validate(&bytes)`.
+
+A complete project to copy is in the repository, under
+[`examples/generated-validation`](../examples/generated-validation): a schema,
+the build script, a program that validates order files, and two sample orders.
+`cargo run` there prints the verdict for each.
+
+The rest of this guide:
+
+- [Is it for you?](#is-it-for-you) and [what it gives and what it
+  costs](#what-it-gives-and-what-it-costs);
+- [a project from start to end](#a-project-from-start-to-end), then the
+  module's functions one by one: [`validate`](#validating-a-document),
+  [`check`](#the-fast-path-by-hand), [threads](#threads),
+  [`with_schema_set`](#typed-values-and-other-flags);
+- more of the build script: [two schemas and chosen
+  roots](#two-schemas-and-chosen-roots), [XSD 1.1](#xsd-11), [the generator's
+  report](#what-the-tables-cover-the-generators-report);
+- what can go wrong: [the build fails](#when-the-build-fails), [the schema does
+  not compile at run time](#when-the-schema-does-not-compile-at-run-time);
+- reference: [coverage](#coverage), [the embedded schema
+  documents](#the-embedded-schema-documents).
+
 ## Is it for you?
 
 It is for a program whose schemas are known when it is built: a service that
@@ -93,7 +123,7 @@ xsd-schema = { version = "0.4", features = ["codegen"] }
 
 `build.rs` names the schema and the module:
 
-```rust,no_run
+```rust no_run
 # #[cfg(feature = "codegen")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     xsd_schema::codegen::Configuration::new()
@@ -111,7 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 and `src/lib.rs` declares the module:
 
-```rust,ignore
+```rust ignore
 xsd_schema::include_validator!(pub order);
 ```
 
@@ -130,13 +160,18 @@ once per build rather than at each expansion of a macro (in an editor's
 language server too). A macro would also need a crate of its own, since a
 procedural macro crate can export nothing else.
 
-The build dependency and the dependency must be the same version of this
-crate: a module written by another version does not compile, and says so. The
-two entries are built apart with Cargo's feature resolver 2 (the default from
-edition 2021); with resolver 1 their features unify, and the program is built
-with `codegen` and `xsd11` too. The generator runs unoptimized by default, as every build script does; for a large
-schema an optimized generator cuts the build script's time (the table above)
-at the cost of compiling it once more:
+Three things to know about the two `Cargo.toml` entries:
+
+- **The same version.** The build dependency and the dependency must be the
+  same version of this crate: a module written by another version does not
+  compile, and says so.
+- **Built apart.** With Cargo's feature resolver 2 (the default from edition
+  2021) the two entries are built separately, so the `xsd11` that `codegen`
+  brings stays in the build script. With resolver 1 their features unify, and
+  the program is built with `codegen` and `xsd11` too.
+- **Unoptimized by default.** The generator runs unoptimized, as every build
+  script does. For a large schema an optimized generator cuts the build
+  script's time (the table above) at the cost of compiling it once more:
 
 ```toml
 [profile.dev.build-override]
@@ -145,10 +180,22 @@ opt-level = 3
 opt-level = 3
 ```
 
+## The module's functions
+
+A generated module has three functions:
+
+| Function | What it answers | When to call it |
+| --- | --- | --- |
+| `order::validate(&bytes)` | `Ok(())`, or the dynamic validator's errors | Almost always: it runs the tables first, and the dynamic validator only for a document they do not accept. |
+| `order::check(&bytes, &mut scratch)` | `Verdict::Valid` or `Verdict::Unknown` | When the program wants the tables alone: to count the documents that fall back, to send them elsewhere, or to link no schema at all. |
+| `order::with_schema_set(\|set\| …)` | Whatever the closure returns | For more than a verdict: typed values, other validation flags, parse limits. |
+
+The sections below take them in that order.
+
 ## Validating a document
 
 <!-- compiled and run in the fixture: tests/codegen-fixture/tests/guide.rs -->
-```rust,ignore
+```rust ignore
 use xsd_schema::plan::{Scratch, UnknownReason, ValidateError, Verdict};
 
 /// Validates an order and prints what the dynamic validator found.
@@ -187,12 +234,18 @@ messages, each with the element it concerns:
 document they do not answer `Valid` it runs the dynamic validator, over a
 `SchemaSet` compiled from the embedded schema documents. It returns `Ok`
 exactly when the dynamic validator accepts the document, and otherwise what
-that validator found: `ValidateError::Invalid` with its errors (and warnings,
-and the root's validity), `ValidateError::Drive` when the document is not
-well-formed XML (bytes that are not UTF-8 included: transcode with
-`decode_xml_to_utf8_bytes` first; a transcoded document whose declaration
-still names its old encoding is left to the dynamic validator by the
-tables).
+that validator found:
+
+- `ValidateError::Invalid`: the document is well-formed and not valid. The
+  report has the validator's errors, its warnings and the root's validity.
+- `ValidateError::Drive`: the document is not well-formed XML. Bytes that are
+  not UTF-8 are such a document: transcode with `decode_xml_to_utf8_bytes`
+  first. (A transcoded document whose declaration still names its old
+  encoding is left to the dynamic validator by the tables.)
+- `ValidateError::Schema`: this build cannot compile the module's schema
+  ([below](#when-the-schema-does-not-compile-at-run-time)); it does not happen
+  in a build with `xsd11`.
+
 Warnings of an accepted document are not reported: a document the tables
 accept is never run through the dynamic validator.
 
@@ -234,7 +287,7 @@ caller of `SchemaValidator` with these settings:
 ## The fast path by hand
 
 <!-- compiled and run in the fixture: tests/codegen-fixture/tests/guide.rs -->
-```rust,ignore
+```rust ignore
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -263,15 +316,20 @@ pub fn accept(
 that calls nothing else does not even link the schema documents. It answers
 `Verdict::Valid` only for a document the dynamic validator accepts, and
 `Verdict::Unknown` for every other: **`Unknown` does not mean invalid**, it
-means "ask the dynamic validator". On `Unknown`, call `validate` (which runs
-the tables again before the dynamic validator, so a document that falls back
-costs one `check` more this way), or hand the document to a slower path of the
-program. The `UnknownReason` says where the tables stopped (`Construct`: a
-construct they do not cover; `Value`: a value they did not accept; `Structure`;
-`Reader`, `Prolog`), not why a document would be invalid; counted over a day's
-documents, it shows what keeps them from the fast path. `check` reports no
-warnings, and its `Valid` is the verdict of `validate`: a program that
-validates with other flags (`STRICT_MODE`, say) does not take it as its own.
+means "ask the dynamic validator".
+
+On `Unknown`, call `validate`, or hand the document to a slower path of the
+program. (`validate` runs the tables again before the dynamic validator, so a
+document that falls back costs one `check` more this way.)
+
+The `UnknownReason` says where the tables stopped, not why a document would be
+invalid: `Construct` (a construct they do not cover), `Value` (a value they
+did not accept), `Structure`, `Reader`, `Prolog`. Counted over a day's
+documents, it shows what keeps them from the fast path.
+
+`check` reports no warnings, and its `Valid` is the verdict of `validate`: a
+program that validates with other flags (`STRICT_MODE`, say) does not take it
+as its own.
 
 `Scratch` holds the buffers `check` works in. Keep one per thread or task: it
 holds no state from one call to the next, so it serves every module, and a
@@ -280,7 +338,7 @@ task that moves to another thread takes it along.
 ## Threads
 
 <!-- compiled and run in the fixture: tests/codegen-fixture/tests/guide.rs -->
-```rust,ignore
+```rust ignore
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Validates documents on four threads at once; returns how many are valid.
@@ -330,7 +388,7 @@ gone by then, and a panic in such a destructor aborts the process.
 ## Typed values and other flags
 
 <!-- compiled and run in the fixture: tests/codegen-fixture/tests/guide.rs -->
-```rust,ignore
+```rust ignore
 use xsd_schema::validation::{
     drive_quick_xml_bytes, CollectingValidationSink, SchemaValidator, ValidationFlags,
 };
@@ -365,7 +423,7 @@ A project with a second schema writes a second module. `root` limits a
 module's tables to the documents whose root is one of the given global
 elements:
 
-```rust,no_run
+```rust no_run
 # #[cfg(feature = "codegen")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     xsd_schema::codegen::Configuration::new()
@@ -386,13 +444,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 # fn main() {}
 ```
 
-```rust,ignore
+```rust ignore
 xsd_schema::include_validator!(pub order);
 xsd_schema::include_validator!(pub wide);
 ```
 
 <!-- compiled and run in the fixture: tests/codegen-fixture/tests/guide.rs -->
-```rust,ignore
+```rust ignore
 /// Whether the tables of both modules accept their documents, with one
 /// scratch for both.
 pub fn both_valid(order_document: &[u8], wide_document: &[u8], scratch: &mut Scratch) -> bool {
@@ -422,7 +480,7 @@ xsd-schema = { version = "0.4", features = ["codegen"] }
 
 and `build.rs` says which version the schema is:
 
-```rust,no_run
+```rust no_run
 # #[cfg(feature = "codegen")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     xsd_schema::codegen::Configuration::new()
@@ -442,7 +500,7 @@ assertion facet, and an element with type alternatives are left to the
 dynamic validator, which `validate` runs with assertions evaluated:
 
 <!-- compiled and run in the fixture: tests/codegen-fixture/tests/guide_v11.rs -->
-```rust,ignore
+```rust ignore
 /// The first assertion the event breaks, if `validate` refuses it for one.
 pub fn broken_assertion(event: &[u8]) -> Option<String> {
     match v11::validate(event) {
@@ -474,7 +532,7 @@ document from 0.9 ms to 2.9 ms on the machine of the table above.
 `emit_report(true)` makes the build script write `$OUT_DIR/<module>.report`
 and print a warning that names it:
 
-```rust,no_run
+```rust no_run
 # #[cfg(feature = "codegen")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     xsd_schema::codegen::Configuration::new()
@@ -608,10 +666,12 @@ hold.
 
 ## See also
 
-The [Introduction](INTRODUCTION.md) (section 10) has the shortest form of the
-set-up among the crate's other entry points; the [Architecture
-Overview](OVERVIEW.md) has the two executors over one compiled schema and the
-invariant between them.
+- [`examples/generated-validation`](../examples/generated-validation) in the
+  repository: a complete project to run and copy.
+- The [Introduction](INTRODUCTION.md) (section 10): the shortest form of the
+  set-up, among the crate's other entry points.
+- The [Architecture Overview](OVERVIEW.md): the two executors over one
+  compiled schema and the invariant between them.
 
 ## Where the examples are compiled
 
@@ -624,6 +684,8 @@ invariant between them.
 - The manifest blocks, the `include_validator!` lines and the outputs are
   shown; the tests check them against the fixture's files, its report and
   what its functions and a failing build print.
+- The sample project under `examples/generated-validation` is built and run
+  by a test of this crate, which compares what it prints with its README.
 
 [`SchemaSetBuilder`]: https://docs.rs/xsd-schema/latest/xsd_schema/struct.SchemaSetBuilder.html
 [`SchemaValidator`]: https://docs.rs/xsd-schema/latest/xsd_schema/validation/struct.SchemaValidator.html

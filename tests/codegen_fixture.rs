@@ -415,10 +415,10 @@ fn fails_with(o: Output, message: &str) {
 }
 
 /// The guide's first build script (`doc/GENERATED_VALIDATION.md`, "A project
-/// from start to end"), as a crate's own `build.rs`: its first `rust,no_run`
+/// from start to end"), as a crate's own `build.rs`: its first `rust no_run`
 /// block without the lines rustdoc hides.
 fn the_guides_build_script(guide: &str) -> String {
-    let start = guide.find("```rust,no_run\n").expect("a build script") + "```rust,no_run\n".len();
+    let start = guide.find("```rust no_run\n").expect("a build script") + "```rust no_run\n".len();
     let end = start + guide[start..].find("```\n").expect("its end");
     guide[start..end]
         .lines()

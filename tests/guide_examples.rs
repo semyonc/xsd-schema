@@ -49,7 +49,7 @@ fn every_marked_block_and_output_is_in_the_fixture_as_written() {
             &format!(
                 "<!-- compiled and run in the fixture: tests/codegen-fixture/tests/{file} -->"
             ),
-            "rust,ignore",
+            "rust ignore",
         );
         let shown = marked(
             &guide,
@@ -125,9 +125,9 @@ fn the_blocks_the_guide_only_shows_agree_with_the_fixture() {
         assert!(modules.contains(setting), "{setting}");
     }
     // The macro lines.
-    assert!(guide.contains("```rust,ignore\nxsd_schema::include_validator!(pub order);\n```"));
+    assert!(guide.contains("```rust ignore\nxsd_schema::include_validator!(pub order);\n```"));
     assert!(guide.contains(
-        "```rust,ignore\nxsd_schema::include_validator!(pub order);\nxsd_schema::include_validator!(pub wide);\n```"
+        "```rust ignore\nxsd_schema::include_validator!(pub order);\nxsd_schema::include_validator!(pub wide);\n```"
     ));
     for module in ["order", "wide", "v11"] {
         assert!(
