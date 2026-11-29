@@ -3020,7 +3020,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // against the type (XSD 1.0: Element Locally Valid (Type) clause 3.1.3
         // and (Complex Type) clause 2 apply "If clause 3.2 of Element Locally
         // Valid (Element) did not apply", and 3.2 needs {nillable} true).
-        let is_nil = elem_data.nillable && matches!(xsi_nil, Some("true") | Some("1"));
+        // "true" is the attribute's ·actual value·: an xs:boolean, whose white
+        // space is collapsed (Datatypes §3.3.2), so `xsi:nil=" true "` nils.
+        let is_nil = elem_data.nillable
+            && matches!(
+                xsi_nil.map(|v| v.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))),
+                Some("true" | "1")
+            );
         // cvc-elt.3.1 (XSD 1.0 §3.3.4): the mere *presence* of xsi:nil on a
         // non-nillable element is invalid, regardless of value. xsi:nil="false"
         // on a non-nillable element still violates the rule because the element

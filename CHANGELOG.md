@@ -253,6 +253,14 @@ corpora give the same results.
   content) and `cvc-complex-type.2.3` (element-only content) were reported
   for such characters besides `cvc-elt.3.2.1`, or, for white space in empty
   content, instead of it.
+- An `xsi:nil` value with white space around it (`xsi:nil=" true "`, or a
+  tab or line end before or after it) nils the element: the attribute is an
+  `xs:boolean`, whose white space is collapsed (Datatypes §3.3.2). The value
+  was compared as written, so such an element was not nilled and its content
+  was checked against its type: `<doc xsi:nil=" true "/>` was refused where
+  the type requires a child, and a child or a `fixed` value was taken.
+  Documents that were invalid become valid and the other way round; every
+  earlier release has the defect.
 - A `fixed` value of a type whose values can be `xs:QName`s (also a union
   with such a member type, or a list of one) is compared with the instance by
   value, the literal read with the namespace bindings of its declaration
