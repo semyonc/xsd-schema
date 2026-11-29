@@ -13,7 +13,9 @@ extension points,
 * [`BUFFER_DOCUMENT_OVERVIEW.md`](BUFFER_DOCUMENT_OVERVIEW.md) for the schema-aware
   XPath/assertion document store, 
 * [`IMPLEMENTATION_LIMITS.md`](IMPLEMENTATION_LIMITS.md) for the bounds of the value
-  types and of nesting, and 
+  types and of nesting, 
+* [`GENERATED_VALIDATION.md`](GENERATED_VALIDATION.md) for validation modules
+  generated at build time, and 
 * [`UNSAFE.md`](UNSAFE.md) for unsafe-code invariants.
 
 ---
@@ -33,6 +35,13 @@ With the `xsd11` feature, the crate also provides:
   assertion evaluation.
 - `regexml`-backed XSD/XPath regex support.
 
+With the `plan` and `codegen` features, a project whose schemas are known when
+it is built compiles them in its build script into a validation module: tables
+that a small interpreter in this crate runs to answer "valid" or "don't know"
+for a document, and the schema documents, from which the module compiles the
+dynamic validator for every other document (section "Generated Validation"
+below).
+
 ---
 
 ## Feature And Version Boundaries
@@ -47,6 +56,9 @@ semantics are used at runtime.
 | default features | XSD 1.0 processing plus default Unicode normalization support; no XPath/document modules. |
 | `xsd11` feature | Compiles XPath 2.0, `document/`, XSD 1.1 code paths, and `regexml`. |
 | `async` feature | Adds async schema-loading/directive-resolution I/O. It does not make parsing, resolution, compilation, or validation async. |
+| `plan` feature | The table interpreter, `include_validator!` and the `plan` module: what a generated module's functions run and return, and its fallback to the dynamic validator. No new dependency. |
+| `plan-build` feature | The plan builder and emitter (`src/plan/builder.rs`, `emit.rs`, patterns), with or without `xsd11`; support for the generator and the tests, not a public API. Adds `regex-automata`. |
+| `codegen` feature | The generator for build scripts (`codegen::Configuration`). Implies `plan-build` and `xsd11`: schemas are compiled as the `xsd11` build compiles them, whatever the program's own features. |
 
 Conformance tests should normally be run with `--features xsd11` for both XSD
 versions because the feature enables the conformance-grade regex backend. The
@@ -162,6 +174,29 @@ recurse: `ResolverConfig::max_depth` bounds the work, not the stack. Locations
 are identified as normalized RFC 3986 references, after the location rewriter
 (if any) has answered, so one document is loaded once however it is named.
 
+**The generator is the same pipeline, at build time.** `codegen::Configuration`
+runs `SchemaSetBuilder::compile` in the user's build script, over a loader
+that reads files only and records every document; the plan builder turns the
+compiled set into tables, and the emitter writes them as Rust source next to
+the documents' bytes:
+
+```text
+compiled SchemaSet (the pipeline above, in a build script)
+        |
+        v
+plan builder: content models determinized with the runtime's own
+content-model state as the oracle; attribute uses, governing declarations,
+value checks and pattern DFAs taken from the same functions the runtime uses
+src/plan/builder.rs, src/plan/values.rs, src/plan/pattern.rs
+        |
+        v
+PlanData (integer tables and one byte array)
+        |
+        v
+emitter: static arrays, the embedded documents, the module's functions
+src/plan/emit.rs, src/codegen/mod.rs  -->  $OUT_DIR/<module>.rs
+```
+
 ### Phase Ownership
 
 | Phase | Main code | Input | Output / mutation |
@@ -176,6 +211,9 @@ are identified as normalized RFC 3986 references, after the location rewriter
 | Schema checks | `src/pipeline.rs`, `src/schema/derivation/`, `src/schema/edc.rs`, `src/schema/cta.rs` | Resolved schema model | Derivation (restriction with exact occurrence counts, `derivation/counts.rs`), value constraint, EDC, UPA, the XPath of assertions and type alternatives, and structural errors. |
 | Compilation | `src/compiler/` | Resolved particles and groups | `NfaTable`, `AllGroupModel`, substitution-group maps, open-content matchers. |
 | Validation | `src/validation/` | Compiled `SchemaSet` + XML events | `SchemaInfo`, typed values, validation diagnostics, ID/IDREF and identity-constraint state. |
+| Plan build (`plan-build`) | `src/plan/builder.rs` | Compiled `SchemaSet` | `PlanData`: names, type and child plans, DFA states, attribute uses, value checks, pattern tables, and the list of what is not covered. |
+| Generation (`codegen`) | `src/codegen/mod.rs`, `src/plan/emit.rs` | Schema files named in a build script | `$OUT_DIR/<module>.rs`: tables, embedded documents, the version lock, `check` / `validate` / `with_schema_set`. |
+| Table check (`plan`) | `src/plan/interp.rs` | Tables + the bytes of a document | `Verdict::Valid` or `Verdict::Unknown(reason)`; no diagnostics. |
 
 ---
 
@@ -286,6 +324,52 @@ always enforced (the `PROCESS_IDENTITY_CONSTRAINTS` bit is deprecated and has no
 effect). XSD 1.1 assertions are evaluated when `PROCESS_ASSERTIONS` is set —
 `SchemaValidator::new` honours it, and `SchemaValidator::new_fragment_buffer`
 sets it.
+
+### Generated Validation: Two Executors Over One Preparation
+
+A generated module has two executors over one compiled schema:
+
+```text
+                      compiled SchemaSet
+            (and what SchemaValidator::new prepares:
+             substitution groups, content models)
+               |                               |
+     plan builder (build time)          the same set, compiled again from the
+               |                        embedded documents, once per thread
+               v                        that needs it (src/plan/fallback.rs)
+   tables (static, Sync)                           |
+               |                                   v
+   table interpreter                      ValidationRuntime
+   src/plan/interp.rs                     (the dynamic validator)
+               |                                   |
+   Valid, or Unknown(reason)  --Unknown-->   Ok, or every error
+```
+
+The interpreter reads the document through the same well-formedness layer as
+the streaming driver (the slice reader of `src/xml/reader.rs`, with the
+default `ParseLimits`), runs the tables, and answers `Valid` or `Unknown`: it
+never reports an error and never touches a `SchemaSet`. Every semantic
+decision behind the tables is made by the code the dynamic validator uses: the
+builder takes content models from the runtime's own content-model state, the
+attribute uses from `SchemaSet::for_each_attribute_use`, a child's declaration
+and type from `SchemaSet::governing_element_declaration` and
+`declared_element_type`, and lexical value checks from the functions
+`validation/simple.rs` uses. What the builder cannot decide that way is marked
+uncovered and answers `Unknown`.
+
+A module's `validate` runs the interpreter, and for a document it does not
+answer `Valid`, the dynamic validator over the module's fallback set: compiled
+from the embedded documents through a loader that serves them by their keys
+(`xsd-schema-module:///<key>`) and reads nothing else, once per thread
+(`SchemaSet` is not `Sync`), with the flags of the module's XSD version (the
+defaults, and `PROCESS_ASSERTIONS` for 1.1). The generator compiles the
+embedded documents that way before it writes a module; a set that reads other
+documents than the embedded ones is refused (`SchemaUnavailable`).
+
+The tables are tied to the crate version and sources that wrote them: a
+module starts with `abi_check`, a constant evaluation that fails to compile
+against another build of this crate (`src/plan/abi.rs`, the fingerprint
+computed by `build.rs`).
 
 ### Reading XML: The Well-Formedness Layer And The Streaming Driver
 
@@ -607,6 +691,9 @@ DOM implementation, and they should not reimplement type machinery — see the
 | `src/xpath/depth.rs` | `MAX_EXPRESSION_DEPTH` and the iterative depth measure every parse checks. |
 | `src/document/` | `BufferDocument` and typed document support (`xsd11`). |
 | `src/compose/` | `Composer`, `xpath!`, `form!` and the pipeline adapters (`compose`). |
+| `src/plan/` | Generated validation (`plan`): the table model (`model.rs`), the interpreter (`interp.rs`, `values.rs`), a module's fallback and its error types (`fallback.rs`), the version lock (`abi.rs`); with `plan-build`, the builder (`builder.rs`), pattern DFAs and trusted alphabets (`pattern.rs`, `alphabet.rs`), the emitter (`emit.rs`) and the harness's delegating value tier (`delegate.rs`). |
+| `src/codegen/` | The generator for build scripts: `Configuration`, the recording loader, document keys, the module's text (`codegen`). |
+| `tests/codegen-fixture/` | A crate with a real build script that generates modules and tests them (built by `tests/codegen_fixture.rs`); it also holds the guide's examples. |
 | `tests/conformance/` | W3C XSD conformance driver and reporting. |
 | `tests/xqts/` | XPath/XQuery test-suite driver (`xsd11`). |
 
@@ -616,6 +703,16 @@ DOM implementation, and they should not reimplement type machinery — see the
 
 - **Runtime version is not the cargo feature**: `xsd11` compiles code; `SchemaSet`
   selects XSD 1.0 or 1.1 semantics.
+- **`Valid` from the tables implies the dynamic validator's acceptance**: a
+  generated module's `check` answers `Valid` only for a document that the
+  dynamic validator of the program's own build accepts (the set compiled from
+  the embedded documents, the module's flags, default parse limits: no error,
+  root valid), and `Unknown` otherwise; it never says "invalid", so every
+  error comes from the dynamic validator. A false `Valid` is the only way the
+  tables can be wrong, and the differentials in the gate (the W3C instance
+  tests, mutated real documents, patterns, the module's `validate`) look for
+  one. Whatever the builder cannot decide with the runtime's own functions is
+  left uncovered, not re-implemented.
 - **QName visibility is lexical-document scoped**: references must be checked
   using the `SourceRef` document that contained the QName.
 - **Arena keys are the component identity**: do not store long-lived references
@@ -679,4 +776,7 @@ DOM implementation, and they should not reimplement type machinery — see the
 | Identity constraints | `src/validation/identity.rs` | `src/validation/active_axis.rs`, `src/validation/identity_parser.rs` |
 | XSD 1.1 assertions | `src/validation/assertions.rs` | `src/document/`, `src/xpath/` |
 | XPath engine work | `src/xpath/` | `src/navigator/`, `src/document/` |
+| What a generated module answers (`Valid` / `Unknown`) | `src/plan/interp.rs`, `src/plan/builder.rs` | `src/plan/values.rs`, `tests/conformance/plan_diff.rs`, `tests/plan_differential.rs` |
+| The generator and the module's text | `src/codegen/mod.rs` | `src/plan/emit.rs`, `src/plan/abi.rs`, `tests/codegen_fixture.rs`, `tests/codegen-fixture/` |
+| A module's `validate` and its fallback | `src/plan/fallback.rs` | `tests/conformance/plan_validate.rs`, `tests/codegen-fixture/tests/functions.rs` |
 | Unsafe-code review | `doc/UNSAFE.md` | `src/namespace/table.rs`, `src/validation/runtime.rs`, `src/xml/reader.rs` |
