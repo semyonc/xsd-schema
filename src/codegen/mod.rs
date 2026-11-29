@@ -93,7 +93,9 @@ impl Configuration {
 
     /// A schema document to compile, relative to the crate root (the
     /// directory of `Cargo.toml`). Several documents are compiled into one
-    /// schema set; the documents they include and import are read too.
+    /// schema set; the documents they include and import are read too. Each
+    /// document is embedded under this path, or under the location the
+    /// documents name it by, resolved from here.
     pub fn schema(&mut self, path: impl AsRef<Path>) -> &mut Self {
         self.schemas.push(path.as_ref().to_path_buf());
         self
@@ -126,9 +128,11 @@ impl Configuration {
         self
     }
 
-    /// Read the document at `from` (a location as a schema document writes
-    /// it, such as an `http:` URL) from the file `to`, relative to the crate
-    /// root. The document is embedded under `from`.
+    /// Read the document at `from` (an absolute URI as a schema document
+    /// writes it, such as an `http:` URL) from the file `to`, relative to the
+    /// crate root, which must exist. The document is embedded under `from`,
+    /// and a relative location it names is read relative to `to` and
+    /// embedded relative to `from`.
     pub fn map_location(&mut self, from: &str, to: impl AsRef<Path>) -> &mut Self {
         self.maps
             .push((from.to_string(), to.as_ref().to_path_buf()));
@@ -163,11 +167,19 @@ impl Configuration {
             println!("cargo:rerun-if-changed=build.rs");
         }
         // A directive is one line: a path with a line break in it (from a
-        // schema location) is not watched, but named in a warning.
+        // schema location) is not watched, but named in a warning. Nor is a
+        // directory that holds the build's output: it changes with every
+        // build.
         let mut warnings = generated.warnings.clone();
+        let out_canonical = std::fs::canonicalize(&out_dir).unwrap_or_else(|_| out_dir.clone());
         for path in &generated.watch {
             let text = path.display().to_string();
-            if text.chars().any(char::is_control) {
+            if path.is_dir() && out_canonical.starts_with(path) {
+                warnings.push(format!(
+                    "not watched for changes (it holds the build's output): {}",
+                    one_line(&text)
+                ));
+            } else if text.chars().any(char::is_control) {
                 warnings.push(format!("not watched for changes: {}", one_line(&text)));
             } else {
                 println!("cargo:rerun-if-changed={text}");
@@ -256,9 +268,14 @@ impl Configuration {
         }
         let (set, read, maps_used) = self.compile(&root)?;
         let mut warnings = Vec::new();
-        for (from, _) in &self.maps {
+        for (from, to) in &self.maps {
             if !maps_used.contains(from) {
                 warnings.push(format!("map_location({from:?}): no document names it"));
+            } else if !root.join(to).is_file() {
+                return Err(format!(
+                    "xsd-schema codegen: map_location({from:?}, {:?}): no such file",
+                    to.display()
+                ));
             }
         }
 
@@ -285,12 +302,25 @@ impl Configuration {
             } else if is_remote(&location) {
                 remote.insert(location);
             } else {
-                warnings.push(format!("could not read {location}: {}", f.error()));
-                // Watched by its directory, so that the file appearing runs
-                // the build again (a missing file would run it every time).
-                if let Some(dir) = Path::new(&location).parent().filter(|d| d.is_dir()) {
-                    watch_dirs.insert(dir.to_path_buf());
+                // Watched by the nearest directory that exists, so that the
+                // file appearing runs the build again (a missing file would
+                // run it every time), but only one strictly inside the crate
+                // root: the root itself holds `target`, which changes with
+                // every build, and a directory above it may be the whole disk.
+                let mut dir = Path::new(&location).parent();
+                while let Some(d) = dir.filter(|d| !d.is_dir()) {
+                    dir = d.parent();
                 }
+                let watched = dir
+                    .map(|d| PathBuf::from(canonical_or_joined(d)))
+                    .filter(|d| d.starts_with(&root) && d.as_path() != root.as_path());
+                let note = if watched.is_some() {
+                    ""
+                } else {
+                    " (not watched: change build.rs to run the build again once it is there)"
+                };
+                warnings.push(format!("could not read {location}: {}{note}", f.error()));
+                watch_dirs.extend(watched);
             }
         }
         if !remote.is_empty() {

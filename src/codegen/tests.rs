@@ -505,3 +505,49 @@ fn keys_resolve_dot_dot_and_dot() {
     assert_eq!(normalize_key("../x/../../y.xsd"), "../../y.xsd");
     assert_eq!(normalize_key("./main.xsd"), "main.xsd");
 }
+
+#[test]
+fn a_missing_import_is_watched_only_inside_the_crate_root() {
+    let dir = TempDir::new("watch");
+    let main = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:import namespace="urn:a" schemaLocation="beside.xsd"/>
+      <xs:import namespace="urn:b" schemaLocation="extra/new.xsd"/>
+      <xs:import namespace="urn:c" schemaLocation="lib/deeper/new.xsd"/>
+      <xs:import namespace="urn:d" schemaLocation="../../../../../../../../../far.xsd"/>
+      <xs:element name="r" type="xs:string"/>
+    </xs:schema>"#;
+    dir.write("main.xsd", main.as_bytes());
+    dir.write("lib/readme.txt", b"");
+    let mut c = Configuration::new();
+    c.schema("main.xsd").module("m");
+    let g = c.generate(dir.path()).expect("generate");
+    let root = std::fs::canonicalize(dir.path()).expect("root");
+    // Only `lib` (for `lib/deeper/new.xsd`); not the root, nothing above it.
+    let dirs: Vec<&PathBuf> = g.watch.iter().filter(|p| p.is_dir()).collect();
+    assert_eq!(dirs, [&root.join("lib")], "{:?}", g.watch);
+    assert_eq!(g.warnings.len(), 4, "{:?}", g.warnings);
+    let unwatched = g
+        .warnings
+        .iter()
+        .filter(|w| w.contains("not watched"))
+        .count();
+    assert_eq!(unwatched, 3, "{:?}", g.warnings);
+}
+
+#[test]
+fn a_mapping_to_a_missing_file_is_an_error() {
+    let dir = TempDir::new("maptypo");
+    dir.write(
+        "main.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:import namespace="urn:v" schemaLocation="https://example.com/v.xsd"/>
+          <xs:element name="r" type="xs:string"/>
+        </xs:schema>"#,
+    );
+    let mut c = Configuration::new();
+    c.schema("main.xsd")
+        .module("m")
+        .map_location("https://example.com/v.xsd", "vendor/typo.xsd");
+    let err = c.generate(dir.path()).err().expect("refused");
+    assert!(err.contains("no such file"), "{err}");
+}
