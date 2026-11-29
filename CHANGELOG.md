@@ -190,6 +190,22 @@ corpora give the same results.
   before the end, a last character with unused bits set, any other character.
   The octets, and so `length`, `enumeration`, `fixed` and identity
   constraints, do not depend on the spaces; a `pattern` sees them.
+- Line ends inside a CDATA section are normalized as they are in text (XML
+  1.0 and XML 1.1 §2.11, by the document's version): CR LF and a lone CR
+  become LF, and in an XML 1.1 document so do U+0085, U+2028 and CR U+0085.
+  A section holding `a`, CR, LF, `b` holds `a`, LF, `b`. The streaming
+  readers (`drive_quick_xml` and its variants), the typed document builder
+  and the document buffer (`BufferDocument`) kept the line ends as written:
+  a value with the pattern `a\nb` was refused, and `length` counted one
+  character more for each CR LF. Values checked by `length` now count one
+  character less per CR LF, and the text a `ValidationEventHandler` receives
+  in `on_text` for such a section, like the text node a `BufferDocument`
+  builds from it, holds LF. A section without a line end to translate is read
+  as before, without a copy. The navigator over a roxmltree tree already
+  normalized CR LF and CR; roxmltree reads an XML 1.1 document as XML 1.0
+  and keeps U+0085 and U+2028, in text, CDATA sections and attribute values
+  (see [Implementation Limits](doc/IMPLEMENTATION_LIMITS.md)). Every earlier
+  release has the defect.
 - White space in a CDATA section is character content, and an element whose
   content type is empty (for example a complex type without content, with
   attributes only, or whose particle has `minOccurs="0" maxOccurs="0"`)

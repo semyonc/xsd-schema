@@ -46,7 +46,7 @@ use std::io::BufRead;
 
 use ahash::AHasher;
 use quick_xml::errors::{IllFormedError, SyntaxError};
-use quick_xml::events::Event;
+use quick_xml::events::{BytesCData, Event};
 use quick_xml::Reader;
 
 use super::chars::{
@@ -3211,6 +3211,65 @@ mod scope_tests {
             // Nothing is left of the declarations of closed elements.
             assert!(flat.bindings.is_empty() && flat.bytes.is_empty() && flat.heads.is_empty());
             assert!(flat.marks.is_empty() && flat.in_scope() == 0);
+        }
+    }
+}
+
+/// The text of a CDATA section with its line ends normalized as text's are
+/// (XML 1.0 and XML 1.1 §2.11, by the document's version): CR LF and a lone
+/// CR become LF, and in an XML 1.1 document so do U+0085 (also after a CR)
+/// and U+2028. A section that holds none of these is returned as it is,
+/// borrowed: it costs no copy.
+pub(crate) fn cdata_content<'a, 'i: 'a>(
+    section: &'a BytesCData<'i>,
+    version: quick_xml::XmlVersion,
+) -> Cow<'a, str> {
+    let raw: &str = section;
+    let has_line_end = match version {
+        quick_xml::XmlVersion::Explicit1_1 => raw.contains(['\r', '\u{85}', '\u{2028}']),
+        _ => raw.as_bytes().contains(&b'\r'),
+    };
+    if has_line_end {
+        section.xml_content(version)
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+#[cfg(test)]
+mod cdata_tests {
+    use super::*;
+
+    /// A section is copied only when it holds a line end to translate; the
+    /// rest come back borrowed from the reader's buffer, as before.
+    #[test]
+    fn a_section_is_copied_only_when_a_line_end_needs_translating() {
+        use quick_xml::XmlVersion::{Explicit1_1, Implicit1_0};
+        let cases: &[(&str, quick_xml::XmlVersion, &str, bool)] = &[
+            ("a\nb", Implicit1_0, "a\nb", false),
+            ("a\u{85}b\u{2028}", Implicit1_0, "a\u{85}b\u{2028}", false),
+            (
+                "\u{A0}\u{2013}\u{20AC}",
+                Explicit1_1,
+                "\u{A0}\u{2013}\u{20AC}",
+                false,
+            ),
+            ("a\r\nb", Implicit1_0, "a\nb", true),
+            ("a\rb\r", Implicit1_0, "a\nb\n", true),
+            ("a\r\nb", Explicit1_1, "a\nb", true),
+            ("a\u{85}b", Explicit1_1, "a\nb", true),
+            ("a\r\u{85}b", Explicit1_1, "a\nb", true),
+            ("a\u{2028}b", Explicit1_1, "a\nb", true),
+        ];
+        for (text, version, want, copied) in cases {
+            let section = BytesCData::new(*text);
+            let got = cdata_content(&section, *version);
+            assert_eq!(got, *want, "{text:?} {version:?}");
+            assert_eq!(
+                matches!(got, Cow::Owned(_)),
+                *copied,
+                "{text:?} {version:?}"
+            );
         }
     }
 }

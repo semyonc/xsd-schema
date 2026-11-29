@@ -835,10 +835,11 @@ where
                 depth = depth.saturating_sub(1);
             }
             Ok(Event::CData(ref e)) if depth > 0 => {
-                let s: &str = e;
-                runtime.validate_text(s);
+                // XML 1.0 / 1.1 line-end normalization (§2.11), as for text.
+                let s = crate::xml::reader::cdata_content(e, xml_reader.quick_xml_version());
+                runtime.validate_text(&s);
                 handler
-                    .on_text(TextKind::CData, s)
+                    .on_text(TextKind::CData, &s)
                     .map_err(DriveWithError::Hook)?;
             }
             Ok(Event::Text(_) | Event::GeneralRef(_) | Event::CData(_)) => {

@@ -1754,8 +1754,10 @@ impl<'a> BufferDocumentBuilder<'a> {
                         .map_err(|e| document_error(xml_reader.recheck().decoding(e)))?;
                     self.text(&text);
                 }
+                // XML 1.0 / 1.1 line-end normalization (§2.11), as for text.
                 Ok(Event::CData(ref e)) => {
-                    self.text(e);
+                    let text = crate::xml::reader::cdata_content(e, xml_reader.quick_xml_version());
+                    self.text(&text);
                 }
                 Ok(Event::Comment(ref e)) => {
                     self.comment(e)?;

@@ -160,11 +160,18 @@ the byte position (XML 1.0 §1.2: a fatal error); the checks are always on.
 
 ### Known gaps
 
-- Line ends inside CDATA sections, comments and processing instructions are
-  passed as written: a carriage return (CR LF, or a lone CR) is not
-  normalized to a line feed, and in an XML 1.1 document NEL and LINE
-  SEPARATOR stay as they are there. Character data and attribute values are
+- Line ends inside comments and processing instructions are passed as
+  written: a carriage return (CR LF, or a lone CR) is not normalized to a
+  line feed, and in an XML 1.1 document NEL and LINE SEPARATOR stay as they
+  are there. Character data, CDATA sections and attribute values are
   normalized.
+- `RoXmlNavigator` walks the tree roxmltree 0.19 parsed, and roxmltree reads
+  every document as XML 1.0: in a document declared `version="1.1"` a NEL or
+  LINE SEPARATOR is not a line end for it but the character itself, in text,
+  in CDATA sections and in attribute values, where the crate's own readers
+  see a line feed (in an attribute value, a space). A
+  host that validates XML 1.1 documents over that navigator gets the
+  verdicts of the XML 1.0 reading of them.
 
 ## 5. Dates, times and durations
 
