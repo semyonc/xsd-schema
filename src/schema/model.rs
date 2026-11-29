@@ -496,6 +496,31 @@ impl SchemaSet {
         }
     }
 
+    /// An upper bound on the length of any chain of types in the set: one
+    /// more than the number of simple and complex types its arenas hold.
+    ///
+    /// A walk from a type along base, item, member or content types meets
+    /// each type once at most (a derivation is finite: circular definitions
+    /// are refused when the set is compiled), so it ends within this many
+    /// steps whatever the nesting limit is. Such walks count their steps
+    /// against it, and so read every chain to its end; the bound only keeps
+    /// a broken arena from looping them. It is a number read from the
+    /// arenas, with no cost per step.
+    pub(crate) fn type_chain_bound(&self) -> usize {
+        self.arenas.type_chain_bound()
+    }
+
+    /// Whether a walk that has taken `steps` steps along a chain of types is
+    /// past every chain the arenas can hold
+    /// ([`type_chain_bound`](Self::type_chain_bound)). The first steps are
+    /// counted against a constant, so a walk over a chain of ordinary length
+    /// reads nothing from the arenas: the walks that run for each validated
+    /// value use this form.
+    #[inline]
+    pub(crate) fn past_type_chain(&self, steps: usize) -> bool {
+        steps > 64 && steps > self.type_chain_bound()
+    }
+
     /// Returns `true` if any parsing errors were collected during error-recovery parsing.
     pub fn has_parsing_errors(&self) -> bool {
         !self.parsing_errors.is_empty()

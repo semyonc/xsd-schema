@@ -228,7 +228,7 @@ fn validate_applicable_facets(
 
 /// Walk a simple type's base chain to the closest built-in with an `XmlTypeCode`.
 ///
-/// Depth is capped at 64 — the XSD primitive hierarchy is shallow and the
+/// The chain is read to its end (`SchemaSet::type_chain_bound`); the
 /// dependency graph already rejects cycles before this runs, so the bound is
 /// purely a defence against a malformed arena state.
 fn primitive_type_code(
@@ -237,7 +237,7 @@ fn primitive_type_code(
 ) -> Option<crate::types::XmlTypeCode> {
     let builtin = schema_set.builtin_types();
     let mut current_base = type_def.resolved_base_type;
-    for _ in 0..64 {
+    for _ in 0..schema_set.type_chain_bound() {
         let Some(TypeKey::Simple(k)) = current_base else {
             return None;
         };
@@ -1277,9 +1277,10 @@ struct ContentFacets {
 /// `key`: a complex type's simple-content restriction contributes its own
 /// facets on top of those of its inline `<simpleType>`, or of its base's
 /// content type (the order `validate_simple_type` validates in).
-fn content_facets(schema_set: &SchemaSet, key: TypeKey, depth: u32) -> Option<ContentFacets> {
+fn content_facets(schema_set: &SchemaSet, key: TypeKey, depth: usize) -> Option<ContentFacets> {
     use crate::parser::frames::{ComplexContentResult, DerivationMethod};
-    if depth > 64 {
+    // Every chain is read to its end (`SchemaSet::type_chain_bound`).
+    if depth > schema_set.type_chain_bound() {
         return None;
     }
     match key {
@@ -1288,7 +1289,7 @@ fn content_facets(schema_set: &SchemaSet, key: TypeKey, depth: u32) -> Option<Co
             let builtin = schema_set.builtin_types();
             let mut datatype = None;
             let mut current = Some(TypeKey::Simple(sk));
-            for _ in 0..64 {
+            for _ in 0..schema_set.type_chain_bound() {
                 let Some(TypeKey::Simple(k)) = current else {
                     break;
                 };

@@ -1389,8 +1389,10 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
         let mut current = ct;
         let mut chain_guard = 0usize;
         while matches!(current.derivation_method, Some(DerivationMethod::Extension)) {
+            // Every ancestor's particle is part of the content model: the
+            // chain is read to its end (`SchemaSet::type_chain_bound`).
             chain_guard += 1;
-            if chain_guard > 100 {
+            if chain_guard > schema_set.type_chain_bound() {
                 break;
             }
             let Some(TypeKey::Complex(base_key)) = current.resolved_base_type else {

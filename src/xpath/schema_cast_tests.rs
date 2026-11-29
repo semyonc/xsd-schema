@@ -313,6 +313,65 @@ fn casts_up_down_and_within_a_derivation_chain() {
     ]);
 }
 
+/// The built-in datatype of a cast target is found at the end of its
+/// derivation chain, however long the chain is: 300 restrictions of one
+/// another (the nesting limit raised to allow them; the passes over such a
+/// chain need a larger stack).
+#[test]
+fn a_cast_target_at_the_end_of_a_long_derivation_chain() {
+    fn rows() {
+        let mut xsd = String::from(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:c37" xmlns:my="urn:c37">
+  <xs:simpleType name="s0"><xs:restriction base="xs:int"><xs:maxInclusive value="10"/></xs:restriction></xs:simpleType>"#,
+        );
+        for i in 1..=300 {
+            xsd.push_str(&format!(
+                r#"<xs:simpleType name="s{i}"><xs:restriction base="my:s{}"/></xs:simpleType>"#,
+                i - 1
+            ));
+        }
+        xsd.push_str("</xs:schema>");
+        let mut failures = Vec::new();
+        for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
+            let mut config = crate::ResolverConfig::default();
+            config.parser_config.max_depth = 400;
+            let set = SchemaSetBuilder::with_resolver(
+                crate::SchemaResolver::with_config(config),
+                version,
+            )
+            .add_source(&xsd, "file:///c37.xsd")
+            .expect("schema source accepted")
+            .compile()
+            .expect("schema compiles")
+            .into_schema_set();
+            let ctx = context(&set);
+            for (expr, expected) in [
+                ("my:s300('7') + 1", "8"),
+                ("my:s300('7') instance of xs:int", "true"),
+                ("my:s300('7') instance of my:s0", "true"),
+                ("my:s300('11')", "error:FORG0001"),
+                ("'7' castable as my:s300", "true"),
+                ("'x' castable as my:s300", "false"),
+                ("7 cast as my:s300 instance of my:s300", "true"),
+            ] {
+                let got = eval(&ctx, expr);
+                if got != expected {
+                    failures.push(format!(
+                        "{version:?}: {expr}  =>  {got}  (expected {expected})"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(rows)
+        .expect("spawn")
+        .join()
+        .expect("the rows");
+}
+
 /// The results take part in arithmetic, comparisons, `treat as` and the
 /// aggregate functions as values of the nearest built-in type, and `instance
 /// of` sees the derived type (batch (a) R8: derives-from).

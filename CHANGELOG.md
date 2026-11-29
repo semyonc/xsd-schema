@@ -619,6 +619,38 @@ corpora give the same results.
   other base: a `<xs:group ref>` that resolves to no group, inside such a
   `maxOccurs="0"` group in an extension of an all-group base. Every earlier
   release has the defect.
+- A type at the end of a long derivation chain is read as its whole chain
+  defines it. Walks along a chain of types stopped after a fixed number of
+  links (64 or 100) and then answered as if the chain had ended there:
+  - A simple type 100 or more restrictions away from its built-in datatype
+    was validated as no datatype at all: every value was valid (`<doc>x</doc>`
+    for a chain over `xs:int`), also as a list's item type or a union's
+    member type; a `default` outside the type was accepted; its values were
+    not entered in the ID/IDREF table (one `xs:ID` twice, an `xs:IDREF` to no
+    ID were valid); and `fixed` values, the fields of identity constraints
+    and XSD 1.1 assertions read the value as a string (`01` was not the
+    `fixed` value `1`, two fields `1` and `01` were not one key).
+  - A facet of a type more than 100 links up was not applied: three items
+    were valid under a list's `maxLength` of 2, and a restriction at the end
+    of the chain could widen such a facet.
+  - From about 64 links, a facet that does not apply to the chain's datatype
+    was accepted, as was a `<xs:simpleContent>` restriction that widens a
+    bound of its base's content; from about 100, an enumeration written with
+    white space on a restriction of such a complex type matched no document,
+    and Element Declarations Consistent did not reach the particle of a base
+    more than 100 extensions away (one element name with two types was
+    accepted).
+  - An XPath cast or constructor to a schema type more than 256 links from
+    its built-in datatype was not found.
+
+  The default nesting limit (`SchemaSet::max_depth`, 128) refuses longer
+  chains, so by default chains of about 64 to 127 types were affected, and
+  every longer one where a caller raised the limit. The walks now run to the
+  end of the chain, with no work added per validated value. A simple type
+  that is derived from no built-in datatype (a compiled schema set holds
+  none) now has no valid value, where every value was valid. Documents that
+  were valid become invalid, a few invalid ones become valid, and schemas
+  that were accepted are refused; every earlier release has the defect.
 
 ### Performance
 

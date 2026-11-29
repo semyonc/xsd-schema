@@ -191,8 +191,9 @@ pub(crate) fn holds_lexical_qname(value: &XmlValue) -> bool {
 /// type can, a union with such a member type, a complex type whose simple
 /// content can.
 pub(crate) fn type_has_qname_values(type_key: TypeKey, schema_set: &SchemaSet) -> bool {
-    fn walk(type_key: TypeKey, schema_set: &SchemaSet, depth: u32) -> bool {
-        if depth > 64 {
+    fn walk(type_key: TypeKey, schema_set: &SchemaSet, depth: usize) -> bool {
+        // Every chain is read to its end (`SchemaSet::past_type_chain`).
+        if schema_set.past_type_chain(depth) {
             return false;
         }
         match type_key {
@@ -255,8 +256,9 @@ pub(crate) fn value_mixes_qname_values(
 /// item type can (`xs:IDREFS`, `xs:ENTITIES` included), a union with such a
 /// member type. Which members a value has is then decided by its typed value.
 pub(crate) fn type_has_id_family_values(type_key: TypeKey, schema_set: &SchemaSet) -> bool {
-    fn walk(type_key: TypeKey, schema_set: &SchemaSet, depth: u32) -> bool {
-        if depth > 64 {
+    fn walk(type_key: TypeKey, schema_set: &SchemaSet, depth: usize) -> bool {
+        // Every chain is read to its end (`SchemaSet::past_type_chain`).
+        if schema_set.past_type_chain(depth) {
             return false;
         }
         let TypeKey::Simple(sk) = type_key else {
@@ -1702,7 +1704,11 @@ fn normalized_literal_at<'a>(
     clock: Option<&SharedClock>,
 ) -> Option<std::borrow::Cow<'a, str>> {
     let mut current = type_key;
-    for _ in 0..100 {
+    // To the simple type at the end of the content's chain, however long
+    // (`SchemaSet::past_type_chain`).
+    let mut steps = 0;
+    while !schema_set.past_type_chain(steps) {
+        steps += 1;
         match current {
             TypeKey::Simple(sk) => {
                 let st = schema_set.arenas.simple_types.get(sk)?;
@@ -1760,7 +1766,11 @@ pub(crate) fn content_whitespace(
     schema_set: &SchemaSet,
 ) -> Option<WhitespaceMode> {
     let mut current = type_key;
-    for _ in 0..100 {
+    // To the simple type at the end of the content's chain, however long
+    // (`SchemaSet::past_type_chain`).
+    let mut steps = 0;
+    while !schema_set.past_type_chain(steps) {
+        steps += 1;
         match current {
             TypeKey::Simple(sk) => {
                 return match schema_set.arenas.simple_types.get(sk)?.variety {
@@ -2103,10 +2113,17 @@ fn check_xsd10_year_facets(
 }
 
 /// Walk the resolved_base_type chain from `sk` until we find a built-in type code.
-/// Returns `None` if no built-in ancestor is found (cycle guard at depth 100).
+///
+/// The chain is read to its end, however long: the step count
+/// (`SchemaSet::past_type_chain`) only keeps a broken arena from looping.
+/// `None` when the chain reaches no built-in type — a base that did not
+/// resolve; never the answer for a type of a compiled schema set, and never
+/// to be read as "any value is valid".
 pub(crate) fn resolve_type_code(sk: SimpleTypeKey, schema_set: &SchemaSet) -> Option<XmlTypeCode> {
     let mut current = sk;
-    for _ in 0..100 {
+    let mut steps = 0;
+    while !schema_set.past_type_chain(steps) {
+        steps += 1;
         if let Some(code) = schema_set.get_type_code(current) {
             return Some(code);
         }
@@ -2147,20 +2164,27 @@ fn validate_atomic_type_with(
     keep_normalized: bool,
     clock: Option<&SharedClock>,
 ) -> Result<SimpleTypeResult, ValidationError> {
-    let type_code = resolve_type_code(sk, schema_set);
+    // A chain that reaches no built-in datatype says nothing about the
+    // type's values: no value is valid against it (not "every value").
+    let Some(type_code) = resolve_type_code(sk, schema_set) else {
+        return Err(errors::error(
+            "cvc-datatype-valid",
+            "The simple type is derived from no built-in datatype",
+            None,
+        ));
+    };
 
     // Short-circuit for abstract base types — accept as untyped
-    match type_code {
-        Some(XmlTypeCode::AnySimpleType) | Some(XmlTypeCode::AnyAtomicType) | None => {
-            return Ok(SimpleTypeResult {
-                typed_value: XmlValue::untyped(value),
-                member_type: None,
-                normalized_value: None,
-            });
-        }
-        _ => {}
+    if matches!(
+        type_code,
+        XmlTypeCode::AnySimpleType | XmlTypeCode::AnyAtomicType
+    ) {
+        return Ok(SimpleTypeResult {
+            typed_value: XmlValue::untyped(value),
+            member_type: None,
+            normalized_value: None,
+        });
     }
-    let type_code = type_code.unwrap();
 
     let validator = match VALIDATOR_REGISTRY.get_by_code(type_code) {
         Some(v) => v,

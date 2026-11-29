@@ -736,17 +736,25 @@ impl ArenasGuard {
         &self.compiled_xpath
     }
 
+    /// An upper bound on the length of any chain of types: one more than
+    /// the number of simple and complex types (see
+    /// `SchemaSet::type_chain_bound`).
+    pub(crate) fn type_chain_bound(&self) -> usize {
+        self.inner.simple_types.len() + self.inner.complex_types.len() + 1
+    }
+
     /// Compute the effective (base-chain-merged) facet set for one simple type.
     /// Start from the most-derived facets, then `inherit_from` each base (fills
-    /// only missing values, so derived facets take priority). Cycle-guarded at
-    /// depth 100.
+    /// only missing values, so derived facets take priority), to the end of
+    /// the chain: a facet of any ancestor restricts the type. The step count
+    /// only keeps a broken arena from looping.
     fn compute_effective_facets(&self, sk: SimpleTypeKey) -> FacetSet {
         let Some(st) = self.inner.simple_types.get(sk) else {
             return FacetSet::new();
         };
         let mut facets = st.facets.clone();
         let mut current_base = st.resolved_base_type;
-        for _ in 0..100 {
+        for _ in 0..self.type_chain_bound() {
             match current_base {
                 Some(TypeKey::Simple(base_sk)) => match self.inner.simple_types.get(base_sk) {
                     Some(base_data) => {

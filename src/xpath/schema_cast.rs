@@ -124,9 +124,9 @@ pub(crate) fn schema_atomic_type(
 /// concrete built-in atomic type.
 fn nearest_built_in_code(schema_set: &SchemaSet, key: SimpleTypeKey) -> Option<XmlTypeCode> {
     let mut current = key;
-    // A compiled schema set has finite, acyclic derivation chains; the bound
-    // only protects against a malformed one.
-    for _ in 0..256 {
+    // A compiled schema set has finite, acyclic derivation chains, read to
+    // their end; the bound only protects against a malformed one.
+    for _ in 0..schema_set.type_chain_bound() {
         if let Some(code) = schema_set.get_type_code(current) {
             return match code {
                 XmlTypeCode::AnySimpleType | XmlTypeCode::AnyAtomicType => None,
