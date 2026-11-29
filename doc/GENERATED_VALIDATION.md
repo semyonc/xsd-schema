@@ -1,0 +1,315 @@
+# Generated Validation
+
+A usual business application works with a fixed set of schemas that is known
+when the project is created. The invoices, orders, tax messages or bank files
+it accepts are defined by schemas that are part of the project: they are
+checked in with its source, and they change with a release of the application,
+not while it runs.
+
+Such schemas can be compiled when the project is built, and this crate can do
+that from a build script:
+
+- the schema is checked when the project is built: a schema error fails the
+  build, not the first request;
+- its validation tables ship inside the binary: there is no schema file to
+  deploy, and no schema to compile when the program starts;
+- a valid document is answered by the tables, without the dynamic validator
+  and without a `SchemaSet`.
+
+Every error message still comes from the dynamic validator: the tables answer
+only "valid" or "don't know", and a document they do not accept is validated
+again by the dynamic validator, which reports exactly what it reports today.
+
+## Is it for you?
+
+It is for a program whose schemas are known when it is built: a service that
+accepts one family of messages, a batch job over invoice files, a gateway that
+filters documents before they reach the rest of a system.
+
+It is not for:
+
+- **a program that receives schemas while it runs** (an editor, a validation
+  service for any schema, a tool that reads `xsi:schemaLocation`): it compiles
+  them with [`SchemaSetBuilder`] and validates with [`SchemaValidator`], the
+  dynamic validator, which stays the complete one;
+- **a caller that needs typed values or the PSVI of every document**: the
+  tables decide validity only, so such a caller runs the dynamic validator
+  anyway (the module lends it its `SchemaSet` for that, below);
+- **input that is not in memory**: the tables read a byte slice, and a
+  document they do not accept is read again, so a `Read` source must be read
+  into memory first.
+
+## What it gives and what it costs
+
+Measured on this crate's development machine (Apple silicon, Rust 1.99.1,
+release builds) for three real schemas, with documents whose values are made
+up in the schemas' structure (the UBL one is the OASIS distribution's example
+invoice):
+
+| | NF-e 4.00 | FatturaPA 1.2 | UBL 2.1 Invoice |
+| --- | ---: | ---: | ---: |
+| Schema documents (embedded) | 5, 0.61 MB | 2, 0.08 MB | 14, 2.92 MB |
+| Generated module (Rust source) | 3.95 MB | 0.32 MB | 5.25 MB |
+| Build-script time, Cargo's default (`opt-level = 0`) | 1.14–1.22 s | 74–85 ms | 0.70–0.71 s |
+| Build-script time, `build-override` at `opt-level = 3` | 0.22–0.24 s | 13–16 ms | 98–100 ms |
+| Release binary calling `check` alone | 1.67 MB | 0.80 MB | 1.29 MB |
+| Release binary calling `validate` | 6.66 MB | 5.41 MB | 8.68 MB |
+| Small document | 10 items, 12 KB | 10 lines, 5.8 KB | the example, 19.6 KB |
+| `check` of it | 0.055 ms | 0.026 ms | 0.065 ms |
+| Large document | 990 items, 762 KB | 1,000 lines, 324 KB | 1,000 lines, 1.88 MB |
+| `check` of it | 4.3–4.4 ms | 1.1 ms | 6.0–6.8 ms |
+| `validate` of the small document when `check` does not answer it | 0.42 ms | 0.079 ms | 0.33 ms |
+| `validate` of the large document when `check` does not answer it | 32.6 ms | 3.8 ms | 26.2 ms |
+| Compiling the fallback `SchemaSet`, once per thread that needs it | 14–17 ms | 2.9–4.2 ms | 36–37 ms |
+
+The binary rows are the whole program: the second includes the dynamic
+validator and the embedded schema documents, which a program that calls only
+`check` does not link. The two `validate` rows are the cost of a document that
+falls back: they were measured on the same documents with a second root
+element appended, which the tables refuse at once and the dynamic validator
+reads to the end before it refuses.
+
+What it does not cover yet matters as much: the tables leave a document to the
+dynamic validator when it uses a construct they do not cover (below). For such
+documents `validate` costs `check` up to where it stopped, plus the dynamic
+validation.
+
+## Setting it up
+
+Three places in a project: the manifest, a build script and one line in the
+source.
+
+```toml
+[dependencies]
+xsd-schema = { version = "0.4", features = ["plan"] }
+
+[build-dependencies]
+xsd-schema = { version = "0.4", features = ["codegen"] }
+```
+
+`build.rs` names the schema and the module:
+
+```rust,no_run
+# #[cfg(feature = "codegen")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    xsd_schema::codegen::Configuration::new()
+        .schema("schemas/order/main/order.xsd")
+        .module("order")
+        .process()
+}
+# #[cfg(not(feature = "codegen"))]
+# fn main() {}
+```
+
+and the crate declares the module:
+
+```rust,ignore
+xsd_schema::include_validator!(pub order);
+```
+
+`process` compiles the schema (the documents it includes and imports are read
+too), builds the tables, and writes them with every schema document it read
+to `$OUT_DIR/order.rs`; `include_validator!` includes that file as the module
+`order`. Cargo runs the build script again when `build.rs` or any of those
+documents changes. A schema error, a pattern that is not an XSD regular
+expression included, fails the build script with the error and its location.
+
+The build dependency and the dependency must be the same version of this
+crate: a module written by another version does not compile, and says so. The
+generator (`codegen`) reads schemas as the `xsd11` build of this crate does;
+the dependency needs `plan`, and `xsd11` only for an XSD 1.1 schema
+(`Configuration::xsd_version`).
+
+`Configuration` has more settings: `root` limits the tables to documents with
+the given root elements, `map_location` reads a remote location (an `http:`
+import, say) from a file of the crate, since a build script fetches nothing,
+and `emit_report` writes what the tables do not cover, and why.
+
+The generator runs unoptimized by default, as every build script does. For a
+large schema, building it optimized cuts the build script's time (the table
+above) at the cost of compiling the generator once more:
+
+```toml
+[profile.dev.build-override]
+opt-level = 3
+[profile.release.build-override]
+opt-level = 3
+```
+
+## The module's three functions
+
+<!-- the fixture: tests/codegen-fixture/tests/guide.rs -->
+```rust,ignore
+use xsd_schema::plan::{Scratch, UnknownReason, ValidateError, Verdict};
+
+/// Accepts an order, or says why not, in the dynamic validator's words.
+pub fn receive(document: &[u8]) -> Result<(), String> {
+    match order::validate(document) {
+        Ok(()) => Ok(()),
+        Err(ValidateError::Invalid(report)) => Err(report
+            .errors()
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+```
+
+`validate` is what most programs call. It runs the tables first; for a
+document they do not answer `Valid` it runs the dynamic validator, over a
+`SchemaSet` compiled from the embedded schema documents. It returns `Ok`
+exactly when the dynamic validator accepts the document, and otherwise what
+that validator found: `ValidateError::Invalid` with its errors (and warnings),
+`ValidateError::Drive` when the document is not well-formed or breaks one of
+the default parse limits. Warnings of an accepted document are not reported:
+a document the tables accept is never run through the dynamic validator.
+
+For an XSD 1.1 module, `validate` evaluates assertions (`xs:assert`), which
+the default validation flags of the dynamic validator leave out.
+
+<!-- the fixture: tests/codegen-fixture/tests/guide.rs -->
+```rust,ignore
+use std::cell::RefCell;
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
+}
+
+/// Whether the tables alone accept the document; if not, where they stopped.
+pub fn fast_path(document: &[u8]) -> Result<(), UnknownReason> {
+    SCRATCH.with(|s| match order::check(document, &mut s.borrow_mut()) {
+        Verdict::Valid => Ok(()),
+        Verdict::Unknown(reason) => Err(reason),
+    })
+}
+```
+
+`check` is the tables alone. It never touches a `SchemaSet`, and a program
+that calls nothing else does not even link the schema documents. It answers
+`Verdict::Valid` only for a document the dynamic validator accepts, and
+`Verdict::Unknown` for every other: **`Unknown` does not mean invalid**, it
+means "ask the dynamic validator". Its `UnknownReason` says where the tables
+stopped (a construct they do not cover, a value they did not accept, the
+structure), which, counted over a program's documents, shows what keeps them
+from the fast path. `check` reports no warnings, and its `Valid` is the
+verdict of the dynamic validator with its default flags and parse limits: a
+program that validates with other flags (`STRICT_MODE`, say) does not take it
+as its own.
+
+`Scratch` holds the buffers `check` works in. Keep one per thread or task: it
+holds no state from one call to the next, so it serves every module, and a
+task that moves to another thread takes it along.
+
+<!-- the fixture: tests/codegen-fixture/tests/guide.rs -->
+```rust,ignore
+use xsd_schema::validation::{
+    drive_quick_xml_bytes, CollectingValidationSink, SchemaValidator, ValidationFlags,
+};
+
+/// The errors of the dynamic validator with warnings counted as errors.
+pub fn strict_errors(document: &[u8]) -> Result<usize, String> {
+    order::with_schema_set(|set| {
+        let flags = ValidationFlags::default() | ValidationFlags::STRICT_MODE;
+        let validator = SchemaValidator::new(set, flags);
+        let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+        let mut runtime = validator.start_run(CollectingValidationSink {
+            errors: &mut errors,
+            warnings: &mut warnings,
+        });
+        let outcome = drive_quick_xml_bytes(document, &mut runtime, set);
+        drop(runtime);
+        outcome.map(|_| errors.len()).map_err(|e| e.to_string())
+    })
+    .map_err(|e| e.to_string())?
+}
+```
+
+`with_schema_set` lends this thread's `SchemaSet`, the one `validate` falls
+back to, for anything else: typed values and the PSVI, other flags, other
+parse limits (`ValidationRuntime::set_parse_limits`), another validation
+root. Preparing a `SchemaValidator` over it took 0.06 ms (FatturaPA),
+0.27 ms (NF-e) and 0.57–0.83 ms (UBL) on the same machine.
+
+The code of this section is compiled and run as the tests of the fixture crate
+`tests/codegen-fixture` (a crate with a real build script, in the repository),
+and a test of this crate checks that each block above is in that file as it is
+written here. The `build.rs` block is compiled as a doctest.
+
+## Threads and the fallback
+
+The tables are plain `static` data, read by every thread at once; the module
+asserts at compile time that they are `Sync`. Nothing is copied per thread.
+
+The fallback `SchemaSet` is not `Sync`, so each thread that needs one compiles
+its own, from the embedded documents, on its first need, and keeps it for the
+thread's life. A thread whose documents the tables all accept never compiles
+one, so a service whose documents are covered and valid pays no compile at
+start-up. A thread that does need it pays the compile once (the last row of
+the table). Two consequences:
+
+- a pool of worker threads compiles at most one set per worker, and holds it
+  in memory as long as the worker lives;
+- a program that starts a thread per document pays the compile in every such
+  thread that meets a document the tables do not accept. Keep such work on
+  long-lived threads.
+
+`validate`, `with_schema_set` and `check` may be called from inside
+`with_schema_set`; they reach the same set.
+
+## When the schema does not compile at run time
+
+The build script compiles the schema as the `xsd11` build of this crate does.
+A program built **without** `xsd11` compiles the embedded documents with its
+own engine. The difference known between the two is in the regular
+expressions of pattern facets: the build without `xsd11` accepts some patterns
+that are not XSD regular expressions, and the generator refuses those, so they
+never reach a module. In the W3C XSD 1.0 test suite, no schema that the
+`xsd11` build accepts is refused by the build without it. Should one be, the
+outcome is defined:
+
+- `validate` and `with_schema_set` return `ValidateError::Schema` and
+  `SchemaUnavailable` (with the schema error) on every call, in every thread,
+  from the first: in a build without `xsd11` the first `Ok` of the process
+  waits until one thread has compiled the set, so `validate` never accepts a
+  document its build could not validate;
+- `check` is not affected: it reads the tables only.
+
+In a build with `xsd11` the generator has compiled the embedded documents
+itself, from memory and by their keys, before it wrote the module, so the
+fallback compiles there.
+
+## Coverage
+
+In this release the tables leave a document to the dynamic validator when it
+meets, among others: `xsi:type` and `xsi:nil`, substitution groups, wildcards,
+`xs:all`, mixed content, list and union types, `xs:ID` references
+(`xs:IDREF`), `xs:QName` values, identity constraints other than an
+`xs:unique` over one attribute of the selected children, abstract types and
+elements, and the XSD 1.1 assertions and type alternatives. Such a document is
+still validated, by the dynamic validator: coverage changes speed, never the
+verdict. `Configuration::emit_report(true)` lists what a schema uses of these.
+
+## The embedded schema documents
+
+The module embeds every schema document the build script read, byte for byte,
+in the program's binary when it calls `validate` or `with_schema_set`. Check
+that their licences allow that: most standards bodies publish their schemas
+for such use, but not all.
+
+Each document is embedded under a key: the path relative to the crate root
+(with `/` between the parts) as the documents name each other, or the remote
+location a `map_location` maps to a file. A document outside the crate root is
+keyed with `..` from the crate root, so the key spells the directories on the
+way, which may hold a user name; keep schemas inside the crate to avoid that.
+At run time the documents are found by their keys and nothing else is read:
+no file and no network. A message that cites a schema document (an assertion
+error, say) names it as `xsd-schema-module:///<key>`, and that is also the
+base URI an assertion sees.
+
+The generated file names no path of the machine that built it, and it is the
+same from any directory and any host.
+
+[`SchemaSetBuilder`]: https://docs.rs/xsd-schema/latest/xsd_schema/struct.SchemaSetBuilder.html
+[`SchemaValidator`]: https://docs.rs/xsd-schema/latest/xsd_schema/validation/struct.SchemaValidator.html

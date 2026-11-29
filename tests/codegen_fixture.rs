@@ -183,6 +183,8 @@ fn the_fixture_builds_from_clean_and_matches_the_in_process_plans() {
         assert!(out.contains("test result: ok. 6 passed"), "{out}");
         let functions = format!("test result: ok. {functions} passed");
         assert!(out.contains(&functions), "{out}");
+        // The guide's examples (`tests/guide.rs`).
+        assert!(out.contains("test result: ok. 1 passed"), "{out}");
         let mut args = vec!["clippy", "--all-targets"];
         args.extend_from_slice(features);
         args.extend_from_slice(&["--", "-D", "warnings"]);

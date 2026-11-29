@@ -13,8 +13,10 @@
 //!
 //! The guides in `doc/` of the repository walk through the API: the
 //! Introduction for the entry points, the Architecture Overview, the
-//! Extensibility guide, Implementation Limits, and — coming from 0.3.x —
-//! Upgrading to 0.4 (from 0.2.x: What's New in 0.3 and Upgrading to 0.3).
+//! Extensibility guide, Generated Validation (validation tables written by a
+//! build script, for schemas known when a project is built), Implementation
+//! Limits, and — coming from 0.3.x — Upgrading to 0.4 (from 0.2.x: What's New
+//! in 0.3 and Upgrading to 0.3).
 //!
 //! # Entry Points
 //!
@@ -244,6 +246,12 @@ pub mod __plan {
 /// `.module("invoice")` wrote (feature `codegen` of the build dependency).
 /// Attributes and doc comments before the visibility go to the module.
 ///
+/// The module has three functions: `check(&[u8], &mut Scratch) -> Verdict`
+/// (the tables alone), `validate(&[u8]) -> Result<(), ValidateError>` (the
+/// tables, then the dynamic validator) and `with_schema_set(|set| …)` (the
+/// set `validate` falls back to). The [`plan`](crate::plan) module says what
+/// they answer.
+///
 /// The build dependency and the dependency must be the same version of this
 /// crate: a module written by another version does not compile, with a
 /// message that says so. The dependency needs `plan`, and `xsd11` only for an
@@ -370,6 +378,8 @@ mod doc_guides {
     struct BufferDocumentOverview;
     #[doc = include_str!("../doc/EXTENSIBILITY.md")]
     struct Extensibility;
+    #[doc = include_str!("../doc/GENERATED_VALIDATION.md")]
+    struct GeneratedValidation;
     #[doc = include_str!("../doc/IMPLEMENTATION_LIMITS.md")]
     struct ImplementationLimits;
     #[cfg_attr(feature = "compose", doc = include_str!("../doc/COMPOSE.md"))]
