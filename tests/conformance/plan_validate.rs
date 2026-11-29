@@ -137,7 +137,7 @@ fn embed(
     let docs = Documents {
         schemas,
         entries,
-        locations: Vec::new(),
+        links: Vec::new(),
         xsd11,
     };
     Some((docs, plan::build(set).0))

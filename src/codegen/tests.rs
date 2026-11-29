@@ -154,7 +154,29 @@ fn every_document_read_is_embedded_under_a_relative_key() {
         env!("CARGO_PKG_VERSION")
     )));
     assert_eq!(g.fallback.entries, ["schema/main/order.xsd"]);
-    assert!(g.fallback.locations.is_empty());
+    // Each directive, with the document it led to (the XML namespace's
+    // import names no location: the catalog's is asked for).
+    assert_eq!(
+        g.fallback.links,
+        [
+            (
+                "schema/main/order.xsd",
+                "../common/common.xsd",
+                "schema/common/common.xsd"
+            ),
+            (
+                "schema/main/order.xsd",
+                "embedded://xml.xsd",
+                "embedded://xml.xsd"
+            ),
+            (
+                "schema/main/order.xsd",
+                "parts.xsd",
+                "schema/main/parts.xsd"
+            ),
+        ]
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+    );
     // The fallback reads no file: the same set once the files are gone.
     let gone = dir.path().to_path_buf();
     drop(dir);
@@ -314,11 +336,19 @@ fn an_absolute_location_in_a_document_is_found_by_its_key() {
     let g = c.generate(dir.path()).expect("generate");
     assert_eq!(keys(&g.source), ["lib/t.xsd", "lib/u.xsd", "main.xsd"]);
     let mut expected = vec![
-        (path.clone(), "lib/t.xsd".to_string()),
-        (file_uri.clone(), "lib/u.xsd".to_string()),
+        (
+            "main.xsd".to_string(),
+            path.clone(),
+            "lib/t.xsd".to_string(),
+        ),
+        (
+            "main.xsd".to_string(),
+            file_uri.clone(),
+            "lib/u.xsd".to_string(),
+        ),
     ];
     expected.sort();
-    assert_eq!(g.fallback.locations, expected);
+    assert_eq!(g.fallback.links, expected);
     drop(dir);
     the_fallback_is_the_generators_set(&c, &g);
 }
@@ -739,7 +769,245 @@ fn two_documents_one_key_through_a_link_is_an_error_naming_it() {
     c.schema("main.xsd").module("m");
     let err = c.generate(&krate).err().expect("refused");
     assert!(
-        err.contains("two schema documents are named common.xsd"),
+        err.contains("two different schema documents are named common.xsd"),
         "{err}"
     );
+}
+
+/// One document reached by spellings that a file system and a URI resolve
+/// differently: the fallback follows the directives where they led the
+/// generator, so its set is the generator's, and `validate` answers as the
+/// dynamic validator over the files does.
+mod spellings {
+    use super::*;
+    use crate::plan::fallback::{Compiled, ValidateError};
+
+    /// A document without a namespace (included as a chameleon).
+    const C: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="item"><xs:simpleType><xs:list itemType="xs:int"/></xs:simpleType></xs:element>
+      <xs:element name="one" type="xs:int"/>
+    </xs:schema>"#;
+
+    fn includer(ns: &str, location: &str) -> String {
+        format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="{ns}">
+              <xs:include schemaLocation="{location}"/><xs:element name="root" type="xs:string"/>
+            </xs:schema>"#
+        )
+    }
+
+    /// The dynamic validator over the set compiled from the files, as a
+    /// program would: `Ok`, or the error codes.
+    fn ordinary(root: &Path, entries: &[&str], document: &[u8]) -> Result<(), Vec<&'static str>> {
+        let mut b = crate::SchemaSetBuilder::new();
+        for e in entries {
+            b.try_add(&canonical_or_joined(&root.join(e))).expect("add");
+        }
+        let set = b.compile().expect("compile").into_schema_set();
+        let docs = crate::plan::fallback::Documents::default();
+        let _ = docs;
+        let validator = crate::validation::SchemaValidator::new(
+            &set,
+            crate::validation::ValidationFlags::default(),
+        );
+        let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+        let mut runtime = validator.start_run(crate::validation::CollectingValidationSink {
+            errors: &mut errors,
+            warnings: &mut warnings,
+        });
+        let outcome = crate::validation::drive_quick_xml_bytes(document, &mut runtime, &set);
+        drop(runtime);
+        match outcome {
+            Ok(o)
+                if errors.is_empty()
+                    && o.root_validity == Some(crate::validation::SchemaValidity::Valid) =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(errors.iter().map(|e| e.constraint).collect()),
+            Err(_) => Err(vec!["drive"]),
+        }
+    }
+
+    fn fallback(g: &Generated, document: &[u8]) -> Result<(), Vec<&'static str>> {
+        let compiled = Compiled::compile(&g.fallback).expect("the fallback compiles");
+        match compiled.dynamic(document) {
+            Ok(()) => Ok(()),
+            Err(ValidateError::Invalid(i)) => {
+                Err(i.errors().iter().map(|e| e.constraint).collect())
+            }
+            Err(_) => Err(vec!["drive"]),
+        }
+    }
+
+    /// Generate a module from `files` (written into a fresh crate) with
+    /// `entries`, and compare the fallback with the files for each namespace.
+    #[track_caller]
+    fn same(name: &str, files: &[(&str, String)], entries: &[&str], namespaces: &[&str]) {
+        let dir = TempDir::new(name);
+        for (path, text) in files {
+            dir.write(path, text.as_bytes());
+        }
+        same_in(&dir, entries, namespaces);
+    }
+
+    #[track_caller]
+    fn same_in(dir: &TempDir, entries: &[&str], namespaces: &[&str]) {
+        let mut c = Configuration::new();
+        for e in entries {
+            c.schema(e);
+        }
+        c.module("m");
+        let g = c.generate(dir.path()).expect("generate");
+        the_fallback_is_the_generators_set(&c, &g);
+        for ns in namespaces {
+            for doc in [
+                format!(r#"<item xmlns="{ns}">1 2</item>"#),
+                format!(r#"<one xmlns="{ns}">5</one>"#),
+            ] {
+                assert_eq!(
+                    fallback(&g, doc.as_bytes()),
+                    ordinary(dir.path(), entries, doc.as_bytes()),
+                    "{doc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_double_slash() {
+        same(
+            "sp_slash",
+            &[
+                ("a.xsd", includer("urn:a", "sub/c.xsd")),
+                ("b.xsd", includer("urn:b", "sub//c.xsd")),
+                ("sub/c.xsd", C.into()),
+            ],
+            &["a.xsd", "b.xsd"],
+            &["urn:a", "urn:b"],
+        );
+        // The only spelling: the build script wrote no module before.
+        same(
+            "sp_slash_only",
+            &[
+                ("a.xsd", includer("urn:a", ".//c.xsd")),
+                ("c.xsd", C.into()),
+            ],
+            &["a.xsd"],
+            &["urn:a"],
+        );
+    }
+
+    #[test]
+    fn a_fragment_and_a_percent_encoding() {
+        same(
+            "sp_frag",
+            &[
+                ("a.xsd", includer("urn:a", "c.xsd#frag")),
+                ("c.xsd", C.into()),
+            ],
+            &["a.xsd", "c.xsd"],
+            &["urn:a", ""],
+        );
+        same(
+            "sp_pct",
+            &[
+                ("a.xsd", includer("urn:a", "c.xsd")),
+                ("b.xsd", includer("urn:b", "%63.xsd")),
+                ("c.xsd", C.into()),
+            ],
+            &["a.xsd", "b.xsd"],
+            &["urn:a", "urn:b"],
+        );
+    }
+
+    #[test]
+    fn a_missing_absolute_location() {
+        same(
+            "sp_abs_missing",
+            &[
+                // Absent on this machine, and the key `schemas/c.xsd` as a URI
+                // path.
+                ("a.xsd", includer("urn:a", "/schemas/c.xsd")),
+                ("b.xsd", includer("urn:b", "schemas/c.xsd")),
+                ("schemas/c.xsd", C.into()),
+            ],
+            &["a.xsd", "b.xsd"],
+            &["urn:a", "urn:b"],
+        );
+    }
+
+    #[test]
+    fn a_backslash_in_a_file_name() {
+        // Where `\` is no separator, a file may be called `sub\c.xsd`.
+        same(
+            "sp_backslash",
+            &[
+                ("a.xsd", includer("urn:a", "sub\\c.xsd")),
+                ("sub\\c.xsd", C.into()),
+            ],
+            &["a.xsd"],
+            &["urn:a"],
+        );
+    }
+
+    /// Without the links, the fallback reads the `//` spelling as another
+    /// document: the comparison the generator makes before it writes a
+    /// module sees it.
+    #[test]
+    fn the_generators_comparison_sees_another_set() {
+        let dir = TempDir::new("sp_compare");
+        dir.write("a.xsd", includer("urn:a", "sub/c.xsd").as_bytes());
+        dir.write("b.xsd", includer("urn:b", "sub//c.xsd").as_bytes());
+        dir.write("sub/c.xsd", C.as_bytes());
+        let mut c = Configuration::new();
+        c.schema("a.xsd").schema("b.xsd").module("m");
+        let g = c.generate(dir.path()).expect("generate");
+        let shape_of = |docs: &crate::plan::fallback::Documents| {
+            let (set, keys) = crate::plan::fallback::compile_set_keyed(docs).expect("compiles");
+            shape(&set, |b| keys.get(b).cloned().unwrap_or_default())
+        };
+        let mut without = g.fallback.clone();
+        without.links.clear();
+        let (a, b) = (shape_of(&g.fallback), shape_of(&without));
+        assert_ne!(a, b);
+        assert!(
+            first_difference_of_shapes(&a, &b).contains("sub/c.xsd"),
+            "{}",
+            first_difference_of_shapes(&a, &b)
+        );
+    }
+
+    /// A path and a `file:` URI of one document, chameleon-included into two
+    /// namespaces: one document read twice, embedded once.
+    #[test]
+    fn a_path_and_a_file_uri_of_one_document() {
+        let dir = TempDir::new("sp_path_uri");
+        let root = std::fs::canonicalize(dir.path()).expect("root");
+        let path = root.join("lib/c.xsd").to_string_lossy().into_owned();
+        let uri = format!("file://{path}");
+        dir.write("lib/c.xsd", C.as_bytes());
+        dir.write("a.xsd", includer("urn:a", &path).as_bytes());
+        dir.write("b.xsd", includer("urn:b", &uri).as_bytes());
+        same_in(&dir, &["a.xsd", "b.xsd"], &["urn:a", "urn:b"]);
+    }
+
+    #[test]
+    fn a_link_and_a_case_variant() {
+        let dir = TempDir::new("sp_link");
+        dir.write("a.xsd", includer("urn:a", "link/c.xsd").as_bytes());
+        dir.write("b.xsd", includer("urn:b", "real/c.xsd").as_bytes());
+        dir.write("real/c.xsd", C.as_bytes());
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).expect("link");
+        same_in(&dir, &["a.xsd", "b.xsd"], &["urn:a", "urn:b"]);
+
+        let dir = TempDir::new("sp_case");
+        dir.write("a.xsd", includer("urn:a", "c.xsd").as_bytes());
+        dir.write("b.xsd", includer("urn:b", "C.xsd").as_bytes());
+        dir.write("c.xsd", C.as_bytes());
+        // Only where the file system folds case does `C.xsd` name `c.xsd`.
+        if dir.path().join("C.xsd").is_file() {
+            same_in(&dir, &["a.xsd", "b.xsd"], &["urn:a", "urn:b"]);
+        }
+    }
 }

@@ -317,7 +317,8 @@ impl Configuration {
                 ));
             }
         }
-        let (set, read, maps_used) = self.compile(&root)?;
+        let compiled = self.compile(&root)?;
+        let (set, read, maps_used) = (&compiled.set, &compiled.read, &compiled.maps_used);
         let mut warnings = Vec::new();
         for (from, to) in &self.maps {
             if !maps_used.contains(from) {
@@ -392,13 +393,13 @@ impl Configuration {
             ));
         }
 
-        let (data, report) = plan::build_roots(&set, &self.roots)
+        let (data, report) = plan::build_roots(set, &self.roots)
             .map_err(|e| format!("xsd-schema codegen: `Configuration::root`: {e}"))?;
 
         // The documents, keyed as the module embeds them: by the locations
         // the schema documents name them by (`document_keys`).
-        let mapped: BTreeMap<String, String> = self.mapped_targets(&root, &maps_used);
-        let keys = self.document_keys(&set, manifest, &root, &mapped);
+        let mapped: BTreeMap<String, String> = self.mapped_targets(&root, maps_used);
+        let keys = self.document_keys(set, manifest, &root, &mapped);
         let mut documents: Vec<(String, Vec<u8>)> = Vec::new();
         let mut watch: BTreeSet<PathBuf> = watch_dirs;
         let mut identities = BTreeSet::new();
@@ -421,13 +422,16 @@ impl Configuration {
             documents.push((key, bytes.clone()));
         }
         documents.sort();
+        // One document read under two locations (a path and a `file:` URI of
+        // it, say) is one document.
+        documents.dedup();
         // One key, one document.
         for pair in documents.windows(2) {
             if pair[0].0 == pair[1].0 {
                 return Err(format!(
-                    "xsd-schema codegen: two schema documents are named {}: a link to a directory \
-                     on the way, and `..` after it, lead the locations the documents write to two \
-                     files; give them locations of their own",
+                    "xsd-schema codegen: two different schema documents are named {}: a link to a \
+                     directory on the way, and `..` after it, lead the locations the documents \
+                     write to two files; give them locations of their own",
                     pair[0].0
                 ));
             }
@@ -441,8 +445,29 @@ impl Configuration {
             }
         }
 
-        let (entries, locations) = self.entries_and_locations(&set, &root, &keys)?;
-        let source = self.module_source(&data, &documents, &entries, &locations);
+        // Every document's key, by its base URI in this set.
+        let mut key_of_base = BTreeMap::new();
+        for d in &set.documents {
+            let key = if d.base_uri.starts_with("embedded://") {
+                d.base_uri.clone()
+            } else {
+                match keys.get(&d.base_uri) {
+                    Some(key) => key.clone(),
+                    None => {
+                        let path = crate::parser::uri::file_uri_to_path(&d.base_uri)
+                            .unwrap_or_else(|| PathBuf::from(&d.base_uri));
+                        let canonical = canonical_or_joined(&path);
+                        keys.get(&canonical)
+                            .cloned()
+                            .unwrap_or_else(|| relative_key(Path::new(&canonical), &root))
+                    }
+                }
+            };
+            key_of_base.insert(d.base_uri.clone(), key);
+        }
+        let entries = self.entries(&root, &keys)?;
+        let links = self.links(&root, &compiled, &key_of_base)?;
+        let source = self.module_source(&data, &documents, &entries, &links);
         let report_text = report_text(module, &report, &documents);
         let fallback = crate::plan::fallback::Documents {
             schemas: documents
@@ -450,20 +475,31 @@ impl Configuration {
                 .map(|(k, b)| (k.clone(), std::borrow::Cow::Owned(b.clone())))
                 .collect(),
             entries,
-            locations,
+            links,
             xsd11: self.version == XsdVersion::V1_1,
         };
         // The module's fallback compiles these documents from memory, by
-        // their keys: here first, in the build that compiled the schema, so
-        // that a module whose documents do not find each other that way is
-        // never written. (A build of the program with `xsd11` compiles them
-        // with this same code.)
-        crate::plan::fallback::compile_set(&fallback).map_err(|e| {
-            format!(
-                "xsd-schema codegen: internal: the embedded schema documents, read by their keys, \
-                 do not give the schema: {e}"
+        // their keys and the links: here first, in the build that compiled
+        // the schema, and it must give this set (the same documents in the
+        // same namespaces, composed by the same directives), or no module is
+        // written. (A build of the program with `xsd11` compiles them with
+        // this same code.)
+        let (other, other_key) =
+            crate::plan::fallback::compile_set_keyed(&fallback).map_err(|e| {
+                format!(
+                "xsd-schema codegen: the schema documents, read from memory by their keys, do not \
+                 give this schema: {e}"
             )
-        })?;
+            })?;
+        let ours = shape(set, |b| key_of_base.get(b).cloned().unwrap_or_default());
+        let theirs = shape(&other, |b| other_key.get(b).cloned().unwrap_or_default());
+        if ours != theirs {
+            return Err(format!(
+                "xsd-schema codegen: the schema documents, read from memory by their keys, give \
+                 another set than the files: {}",
+                first_difference_of_shapes(&ours, &theirs)
+            ));
+        }
         Ok(Generated {
             source,
             report: report_text,
@@ -538,19 +574,9 @@ impl Configuration {
         out
     }
 
-    /// What the module's fallback needs besides the documents: the keys of
-    /// the documents given to [`schema`](Self::schema), in order (the ones
-    /// it compiles), and every absolute location a directive writes (a path
-    /// or a `file:` URI, which name a file of this machine), each with the
-    /// key of the document it reached, sorted. Relative locations and other
-    /// URIs need no entry: a key resolves against another as the location
-    /// does.
-    fn entries_and_locations(
-        &self,
-        set: &SchemaSet,
-        root: &Path,
-        keys: &BTreeMap<String, String>,
-    ) -> Result<(Vec<String>, Locations), String> {
+    /// The keys of the documents given to [`schema`](Self::schema), in
+    /// order: the ones the module's fallback compiles.
+    fn entries(&self, root: &Path, keys: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
         let mut entries = Vec::new();
         for schema in &self.schemas {
             let canonical = canonical_or_joined(&root.join(schema));
@@ -562,30 +588,7 @@ impl Configuration {
             })?;
             entries.push(key.clone());
         }
-        let mut locations = BTreeSet::new();
-        for e in &set.composition_edges {
-            // As `edge_key` reads it.
-            let written = e
-                .schema_location
-                .split('#')
-                .next()
-                .unwrap_or_default()
-                .replace('\\', "/");
-            let absolute = match crate::parser::uri::scheme(&written) {
-                Some(_) => crate::parser::uri::file_uri_to_path(&written).is_some(),
-                None => Path::new(&written).is_absolute(),
-            };
-            let Some(target) = e.target_doc.and_then(|t| set.documents.get(t as usize)) else {
-                continue;
-            };
-            if !absolute {
-                continue;
-            }
-            if let Some(key) = keys.get(&target.base_uri) {
-                locations.insert((e.schema_location.clone(), key.clone()));
-            }
-        }
-        Ok((entries, locations.into_iter().collect()))
+        Ok(entries)
     }
 
     /// The absolute target of each used mapping, to the first `from` (in
@@ -603,36 +606,49 @@ impl Configuration {
         out
     }
 
-    /// Compile the schema set, reading through the recording loader.
-    fn compile(&self, root: &Path) -> Result<(SchemaSet, Recorded, BTreeSet<String>), String> {
+    /// The rewriter of `map_location`: a mapped location to its file.
+    fn map_rewriter(&self, root: &Path) -> MapRewriter {
+        MapRewriter {
+            maps: self
+                .maps
+                .iter()
+                .map(|(from, to)| {
+                    (
+                        from.clone(),
+                        crate::parser::uri::normalize(from),
+                        canonical_or_joined(&root.join(to)),
+                    )
+                })
+                .collect(),
+            used: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// Compile the schema set, reading through the recording loader, and
+    /// recording every directive's request (its location as written and the
+    /// base URI of the document that writes it).
+    fn compile(&self, root: &Path) -> Result<Compiled, String> {
         let recorded = Arc::new(Mutex::new(Recorded::default()));
         let loader = RecordingLoader {
             recorded: Arc::clone(&recorded),
         };
         let mut resolver = SchemaResolver::with_loader(Box::new(loader));
         resolver.catalog_mut().add_xml_catalog();
-        let maps: Vec<(String, String, String)> = self
-            .maps
-            .iter()
-            .map(|(from, to)| {
-                (
-                    from.clone(),
-                    crate::parser::uri::normalize(from),
-                    canonical_or_joined(&root.join(to)),
-                )
-            })
-            .collect();
-        let used = Arc::new(Mutex::new(BTreeSet::new()));
-        let used_in = Arc::clone(&used);
+        let maps = Arc::new(self.map_rewriter(root));
+        let maps_in = Arc::clone(&maps);
+        let requests = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let requests_in = Arc::clone(&requests);
         resolver.set_location_rewriter(
             move |request: &LocationRequest<'_>, _: &SchemaResolver| -> Option<String> {
-                let normalized = crate::parser::uri::scheme(request.location)
-                    .map(|_| crate::parser::uri::normalize(request.location));
-                let (from, _, to) = maps.iter().find(|(from, norm, _)| {
-                    request.location == from || normalized.as_deref() == Some(norm.as_str())
-                })?;
-                lock(&used_in).insert(from.clone());
-                Some(to.clone())
+                if let Some(kind) = request.kind {
+                    lock(&requests_in).insert(Request {
+                        location: request.location.to_string(),
+                        base_uri: request.base_uri.to_string(),
+                        kind,
+                        namespace: request.namespace.map(str::to_string),
+                    });
+                }
+                maps_in.rewrite(request)
             },
         );
         let mut builder = SchemaSetBuilder::with_resolver(resolver, self.version);
@@ -647,8 +663,80 @@ impl Configuration {
             .map_err(|e| format!("xsd-schema codegen: the schema does not compile: {e}"))?;
         let set = compiled.into_schema_set();
         let read = std::mem::take(&mut *lock(&recorded));
-        let used = std::mem::take(&mut *lock(&used));
-        Ok((set, read, used))
+        let used = std::mem::take(&mut *lock(&maps.used));
+        let requests = std::mem::take(&mut *lock(&requests));
+        Ok(Compiled {
+            set,
+            read,
+            maps_used: used,
+            requests,
+        })
+    }
+
+    /// Where each directive led this compile: (the key of the document that
+    /// writes it, its location as written, the key of the document it read,
+    /// or `""` when it read none). A module's fallback follows these, not its
+    /// own resolution of the location: the generator reads files, the
+    /// fallback reads keys, and the two resolve some spellings differently
+    /// (`//`, `\` on Windows, case and links on a file system that folds
+    /// them, `%XX`, a `#` in a file name, a file that is missing here).
+    fn links(
+        &self,
+        root: &Path,
+        compiled: &Compiled,
+        key_of_base: &BTreeMap<String, String>,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        // The generator's resolver, asked again: the same rewriter, the same
+        // resolution, so each request resolves to what it resolved to.
+        let mut resolver = SchemaResolver::with_loader(Box::new(EmbeddedLoader::new()));
+        let maps = self.map_rewriter(root);
+        resolver.set_location_rewriter(
+            move |request: &LocationRequest<'_>, _: &SchemaResolver| -> Option<String> {
+                maps.rewrite(request)
+            },
+        );
+        // A document's identity (its canonical location), to its key.
+        let mut key_of_identity = BTreeMap::new();
+        for d in &compiled.set.documents {
+            if let Some(key) = key_of_base.get(&d.base_uri) {
+                key_of_identity.insert(
+                    crate::parser::resolver::document_identity(&d.base_uri),
+                    key.clone(),
+                );
+            }
+        }
+        let mut links = BTreeSet::new();
+        for r in &compiled.requests {
+            let Some(source) = key_of_base.get(&r.base_uri) else {
+                return Err(format!(
+                    "xsd-schema codegen: internal: no key for {}, which names {}",
+                    r.base_uri, r.location
+                ));
+            };
+            let target = resolver
+                .directive_target(
+                    &r.location,
+                    &r.base_uri,
+                    Some(r.kind),
+                    r.namespace.as_deref(),
+                )
+                .ok()
+                .map(|t| crate::parser::resolver::document_identity(&t))
+                .and_then(|identity| key_of_identity.get(&identity).cloned())
+                .unwrap_or_default();
+            links.insert((source.clone(), r.location.clone(), target));
+        }
+        // One location in one document leads to one document.
+        let all: Vec<(String, String, String)> = links.into_iter().collect();
+        for pair in all.windows(2) {
+            if pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 {
+                return Err(format!(
+                    "xsd-schema codegen: {} names {} twice, and it led to two documents ({} and {})",
+                    pair[0].0, pair[0].1, pair[0].2, pair[1].2
+                ));
+            }
+        }
+        Ok(all)
     }
 
     /// The generated module's text.
@@ -657,7 +745,7 @@ impl Configuration {
         data: &PlanData,
         documents: &[(String, Vec<u8>)],
         entries: &[String],
-        locations: &[(String, String)],
+        links: &[(String, String, String)],
     ) -> String {
         let mut h = Fnv::new();
         for (key, bytes) in documents {
@@ -691,16 +779,23 @@ impl Configuration {
         }
         out.push_str("];\n");
         let entries: Vec<String> = entries.iter().map(|e| str_literal(e)).collect();
-        let locations: Vec<String> = locations
+        let links: Vec<String> = links
             .iter()
-            .map(|(from, key)| format!("({}, {})", str_literal(from), str_literal(key)))
+            .map(|(source, location, target)| {
+                format!(
+                    "({}, {}, {})",
+                    str_literal(source),
+                    str_literal(location),
+                    str_literal(target)
+                )
+            })
             .collect();
         let _ = write!(
             out,
             "{}",
             MODULE_ITEMS
                 .replace("@ENTRIES@", &entries.join(", "))
-                .replace("@LOCATIONS@", &locations.join(", "))
+                .replace("@LINKS@", &links.join(", "))
                 .replace(
                     "@XSD11@",
                     if self.version == XsdVersion::V1_1 {
@@ -714,10 +809,6 @@ impl Configuration {
     }
 }
 
-/// Absolute locations as the documents write them, each with the key of the
-/// document it names.
-type Locations = Vec<(String, String)>;
-
 /// The module's functions and what they read, after the tables and the
 /// documents. Thin wrappers: everything they do is the crate's code, so that
 /// a fix there reaches a module without generating it again. Paths start at
@@ -728,7 +819,7 @@ const _: () = __xsd_plan::assert_sync(&PLAN);
 #[doc(hidden)]
 #[allow(dead_code)]
 pub static MODULE: __xsd_plan::Module =
-    __xsd_plan::Module::new(&PLAN, SCHEMAS, &[@ENTRIES@], &[@LOCATIONS@], @XSD11@);
+    __xsd_plan::Module::new(&PLAN, SCHEMAS, &[@ENTRIES@], &[@LINKS@], @XSD11@);
 ::std::thread_local! {
     static FALLBACK: __xsd_plan::Fallback = const { __xsd_plan::Fallback::new() };
 }
@@ -765,6 +856,73 @@ pub fn with_schema_set<R>(
     __xsd_plan::with_schema_set(&FALLBACK, &MODULE, f)
 }
 "#;
+
+/// The documents of a set, as (key, target namespace) with how many times
+/// each is in it (a chameleon include adds one per namespace), and its
+/// directives, as (key of the source, key of the target, kind) with their
+/// counts: what two sets must share to be the same set as a module's fallback
+/// sees it.
+type Shape = (
+    BTreeMap<(String, String), usize>,
+    BTreeMap<(String, String, String), usize>,
+);
+
+fn shape(set: &SchemaSet, key: impl Fn(&str) -> String) -> Shape {
+    let mut documents = BTreeMap::new();
+    for d in &set.documents {
+        let ns = d
+            .target_namespace
+            .map(|n| set.name_table.resolve(n))
+            .unwrap_or_default();
+        *documents.entry((key(&d.base_uri), ns)).or_default() += 1;
+    }
+    let mut edges = BTreeMap::new();
+    for e in &set.composition_edges {
+        let of = |id: Option<u32>| {
+            id.and_then(|i| set.documents.get(i as usize))
+                .map(|d| key(&d.base_uri))
+                .unwrap_or_default()
+        };
+        *edges
+            .entry((
+                of(Some(e.source_doc)),
+                of(e.target_doc),
+                format!("{:?}", e.kind),
+            ))
+            .or_default() += 1;
+    }
+    (documents, edges)
+}
+
+/// What differs first between two shapes, in words.
+fn first_difference_of_shapes(ours: &Shape, theirs: &Shape) -> String {
+    for ((key, ns), n) in &ours.0 {
+        let m = theirs
+            .0
+            .get(&(key.clone(), ns.clone()))
+            .copied()
+            .unwrap_or(0);
+        if m != *n {
+            return format!("{key} (namespace {ns:?}) is in it {m} times, not {n}");
+        }
+    }
+    for ((key, ns), m) in &theirs.0 {
+        if !ours.0.contains_key(&(key.clone(), ns.clone())) {
+            return format!("{key} (namespace {ns:?}) is in it {m} times, not 0");
+        }
+    }
+    for ((from, to, kind), n) in &ours.1 {
+        let m = theirs
+            .1
+            .get(&(from.clone(), to.clone(), kind.clone()))
+            .copied()
+            .unwrap_or(0);
+        if m != *n {
+            return format!("the {kind} of {to} in {from} is in it {m} times, not {n}");
+        }
+    }
+    "the directives differ".to_string()
+}
 
 /// Rust's keywords, strict and reserved: no module name.
 const KEYWORDS: [&str; 52] = [
@@ -972,6 +1130,44 @@ fn one_line(text: &str) -> String {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The locations `map_location` maps, each `(from, from normalized, the
+/// file)`, and the `from`s a compile used.
+struct MapRewriter {
+    maps: Vec<(String, String, String)>,
+    used: Mutex<BTreeSet<String>>,
+}
+
+impl MapRewriter {
+    /// The file a mapped location is read from.
+    fn rewrite(&self, request: &LocationRequest<'_>) -> Option<String> {
+        let normalized = crate::parser::uri::scheme(request.location)
+            .map(|_| crate::parser::uri::normalize(request.location));
+        let (from, _, to) = self.maps.iter().find(|(from, norm, _)| {
+            request.location == from || normalized.as_deref() == Some(norm.as_str())
+        })?;
+        lock(&self.used).insert(from.clone());
+        Some(to.clone())
+    }
+}
+
+/// One compile of the generator: the set, the documents read, the mapped
+/// locations used, the directives' requests.
+struct Compiled {
+    set: SchemaSet,
+    read: Recorded,
+    maps_used: BTreeSet<String>,
+    requests: std::collections::HashSet<Request>,
+}
+
+/// A directive's request to the location rewriter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Request {
+    location: String,
+    base_uri: String,
+    kind: crate::schema::composition::CompositionEdgeKind,
+    namespace: Option<String>,
 }
 
 /// What the loader read.

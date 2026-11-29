@@ -32,8 +32,9 @@ use super::model::PlanRef;
 
 /// What a generated module hands to this crate: its tables, the schema
 /// documents it embeds (by key), the keys of the documents its build script
-/// named, the absolute locations the documents write (each with the key of
-/// the document it names), and its XSD version; and, once a thread of the
+/// named, where each directive led the generator (the key of the document
+/// that writes it, its location as written, the key of the document it read
+/// or `""`), and its XSD version; and, once a thread of the
 /// process has compiled them, whether they compile in this build. Written by
 /// the generator; not for other code.
 #[doc(hidden)]
@@ -42,7 +43,7 @@ pub struct Module {
     plan: &'static PlanRef<'static>,
     schemas: &'static [(&'static str, &'static [u8])],
     entries: &'static [&'static str],
-    locations: &'static [(&'static str, &'static str)],
+    links: &'static [(&'static str, &'static str, &'static str)],
     xsd11: bool,
     /// Whether the documents compile in this build: the same for every
     /// thread (the documents and the engine do not change while the program
@@ -56,14 +57,14 @@ impl Module {
         plan: &'static PlanRef<'static>,
         schemas: &'static [(&'static str, &'static [u8])],
         entries: &'static [&'static str],
-        locations: &'static [(&'static str, &'static str)],
+        links: &'static [(&'static str, &'static str, &'static str)],
         xsd11: bool,
     ) -> Self {
         Module {
             plan,
             schemas,
             entries,
-            locations,
+            links,
             xsd11,
             outcome: OnceLock::new(),
         }
@@ -78,10 +79,12 @@ impl Module {
                 .map(|&(key, bytes)| (key.to_string(), Cow::Borrowed(bytes)))
                 .collect(),
             entries: self.entries.iter().map(|e| e.to_string()).collect(),
-            locations: self
-                .locations
+            links: self
+                .links
                 .iter()
-                .map(|&(from, key)| (from.to_string(), key.to_string()))
+                .map(|&(source, location, target)| {
+                    (source.to_string(), location.to_string(), target.to_string())
+                })
                 .collect(),
             xsd11: self.xsd11,
         }
@@ -104,9 +107,12 @@ pub struct Documents {
     pub schemas: Vec<(String, Cow<'static, [u8]>)>,
     /// The keys of the documents to compile, in order.
     pub entries: Vec<String>,
-    /// Absolute locations as the documents write them (a path or a `file:`
-    /// URI), each with the key of the document it names.
-    pub locations: Vec<(String, String)>,
+    /// Where each directive led the generator: (the key of the document
+    /// that writes it, its location as written, the key of the document it
+    /// read, or `""` when it read none). The fallback follows these rather
+    /// than resolve the locations itself, since a file system resolves some
+    /// spellings otherwise than a URI does.
+    pub links: Vec<(String, String, String)>,
     /// XSD 1.1 (else 1.0).
     pub xsd11: bool,
 }
@@ -307,6 +313,14 @@ impl Compiled {
 
 /// Compile the set of `documents` (see [`Compiled::compile`]).
 pub(crate) fn compile_set(documents: &Documents) -> Result<SchemaSet, SchemaUnavailable> {
+    compile_set_keyed(documents).map(|(set, _)| set)
+}
+
+/// [`compile_set`], with the key of each location the set's documents are
+/// loaded under.
+pub(crate) fn compile_set_keyed(
+    documents: &Documents,
+) -> Result<(SchemaSet, HashMap<String, String>), SchemaUnavailable> {
     let at = Locations::new(documents.schemas.iter().map(|(k, _)| k.as_str()));
     let served = Arc::new(Mutex::new(BTreeSet::new()));
     let mut by_location = HashMap::new();
@@ -330,21 +344,36 @@ pub(crate) fn compile_set(documents: &Documents) -> Result<SchemaSet, SchemaUnav
     };
     let mut resolver = SchemaResolver::with_config_and_loader(config, Box::new(loader));
     resolver.catalog_mut().add_xml_catalog();
-    if !documents.locations.is_empty() {
-        let absolute: Vec<(String, String)> = documents
-            .locations
-            .iter()
-            .map(|(from, key)| (from.clone(), at.of(key)))
-            .collect();
-        resolver.set_location_rewriter(
-            move |request: &LocationRequest<'_>, _: &SchemaResolver| -> Option<String> {
-                absolute
-                    .iter()
-                    .find(|(from, _)| from == request.location)
-                    .map(|(_, to)| to.clone())
-            },
-        );
-    }
+    // Each directive leads where it led the generator: to the location of
+    // the key it read, or, when it read nothing, to a location no document
+    // has. A directive the links do not name (none, for a module the
+    // generator wrote) is resolved as a URI.
+    let key_of_location: HashMap<String, String> = documents
+        .schemas
+        .iter()
+        .map(|(k, _)| (at.of(k), k.clone()))
+        .collect();
+    let links: HashMap<(String, String), String> = documents
+        .links
+        .iter()
+        .map(|(source, location, target)| {
+            let to = if target.is_empty() {
+                format!("{SCHEME}:unread")
+            } else {
+                at.of(target)
+            };
+            ((source.clone(), location.clone()), to)
+        })
+        .collect();
+    resolver.set_location_rewriter(
+        move |request: &LocationRequest<'_>, _: &SchemaResolver| -> Option<String> {
+            request.kind?;
+            let source = key_of_location.get(request.base_uri)?;
+            links
+                .get(&(source.clone(), request.location.to_string()))
+                .cloned()
+        },
+    );
     let version = if documents.xsd11 {
         XsdVersion::V1_1
     } else {
@@ -374,7 +403,12 @@ pub(crate) fn compile_set(documents: &Documents) -> Result<SchemaSet, SchemaUnav
             "the schema documents compile to another set than the generator's: {key} is not read"
         )));
     }
-    Ok(set)
+    let keys = documents
+        .schemas
+        .iter()
+        .map(|(k, _)| (at.of(k), k.clone()))
+        .collect();
+    Ok((set, keys))
 }
 
 /// The per-thread state of one generated module: its compiled set, built on
