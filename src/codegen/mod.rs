@@ -245,6 +245,15 @@ impl Configuration {
             )
         })?;
 
+        for (from, _) in &self.maps {
+            if crate::parser::uri::scheme(from).is_none() {
+                return Err(format!(
+                    "xsd-schema codegen: map_location({from:?}): a location to map is an \
+                     absolute URI (`https:` …); a relative location names a file of the crate \
+                     already"
+                ));
+            }
+        }
         let (set, read, maps_used) = self.compile(&root)?;
         let mut warnings = Vec::new();
         for (from, _) in &self.maps {
@@ -296,8 +305,10 @@ impl Configuration {
         let (data, report) = plan::build_roots(&set, &self.roots)
             .map_err(|e| format!("xsd-schema codegen: `Configuration::root`: {e}"))?;
 
-        // The documents, keyed as the module embeds them.
+        // The documents, keyed as the module embeds them: by the locations
+        // the schema documents name them by (`document_keys`).
         let mapped: BTreeMap<String, String> = self.mapped_targets(&root, &maps_used);
+        let keys = self.document_keys(&set, manifest, &root, &mapped);
         let mut documents: Vec<(String, Vec<u8>)> = Vec::new();
         let mut watch: BTreeSet<PathBuf> = watch_dirs;
         let mut identities = BTreeSet::new();
@@ -312,14 +323,24 @@ impl Configuration {
                     .unwrap_or_else(|| PathBuf::from(location));
                 let canonical = canonical_or_joined(&path);
                 watch.insert(PathBuf::from(&canonical));
-                match mapped.get(&canonical) {
-                    Some(from) => from.clone(),
+                match keys.get(location).or_else(|| keys.get(&canonical)) {
+                    Some(key) => key.clone(),
                     None => relative_key(Path::new(&canonical), &root),
                 }
             };
             documents.push((key, bytes.clone()));
         }
         documents.sort();
+        // One key, one document.
+        for pair in documents.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(format!(
+                    "xsd-schema codegen: two schema documents are named {}: give them locations \
+                     of their own",
+                    pair[0].0
+                ));
+            }
+        }
         // Every document of the set is one that was read (and so embedded).
         for location in set.loaded_schema_locations() {
             if !identities.contains(location) {
@@ -338,6 +359,69 @@ impl Configuration {
             warnings,
             uncovered: report.uncovered.len(),
         })
+    }
+
+    /// The key of every document of `set`, by its location (`base_uri`):
+    /// the location it is named by, resolved against the key of the document
+    /// that names it, from the documents given to [`schema`](Self::schema)
+    /// (keyed by their paths relative to the crate root) along the
+    /// directives, breadth first. So a document is keyed by the path the
+    /// documents spell, not by where a link on the way leads, and the keys
+    /// resolve against each other as the locations do. A mapped document is
+    /// keyed by its `from` (and a relative location in it resolves against
+    /// that), a document embedded in this crate by its `embedded:` location.
+    fn document_keys(
+        &self,
+        set: &SchemaSet,
+        manifest: &Path,
+        root: &Path,
+        mapped: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let docs = &set.documents;
+        let mut key_of: Vec<Option<String>> = vec![None; docs.len()];
+        let mut queue = std::collections::VecDeque::new();
+        for schema in &self.schemas {
+            let canonical = canonical_or_joined(&root.join(schema));
+            let key = if schema.is_absolute() {
+                lexical_key(schema, manifest, root)
+            } else {
+                normalize_key(&schema.to_string_lossy().replace('\\', "/"))
+            };
+            for d in docs.iter().filter(|d| d.base_uri == canonical) {
+                let slot = &mut key_of[d.id as usize];
+                if slot.is_none() {
+                    *slot = Some(key.clone());
+                    queue.push_back(d.id as usize);
+                }
+            }
+        }
+        while let Some(d) = queue.pop_front() {
+            let base = key_of[d].clone().unwrap_or_default();
+            for e in &set.composition_edges {
+                let Some(t) = e.target_doc.map(|t| t as usize) else {
+                    continue;
+                };
+                if e.source_doc as usize != d || t >= docs.len() || key_of[t].is_some() {
+                    continue;
+                }
+                key_of[t] = Some(edge_key(
+                    &docs[t].base_uri,
+                    &e.schema_location,
+                    &base,
+                    manifest,
+                    root,
+                    mapped,
+                ));
+                queue.push_back(t);
+            }
+        }
+        let mut out = BTreeMap::new();
+        for d in docs {
+            if let Some(key) = &key_of[d.id as usize] {
+                out.entry(d.base_uri.clone()).or_insert_with(|| key.clone());
+            }
+        }
+        out
     }
 
     /// The absolute target of each used mapping, to the first `from` (in
@@ -533,6 +617,84 @@ fn relative_key(path: &Path, root: &Path) -> String {
     let mut out: Vec<String> = std::iter::repeat_n("..".to_string(), r.len() - common).collect();
     out.extend(p[common..].iter().cloned());
     out.join("/")
+}
+
+/// The key of a document at `target` (its location in the set), named by
+/// `written` (a directive's `schemaLocation` as written; empty for an import
+/// the catalog supplied the location of) in the document keyed `base`.
+fn edge_key(
+    target: &str,
+    written: &str,
+    base: &str,
+    manifest: &Path,
+    root: &Path,
+    mapped: &BTreeMap<String, String>,
+) -> String {
+    use crate::parser::uri;
+    if target.starts_with("embedded://") {
+        return target.to_string();
+    }
+    let target_path = uri::file_uri_to_path(target).unwrap_or_else(|| PathBuf::from(target));
+    let canonical = canonical_or_joined(&target_path);
+    if let Some(from) = mapped.get(&canonical) {
+        return from.clone();
+    }
+    let written = written
+        .split('#')
+        .next()
+        .unwrap_or_default()
+        .replace('\\', "/");
+    if written.is_empty() {
+        return relative_key(Path::new(&canonical), root);
+    }
+    if uri::scheme(&written).is_some() {
+        return match uri::file_uri_to_path(&written) {
+            Some(path) => lexical_key(&path, manifest, root),
+            None => uri::normalize(&written),
+        };
+    }
+    if Path::new(&written).is_absolute() {
+        return lexical_key(Path::new(&written), manifest, root);
+    }
+    if uri::scheme(base).is_some() {
+        return uri::normalize(&uri::resolve(base, &written));
+    }
+    match base.rsplit_once('/') {
+        Some((dir, _)) => normalize_key(&format!("{dir}/{written}")),
+        None => normalize_key(&written),
+    }
+}
+
+/// A relative key with `.` dropped and each `..` cancelling the part before
+/// it; a leading `..` stays.
+fn normalize_key(key: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in key.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// The key of an absolute path: relative to the crate root as given, or as
+/// its canonical form, whichever holds it; else relative to the root with
+/// `..`.
+fn lexical_key(path: &Path, manifest: &Path, root: &Path) -> String {
+    let path = crate::parser::resolver::normalize_path(path);
+    for base in [
+        crate::parser::resolver::normalize_path(manifest),
+        root.to_path_buf(),
+    ] {
+        if let Ok(rest) = path.strip_prefix(&base) {
+            return relative_key(rest, Path::new(""));
+        }
+    }
+    relative_key(&path, manifest)
 }
 
 /// The modules this process (a build script) generated.

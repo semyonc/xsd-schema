@@ -417,3 +417,91 @@ fn the_catalogs_remote_location_for_an_import_without_one_is_a_warning() {
     let err = c.generate(dir.path()).err().expect("refused");
     assert!(err.contains("XMLSchema-instance.xsd"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_linked_schema_directory_keeps_the_path_the_documents_spell() {
+    // `schemas` is a link to a directory outside the crate; two copies of
+    // the crate at different depths give the same keys and the same text.
+    let base = TempDir::new("linked");
+    let vendor = base.path().join("vendor-schemas");
+    std::fs::create_dir_all(&vendor).expect("vendor");
+    std::fs::write(
+        vendor.join("common.xsd"),
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:simpleType name="T"><xs:restriction base="xs:string"/></xs:simpleType>
+        </xs:schema>"#,
+    )
+    .expect("common");
+    let main = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:include schemaLocation="schemas/common.xsd"/>
+      <xs:element name="r" type="T"/>
+    </xs:schema>"#;
+    let mut sources = Vec::new();
+    for rel in ["a/crate", "b/x/y/crate"] {
+        let krate = base.path().join(rel);
+        std::fs::create_dir_all(&krate).expect("crate");
+        std::fs::write(krate.join("main.xsd"), main).expect("main");
+        std::os::unix::fs::symlink(&vendor, krate.join("schemas")).expect("link");
+        let mut c = Configuration::new();
+        c.schema("main.xsd").module("m");
+        let g = c.generate(&krate).expect("generate");
+        assert_eq!(keys(&g.source), ["main.xsd", "schemas/common.xsd"]);
+        sources.push(g.source);
+    }
+    assert_eq!(sources[0], sources[1]);
+}
+
+#[test]
+fn a_mapped_documents_relative_include_is_keyed_under_its_url() {
+    let dir = TempDir::new("maprel");
+    dir.write(
+        "main.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:v="urn:v">
+          <xs:import namespace="urn:v" schemaLocation="https://example.com/v/1.0/v.xsd"/>
+          <xs:element name="r" type="v:T"/>
+        </xs:schema>"#,
+    );
+    dir.write(
+        "vendor/v.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:v">
+          <xs:include schemaLocation="types.xsd"/>
+        </xs:schema>"#,
+    );
+    dir.write(
+        "vendor/types.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:v">
+          <xs:simpleType name="T"><xs:restriction base="xs:string"/></xs:simpleType>
+        </xs:schema>"#,
+    );
+    let mut c = Configuration::new();
+    c.schema("main.xsd")
+        .module("m")
+        .map_location("https://example.com/v/1.0/v.xsd", "vendor/v.xsd");
+    let g = c.generate(dir.path()).expect("generate");
+    // The include resolves against the key of the document that names it.
+    assert_eq!(
+        keys(&g.source),
+        [
+            "https://example.com/v/1.0/types.xsd",
+            "https://example.com/v/1.0/v.xsd",
+            "main.xsd"
+        ]
+    );
+}
+
+#[test]
+fn a_location_to_map_is_an_absolute_uri() {
+    let dir = order_tree("relfrom");
+    let mut c = order_config();
+    c.map_location("lib/x.xsd", "schema/common/common.xsd");
+    let err = c.generate(dir.path()).err().expect("refused");
+    assert!(err.contains("absolute URI"), "{err}");
+}
+
+#[test]
+fn keys_resolve_dot_dot_and_dot() {
+    assert_eq!(normalize_key("a/./b/../c.xsd"), "a/c.xsd");
+    assert_eq!(normalize_key("../x/../../y.xsd"), "../../y.xsd");
+    assert_eq!(normalize_key("./main.xsd"), "main.xsd");
+}
