@@ -1097,36 +1097,19 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
         // still hold their slots of `local_keys`, so the walk steps over them.
         if particle_is_no_component(particle) {
             *flat_idx += particle_element_slots(particle);
-            // The referenced group's {model group} is a component of its own
-            // (the model group definition's), and Element Declarations
-            // Consistent holds for every model group: check it alone, without
-            // the declarations of this content model.
-            if let ParticleTerm::Group(group) = &particle.term {
-                if let Some(ref_qn) = &group.ref_name {
-                    if let Some(group_key) =
-                        schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
-                    {
-                        let mg = &schema_set.arenas.model_groups[group_key];
-                        let inner_ns = mg.target_namespace.or(target_ns);
-                        let mut own = Entries::new();
-                        let mut inner_idx = 0usize;
-                        for child in &mg.particles {
-                            walk_particle(
-                                schema_set,
-                                child,
-                                inner_ns,
-                                &mg.resolved_particle_elements,
-                                &mut inner_idx,
-                                subst_index,
-                                &mut own,
-                                alone,
-                                depth + 1,
-                            );
-                        }
-                        alone.push(own);
-                    }
-                }
-            }
+            // A model group definition referenced in it, also through an
+            // inline compositor, keeps its {model group}, a component of its
+            // own, and Element Declarations Consistent holds for every model
+            // group: check each alone, without the declarations of this
+            // content model.
+            check_referenced_groups_alone(
+                schema_set,
+                particle,
+                target_ns,
+                subst_index,
+                alone,
+                depth + 1,
+            );
             return;
         }
         match &particle.term {
@@ -1228,6 +1211,60 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
         }
     }
 
+    /// Every model group definition that `particle` references, directly or
+    /// through inline compositors at any depth, walked on its own into an
+    /// entry map of `alone`.
+    fn check_referenced_groups_alone(
+        schema_set: &SchemaSet,
+        particle: &ParticleResult,
+        target_ns: Option<NameId>,
+        subst_index: &HashMap<ElementKey, Vec<ElementKey>>,
+        alone: &mut Vec<Entries>,
+        depth: usize,
+    ) {
+        if depth > schema_set.recursion_bound(100) {
+            return;
+        }
+        let ParticleTerm::Group(group) = &particle.term else {
+            return;
+        };
+        let Some(ref_qn) = &group.ref_name else {
+            for child in &group.particles {
+                check_referenced_groups_alone(
+                    schema_set,
+                    child,
+                    target_ns,
+                    subst_index,
+                    alone,
+                    depth + 1,
+                );
+            }
+            return;
+        };
+        let Some(group_key) = schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
+        else {
+            return;
+        };
+        let mg = &schema_set.arenas.model_groups[group_key];
+        let inner_ns = mg.target_namespace.or(target_ns);
+        let mut own = Entries::new();
+        let mut inner_idx = 0usize;
+        for child in &mg.particles {
+            walk_particle(
+                schema_set,
+                child,
+                inner_ns,
+                &mg.resolved_particle_elements,
+                &mut inner_idx,
+                subst_index,
+                &mut own,
+                alone,
+                depth + 1,
+            );
+        }
+        alone.push(own);
+    }
+
     for (_key, ct) in schema_set.arenas.complex_types.iter() {
         let ComplexContentResult::Complex(cc) = &ct.content else {
             continue;
@@ -1236,7 +1273,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
             continue;
         };
         let mut entries = Entries::new();
-        // Model groups reached only through zero-occurrence references, each
+        // Model groups referenced only from zero-occurrence particles, each
         // checked on its own.
         let mut alone: Vec<Entries> = Vec::new();
         let mut flat_idx = 0usize;

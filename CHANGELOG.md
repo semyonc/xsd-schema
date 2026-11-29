@@ -359,9 +359,10 @@ corpora give the same results.
   Consistent (`xs:alternative`, §3.8.6.3) leave such elements and wildcards
   out too, so a restriction that forbids by `maxOccurs="0"` an `e1` that has a
   type table in the base is accepted. A model group definition that is
-  referenced only with `minOccurs="0" maxOccurs="0"` is still checked for
-  Element Declarations Consistent on its own. `maxOccurs="0"` with the default
-  `minOccurs` is still an error (`p-props-correct`).
+  referenced only from such a particle, by a reference with
+  `minOccurs="0" maxOccurs="0"` or from inside a compositor with it, is still
+  checked for Element Declarations Consistent on its own. `maxOccurs="0"` with
+  the default `minOccurs` is still an error (`p-props-correct`).
 - XSD 1.1 (`xsd11`): an element matched by a lax or strict wildcard is checked
   against the type of a declaration of its name that the content model
   contains (cvc-complex-type clause 5, Structures §3.4.4.1), and a declaration

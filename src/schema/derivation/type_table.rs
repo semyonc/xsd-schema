@@ -247,35 +247,11 @@ pub fn validate_wildcard_element_type_table_consistency(
         // of {particles}. Its elements keep their slots of `local_keys`.
         if particle_is_no_component(particle) {
             *flat_idx += particle_element_slots(particle);
-            // A referenced group's {model group} is a component of its own:
-            // its declarations and wildcards are checked together, apart from
-            // this content model's.
-            if let ParticleTerm::Group(group) = &particle.term {
-                if let Some(ref_qn) = &group.ref_name {
-                    if let Some(group_key) =
-                        schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
-                    {
-                        let mg = &schema_set.arenas.model_groups[group_key];
-                        let mg_ns = mg.target_namespace.or(target_ns);
-                        let (mut own_elems, mut own_wildcards) = (Vec::new(), Vec::new());
-                        let mut group_flat_idx = 0usize;
-                        for child in &mg.particles {
-                            walk_collect(
-                                child,
-                                mg_ns,
-                                schema_set,
-                                &mg.resolved_particle_elements,
-                                &mut group_flat_idx,
-                                &mut own_elems,
-                                &mut own_wildcards,
-                                alone,
-                                depth + 1,
-                            );
-                        }
-                        alone.push((own_elems, own_wildcards));
-                    }
-                }
-            }
+            // A model group definition referenced in it, also through an
+            // inline compositor, keeps its {model group}, a component of its
+            // own: its declarations and wildcards are checked together, apart
+            // from this content model's.
+            collect_referenced_groups_alone(particle, target_ns, schema_set, alone, depth + 1);
             return;
         }
         match &particle.term {
@@ -337,6 +313,52 @@ pub fn validate_wildcard_element_type_table_consistency(
                 }
             }
         }
+    }
+
+    /// Every model group definition that `particle` references, directly or
+    /// through inline compositors at any depth, collected on its own into
+    /// `alone`.
+    fn collect_referenced_groups_alone<'a>(
+        particle: &'a ParticleResult,
+        target_ns: Option<NameId>,
+        schema_set: &'a SchemaSet,
+        alone: &mut Vec<(Vec<Local>, Vec<&'a WildcardResult>)>,
+        depth: usize,
+    ) {
+        if depth > schema_set.recursion_bound(100) {
+            return;
+        }
+        let ParticleTerm::Group(group) = &particle.term else {
+            return;
+        };
+        let Some(ref_qn) = &group.ref_name else {
+            for child in &group.particles {
+                collect_referenced_groups_alone(child, target_ns, schema_set, alone, depth + 1);
+            }
+            return;
+        };
+        let Some(group_key) = schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
+        else {
+            return;
+        };
+        let mg = &schema_set.arenas.model_groups[group_key];
+        let mg_ns = mg.target_namespace.or(target_ns);
+        let (mut own_elems, mut own_wildcards) = (Vec::new(), Vec::new());
+        let mut group_flat_idx = 0usize;
+        for child in &mg.particles {
+            walk_collect(
+                child,
+                mg_ns,
+                schema_set,
+                &mg.resolved_particle_elements,
+                &mut group_flat_idx,
+                &mut own_elems,
+                &mut own_wildcards,
+                alone,
+                depth + 1,
+            );
+        }
+        alone.push((own_elems, own_wildcards));
     }
 
     /// Resolve an alternative's effective type — fall back to looking up the
