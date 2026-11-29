@@ -29,6 +29,10 @@ mod report;
 mod plan_diff;
 
 #[cfg(feature = "plan-build")]
+#[path = "plan_validate.rs"]
+mod plan_validate;
+
+#[cfg(feature = "plan-build")]
 #[path = "../common/emitted_plan.rs"]
 mod emitted_plan;
 
@@ -1220,6 +1224,14 @@ impl TestRunner {
 
                 let validated = validate_instance(&schema_set, instance_file);
                 #[cfg(feature = "plan-build")]
+                plan_validate::observe(
+                    &schema_set,
+                    &test.schema_files,
+                    &test.version,
+                    instance_file,
+                    &test.name,
+                );
+                #[cfg(feature = "plan-build")]
                 plan_diff::observe(
                     &schema_set,
                     instance_file,
@@ -1883,6 +1895,15 @@ fn main() {
             "--versionless-1.1" => {
                 versionless_11 = true;
             }
+            "--plan-validate" => {
+                #[cfg(feature = "plan-build")]
+                plan_validate::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(not(feature = "plan-build"))]
+                {
+                    eprintln!("Error: {} needs the `plan-build` feature", args[i]);
+                    std::process::exit(2);
+                }
+            }
             "--plan-differential" | "--plan-emitted" => {
                 #[cfg(feature = "plan-build")]
                 {
@@ -1925,6 +1946,16 @@ fn main() {
                 );
                 println!("                          module's tables and read back (they must read");
                 println!("                          back as the same plan)");
+                println!(
+                    "  --plan-validate         Also compare a generated module's `validate` (its"
+                );
+                println!(
+                    "                          plan, then its fallback compiled from the embedded"
+                );
+                println!(
+                    "                          documents) with the dynamic validator on every"
+                );
+                println!("                          instance test (feature `plan-build`)");
                 println!("  -h, --help              Show this help message");
                 return;
             }
@@ -1955,6 +1986,10 @@ fn main() {
     }
 
     // Parse test suite
+    #[cfg(feature = "plan-build")]
+    if let Ok(suite) = test_suite_path.canonicalize() {
+        let _ = plan_validate::SUITE.set(suite);
+    }
     println!("Loading test suite from {:?}...", test_suite_path);
     let parser = TestSuiteParser::new(test_suite_path);
 
@@ -2010,7 +2045,7 @@ fn main() {
     // Print summary
     print_summary(&stats_by_group);
     #[cfg(feature = "plan-build")]
-    let plan_unsound = plan_diff::print_summary();
+    let plan_unsound = plan_diff::print_summary() | plan_validate::print_summary();
     #[cfg(not(feature = "plan-build"))]
     let plan_unsound = false;
 

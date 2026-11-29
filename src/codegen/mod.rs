@@ -48,6 +48,27 @@ use crate::plan::{self, BuildReport, PlanData};
 use crate::schema::model::XsdVersion;
 use crate::schema::SchemaSet;
 
+/// For this crate's tests: what a module generated from `schemas`
+/// (relative to the crate root `manifest`) embeds for its fallback, and its
+/// tables, as [`Configuration::process`] would write them.
+#[doc(hidden)]
+pub fn harness_embedding(
+    manifest: &Path,
+    schemas: &[PathBuf],
+    xsd11: bool,
+) -> Result<(crate::plan::fallback::Documents, PlanData), String> {
+    let mut c = Configuration::new();
+    for s in schemas {
+        c.schema(s);
+    }
+    c.module("harness");
+    if xsd11 {
+        c.xsd_version(XsdVersion::V1_1);
+    }
+    let g = c.generate(manifest)?;
+    Ok((g.fallback, g.plan))
+}
+
 /// The settings of one generated module.
 ///
 /// Every setter returns the configuration, so that a build script can chain
@@ -83,10 +104,8 @@ pub(crate) struct Generated {
     pub(crate) uncovered: usize,
     /// What the module's fallback compiles: its documents, entries,
     /// absolute locations and version, as the module writes them.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fallback: crate::plan::fallback::Documents,
     /// The tables.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) plan: PlanData,
 }
 
