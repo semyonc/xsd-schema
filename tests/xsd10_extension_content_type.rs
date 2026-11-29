@@ -234,10 +234,20 @@ fn rows() -> Vec<Row> {
             ALL_IN_SEQUENCE,
             None,
         ),
-        // Types that are themselves an empty compositor (instance white space
-        // is not this step's: it is asserted without the last document).
+        // Types that are themselves an empty compositor: empty content, so
+        // white space is invalid too (cvc-complex-type clause 2.1).
         row("a type <xs:choice/>", plain("<xs:choice/>"), DOCS2, "IIIIII", Some("IIIIII")),
         row("a type without content", plain(""), DOCS1, "VIIII", Some("VIIII")),
+        row("a type <xs:sequence/>", plain("<xs:sequence/>"), DOCS1, "VIIII", Some("VIIII")),
+        row("a type <xs:all/>", plain("<xs:all/>"), DOCS1, "VIIII", Some("VIIII")),
+        row(r#"a type <xs:choice minOccurs="0"/>"#, plain(r#"<xs:choice minOccurs="0"/>"#), DOCS1, "VIIII", Some("VIIII")),
+        // Clause 3.2.1 over an empty base: the base's empty content.
+        row("an empty sequence base, extended by attributes only", ext("<xs:sequence/>", false, r#"<xs:attribute name="a"/>"#, false, ""), DOCS1, "VIIII", Some("VIIII")),
+        row("an empty all base, extended by an empty sequence", ext("<xs:all/>", false, "<xs:sequence/>", false, ""), DOCS1, "VIIII", Some("VIIII")),
+        // Controls: a mixed empty sequence (2.1.4) takes text; element-only
+        // content takes white space.
+        row("control: a mixed type <xs:sequence/>", format!(r#"<xs:schema {XS}><xs:complexType name="T" mixed="true"><xs:sequence/></xs:complexType><xs:element name="doc" type="T"/></xs:schema>"#), DOCS1, "VIIIV", Some("VIIIV")),
+        row("control: a type sequence(optional e1)", plain(r#"<xs:sequence><xs:element name="e1" minOccurs="0"/></xs:sequence>"#), DOCS1, "VVIIV", Some("VVIIV")),
     ];
     for (base_name, base) in [
         ("empty sequence", "<xs:sequence/>"),
@@ -268,19 +278,6 @@ fn rows() -> Vec<Row> {
     }
     out
 }
-
-/// Types that are themselves an empty compositor: XSD 1.0 gives empty
-/// content (white space invalid); the crate reads them as element-only under
-/// XSD 1.0 (a separate question), so the white-space document is not asserted
-/// here.
-const EMPTY_COMPOSITOR_TYPES: &[(&str, &str)] = &[
-    ("a type <xs:sequence/>", "<xs:sequence/>"),
-    ("a type <xs:all/>", "<xs:all/>"),
-    (
-        "a type <xs:choice minOccurs=\"0\"/>",
-        r#"<xs:choice minOccurs="0"/>"#,
-    ),
-];
 
 /// A schema error for an all group that clause 3.2.3 (XSD 1.1: 4.2.3.3)
 /// would put into a sequence.
@@ -383,27 +380,6 @@ fn the_content_type_of_an_xsd10_extension_is_decided_by_the_recommendation() {
             if let Some(v11) = r.v11 {
                 check(XsdVersion::V1_1, &r.label, &r.text, r.docs, v11, &mut wrong);
             }
-        }
-    }
-    for (label, content) in EMPTY_COMPOSITOR_TYPES {
-        // `<doc/>` valid, an element invalid; white space left out.
-        check(
-            XsdVersion::V1_0,
-            label,
-            &plain(content),
-            &DOCS1[..4],
-            "VIII",
-            &mut wrong,
-        );
-        if cfg!(feature = "xsd11") {
-            check(
-                XsdVersion::V1_1,
-                label,
-                &plain(content),
-                DOCS1,
-                "VIIII",
-                &mut wrong,
-            );
         }
     }
     assert!(

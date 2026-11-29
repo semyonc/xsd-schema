@@ -409,6 +409,19 @@ corpora give the same results.
   or `<xs:choice minOccurs="0"/>` or over a particle with `minOccurs="0"
   maxOccurs="0"`, and an inline `<xs:choice>` over `<xs:all/>`, are accepted
   too (§3.4.2.3.3 clause 4.2.1); they were refused.
+- Under XSD 1.0 a complex type whose content is an empty `<xs:sequence/>`,
+  `<xs:all/>` or `<xs:choice minOccurs="0"/>`, and that is not mixed, has
+  empty content (§3.4.2 clauses 2.1.2, 2.1.3, 2.1.5), as a type without
+  content has, so white space in such an element is invalid (cvc-complex-type
+  clause 2.1); it was read as element-only content and accepted. An extension
+  whose own content is such an empty compositor keeps the base's content type
+  (clause 3.2.1), so it is empty over an empty base. Such an element's typed
+  value is the empty sequence (XPath `data()` gave FOTY0012), and
+  `inspect_content_model` reports `ContentType::Empty` for its type
+  (`SourceView::content_type`; it said `ElementOnly`);
+  `SchemaValidator::describe_content_model` describes a model compiled on
+  demand, as for every type with empty content. Under XSD 1.1 these types
+  were read so already.
 
 ### Performance
 

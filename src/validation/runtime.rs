@@ -1005,20 +1005,17 @@ pub(crate) fn determine_content_type(
             // then promotes variety to element-only/mixed if a wildcard
             // element (open content) is present — without one, the final
             // {content type} stays empty (no character or element items
-            // are allowed). Only apply the relaxed §3.4.2.3 step 2.1.x
-            // particle-shape recognition under XSD 1.1; XSD 1.0 tests
-            // historically rely on `def.particle.is_none()` strictness.
-            // XSD 1.0 has no clause 2.1.4, but a particle with minOccurs =
-            // maxOccurs = 0 "corresponds to no component at all" there too
-            // (§3.7.2, §3.8.2): no particle, empty content (white space is
-            // refused, as the content model matcher has nothing to match).
-            let particle_empty = match &def.particle {
-                None => true,
-                Some(p) if schema_set.is_xsd11() => {
-                    crate::parser::frames::particle_is_explicit_empty(p)
-                }
-                Some(p) => p.min_occurs == 0 && p.max_occurs == Some(0),
-            };
+            // are allowed). XSD 1.0 §3.4.2 clauses 2.1.1–2.1.3 give the same
+            // shapes (an empty `<all>` or `<sequence>`, an empty `<choice
+            // minOccurs="0">`; a particle with minOccurs = maxOccurs = 0
+            // "corresponds to no component at all", §3.7.2, §3.8.2), as the
+            // XSD 1.0 derivation checks and content models read them
+            // (`schema::content_type`). White space in such content is
+            // refused (cvc-complex-type clause 2.1).
+            let particle_empty = def
+                .particle
+                .as_ref()
+                .is_none_or(crate::parser::frames::particle_is_explicit_empty);
             let has_open_content = type_has_effective_open_content(schema_set, ct_data, def);
             if particle_empty && !ct_data.mixed && !def.mixed && !has_open_content {
                 // For extensions with no own particle, inherit base type's content type
