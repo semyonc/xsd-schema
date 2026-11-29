@@ -253,8 +253,11 @@ impl Configuration {
             }
         }
 
-        // Every directive that read nothing: a remote location is an error
-        // (a build script does not fetch), a local one a warning.
+        // Every directive that read nothing: a remote location the schema
+        // names is an error (a build script does not fetch), a local one a
+        // warning; so is a remote location the crate's own catalog supplied
+        // for an import that names none (the schema-instance namespace's),
+        // which the dynamic validator does not read either.
         let mut remote = BTreeSet::new();
         let mut watch_dirs = BTreeSet::new();
         for f in set.directive_failures() {
@@ -263,7 +266,14 @@ impl Configuration {
                 .or(f.schema_location())
                 .unwrap_or_default()
                 .to_string();
-            if is_remote(&location) {
+            if is_remote(&location) && f.schema_location().is_none() {
+                warnings.push(format!(
+                    "the import of {} names no schemaLocation, and the catalog's location for \
+                     it, {location}, is remote: not read (`Configuration::map_location` from \
+                     that location reads it from a file)",
+                    f.namespace().unwrap_or("no namespace")
+                ));
+            } else if is_remote(&location) {
                 remote.insert(location);
             } else {
                 warnings.push(format!("could not read {location}: {}", f.error()));
@@ -273,9 +283,6 @@ impl Configuration {
                     watch_dirs.insert(dir.to_path_buf());
                 }
             }
-        }
-        for location in &read.refused {
-            remote.insert(location.clone());
         }
         if !remote.is_empty() {
             let list: Vec<&str> = remote.iter().map(String::as_str).collect();
@@ -571,8 +578,6 @@ struct Recorded {
     /// Each document read, by the location it was read from: its bytes as
     /// they are in the file.
     documents: BTreeMap<String, Vec<u8>>,
-    /// Remote locations asked for.
-    refused: BTreeSet<String>,
 }
 
 /// The generator's loader: local files and the crate's embedded documents
@@ -592,7 +597,6 @@ impl SchemaLoader for RecordingLoader {
             return Ok(text);
         }
         if is_remote(location) && crate::parser::uri::file_uri_to_path(location).is_none() {
-            lock(&self.recorded).refused.insert(location.to_string());
             return Err(SchemaError::resolution(format!(
                 "a build script does not fetch {location}: map it to a file with \
                  `Configuration::map_location`"

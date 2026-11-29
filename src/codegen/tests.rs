@@ -379,3 +379,41 @@ fn a_module_name_is_claimed_once_per_build_script() {
     c.schema("schema/main/order.xsd").module("Claimed_once");
     assert!(c.generate(dir.path()).is_err());
 }
+
+#[test]
+fn the_catalogs_remote_location_for_an_import_without_one_is_a_warning() {
+    // `xsi` has no embedded document: the catalog's location for it is
+    // remote. The schema never names it, and in process the import only
+    // warns; so it does here.
+    let dir = TempDir::new("xsi");
+    dir.write(
+        "schema.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:import namespace="http://www.w3.org/2001/XMLSchema-instance"/>
+          <xs:element name="r" type="xs:string"/>
+        </xs:schema>"#,
+    );
+    let mut c = Configuration::new();
+    c.schema("schema.xsd").module("m");
+    let g = c.generate(dir.path()).expect("generated");
+    assert_eq!(g.warnings.len(), 1, "{:?}", g.warnings);
+    assert!(
+        g.warnings[0].contains("XMLSchema-instance"),
+        "{:?}",
+        g.warnings
+    );
+    assert_eq!(keys(&g.source), ["schema.xsd"]);
+    // The same location written in the schema is the schema's: refused.
+    dir.write(
+        "named.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:import namespace="http://www.w3.org/2001/XMLSchema-instance"
+              schemaLocation="http://www.w3.org/2001/XMLSchema-instance.xsd"/>
+          <xs:element name="r" type="xs:string"/>
+        </xs:schema>"#,
+    );
+    let mut c = Configuration::new();
+    c.schema("named.xsd").module("m");
+    let err = c.generate(dir.path()).err().expect("refused");
+    assert!(err.contains("XMLSchema-instance.xsd"), "{err}");
+}
