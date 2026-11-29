@@ -69,7 +69,10 @@
 //! always means that this build's validator accepts the document (the build
 //! script compiled the schema as the `xsd11` build does). When the embedded
 //! schema does not compile in this build, both functions say so
-//! ([`SchemaUnavailable`]) on every call; `check` is not affected.
+//! ([`SchemaUnavailable`]) on every call; `check` is not affected. Neither is
+//! for the destructor of a thread-local value: the module's state and the
+//! dynamic validator's own thread-locals may be gone by then, and a panic in
+//! such a destructor aborts the process.
 //!
 //! The guide *Generated Validation* (`doc/GENERATED_VALIDATION.md` in the
 //! repository) has the set-up, the costs and examples.

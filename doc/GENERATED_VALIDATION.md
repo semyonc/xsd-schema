@@ -315,7 +315,10 @@ the table above). Two consequences:
   long-lived threads.
 
 `validate`, `with_schema_set` and `check` may be called from inside
-`with_schema_set`, of the same module or of another; they reach the same set.
+`with_schema_set`: of the same module, they reach the same set; of another
+module, that module's set. They are not for the destructor of a thread-local
+value: the module's state and the dynamic validator's own thread-locals may be
+gone by then, and a panic in such a destructor aborts the process.
 
 ## Typed values and other flags
 

@@ -510,35 +510,27 @@ impl Fallback {
 /// A generated module's `validate`: the module's `check`, and for a document
 /// it does not answer `Valid`, this thread's dynamic validator.
 ///
-/// Called from the thread-local of a thread that is being torn down (from
-/// the destructor of another thread-local), it compiles a set for this call
-/// alone rather than fail.
+/// Not for the destructor of a thread-local value: the module's state and
+/// the dynamic validator's own thread-locals may be gone by then, and a
+/// panic in such a destructor aborts the process.
 #[doc(hidden)]
 pub fn validate(
     fallback: &'static LocalKey<Fallback>,
     module: &'static Module,
     input: &[u8],
 ) -> Result<(), ValidateError> {
-    if fallback.try_with(|_| ()).is_ok() {
-        fallback.with(|f| f.validate(module, input))
-    } else {
-        Fallback::new().validate(module, input)
-    }
+    fallback.with(|f| f.validate(module, input))
 }
 
-/// A generated module's `with_schema_set` (see [`validate`] for a thread
-/// that is being torn down).
+/// A generated module's `with_schema_set` (not for the destructor of a
+/// thread-local value either, see [`validate`]).
 #[doc(hidden)]
 pub fn with_schema_set<R>(
     fallback: &'static LocalKey<Fallback>,
     module: &'static Module,
     f: impl FnOnce(&SchemaSet) -> R,
 ) -> Result<R, SchemaUnavailable> {
-    if fallback.try_with(|_| ()).is_ok() {
-        fallback.with(|fb| fb.with_schema_set(module, f))
-    } else {
-        Fallback::new().with_schema_set(module, f)
-    }
+    fallback.with(|fb| fb.with_schema_set(module, f))
 }
 
 /// Why a generated module's `validate` did not accept a document.
@@ -931,33 +923,6 @@ mod tests {
         })
         .expect("outer");
         assert_eq!(outer, (true, true, true));
-    }
-
-    #[test]
-    fn validate_from_a_thread_local_destructor_still_answers() {
-        static ANSWERS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
-        static MODULE: OnceLock<&'static Module> = OnceLock::new();
-        struct Late;
-        impl Drop for Late {
-            fn drop(&mut self) {
-                let m = MODULE.get().expect("module");
-                let a = validate(&FB, m, b"<r><n>0</n></r>").is_err();
-                let b = validate(&FB, m, INPUTS[0].as_bytes()).is_ok();
-                lock(&ANSWERS).extend([a, b]);
-            }
-        }
-        thread_local! {
-            static LATE: Late = const { Late };
-        }
-        MODULE.get_or_init(|| module(SCHEMA, &[("main.xsd", SCHEMA)], false));
-        std::thread::spawn(|| {
-            // The fallback first, then the value whose destructor uses it.
-            let _ = validate(&FB, MODULE.get().expect("m"), b"<r/>");
-            LATE.with(|_| ());
-        })
-        .join()
-        .expect("thread");
-        assert_eq!(*lock(&ANSWERS), [true, true]);
     }
 
     #[test]
