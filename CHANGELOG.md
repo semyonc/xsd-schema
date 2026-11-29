@@ -569,6 +569,22 @@ corpora give the same results.
   validated without the all groups' constraints (`<doc/>` was valid for
   required elements). Earlier releases accepted most such schemas in that
   build. Nothing changes with the feature or under XSD 1.0.
+- Without the `xsd11` feature, an XSD 1.1 schema set keeps the all group of a
+  base type under an extension whose own `<xs:sequence>`, `<xs:choice>` or
+  `<xs:all>` has `maxOccurs="0"` and holds an element with a `default` or
+  `fixed` value. Such an extension has no content of its own (Structures 1.1
+  §3.4.2.3.3 clause 2.1.4) and its content type is its base's (clause 4.2.2),
+  but the kept group was taken for content, and the base's all group was then
+  validated without its constraints: for a base `<xs:all>` of two required
+  elements, `<doc/>`, one of the two alone, and one of them twice were valid,
+  for the validator and for a validation plan. They are now invalid, as they
+  are with the feature and under XSD 1.0. In the same build an `<xs:all
+  minOccurs="0" maxOccurs="0">` there whose members use XSD 1.1 (a member
+  with `maxOccurs` above 1) was refused and is now accepted. With the feature,
+  one schema that was accepted is now refused, as it already was over every
+  other base: a `<xs:group ref>` that resolves to no group, inside such a
+  `maxOccurs="0"` group in an extension of an all-group base. Every earlier
+  release has the defect.
 
 ### Performance
 

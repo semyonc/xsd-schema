@@ -1633,7 +1633,9 @@ fn compile_all_group_extension_matcher(
 
     match own_particle {
         None => {
-            // Extension adds only attributes — return base AllGroup directly
+            // Extension adds only attributes — return base AllGroup directly.
+            // (The caller takes an extension whose explicit content is empty
+            // before it asks here; this arm keeps the function whole.)
             let matcher = ContentModelMatcher::AllGroup(base_all_model);
             Ok(Some(attach_open_content(schema_set, matcher, open_content)))
         }
@@ -1815,8 +1817,13 @@ fn compile_nfa_matcher(
                         // attach_open_content(AllGroup, None) preserves it.
                         return Ok(attach_own_open_content(schema_set, type_def, base_matcher));
                     }
-                    // Extension has own particles — convert AllGroup to NFA for concat
-                    // (XSD 1.0 path; XSD 1.1 is handled above via compile_base_all_group)
+                    // The extension has content of its own after an all-group
+                    // base: a sequence of the two. The derivation checks
+                    // refuse that for a base all group with particles (All
+                    // Group Limited, both versions) and the XSD 1.1 merge is
+                    // compiled above, so the group converted here is an
+                    // empty one (a mixed or open `<xs:all/>` base), which the
+                    // conversion keeps exactly.
                     Some(all_group_to_nfa(model))
                 }
             }
@@ -1914,16 +1921,7 @@ fn compile_content_model_matcher_impl(
                 // The extension's own particle is no particle of its content
                 // type, but it is compiled all the same, so that errors in it
                 // (an unresolved group reference) are reported as before.
-                if let ComplexContentResult::Complex(def) = &type_def.content {
-                    if let Some(particle) = &def.particle {
-                        ctx.resolved_particle_types =
-                            type_def.resolved_content_particle_types.to_vec();
-                        ctx.resolved_particle_elements =
-                            type_def.resolved_content_particle_elements.to_vec();
-                        ctx.content_flat_idx = Some(0);
-                        ctx.compile_particle(particle)?;
-                    }
-                }
+                check_unused_own_particle(&mut ctx, type_def)?;
                 compile_nfa_matcher(&mut ctx, schema_set, type_def, true, false, &mut base)
             }
             Xsd10Extension::Sequence => {
@@ -1948,6 +1946,40 @@ fn compile_content_model_matcher_impl(
         return compile_nfa_matcher(&mut ctx, schema_set, type_def, false, true, &mut base);
     }
 
+    // XSD 1.1: an extension whose ·explicit content· is empty has its base's
+    // content model. Structures 1.1 §3.4.2.3.3: the explicit content is empty
+    // when "2.1.1 There is no <group>, <all>, <choice> or <sequence> among the
+    // [children]; 2.1.2 There is an <all> or <sequence> among the [children]
+    // with no [children] of its own excluding <annotation>; 2.1.3 There is
+    // among the [children] a <choice> element whose minOccurs [attribute] has
+    // the ·actual value· 0 and which has no [children] of its own except for
+    // <annotation>; 2.1.4 The <group>, <all>, <choice> or <sequence> element
+    // among the [children] has a maxOccurs [attribute] with an ·actual value·
+    // of 0". Then "4.2.2 If the {base type definition} is a complex type
+    // definition whose {content type}.{variety} = element-only or mixed and
+    // the ·effective content· is empty, then {base type definition}.{content
+    // type}"; for a mixed extension the effective content is an empty
+    // sequence (clause 3.1.1), and the particle is the ·base particle· itself
+    // over an all group (clause 4.2.3.1) or a sequence of it and that empty
+    // sequence (clause 4.2.3.3): the base's content model in every case.
+    //
+    // The decision reads the extension's content, not whether a particle
+    // was kept: one with maxOccurs="0" stays in the type when a declaration
+    // in it has yet to be checked (a `default`, a `fixed`, a group
+    // reference). Taking it for content of the extension would send an
+    // all-group base through the general matcher, which keeps none of an all
+    // group's constraints. The kept particle is still compiled, for its
+    // errors only and as a type's own content is: an all group (inline or
+    // referenced) by the all-group path, which checks its occurrence range
+    // and leaves one that occurs zero times alone, anything else as a
+    // particle.
+    if is_extension && type_def.content.is_empty() {
+        if compile_all_group_matcher(&mut ctx, schema_set, type_def, false)?.is_none() {
+            check_unused_own_particle(&mut ctx, type_def)?;
+        }
+        return compile_nfa_matcher(&mut ctx, schema_set, type_def, true, false, &mut base);
+    }
+
     // XSD 1.1: extension from an all-group base type — produce the all-group
     // §3.4.2.3.3 clause 4.2.3 prescribes instead of the lossy NFA conversion.
     #[cfg(feature = "xsd11")]
@@ -1970,6 +2002,26 @@ fn compile_content_model_matcher_impl(
         true,
         &mut base,
     )
+}
+
+/// Compile the own particle of an extension whose content type holds none of
+/// it (its explicit content is empty: `maxOccurs="0"`, a compositor without
+/// children), for the errors the compilation reports: an unresolved group
+/// reference, an occurrence range with minOccurs above maxOccurs. The
+/// result is not part of the content model.
+fn check_unused_own_particle(
+    ctx: &mut CompileContext<'_>,
+    type_def: &ComplexTypeDefData,
+) -> NfaCompileResult<()> {
+    if let ComplexContentResult::Complex(def) = &type_def.content {
+        if let Some(particle) = &def.particle {
+            ctx.resolved_particle_types = type_def.resolved_content_particle_types.to_vec();
+            ctx.resolved_particle_elements = type_def.resolved_content_particle_elements.to_vec();
+            ctx.content_flat_idx = Some(0);
+            ctx.compile_particle(particle)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `type_def`'s {base type definition} is a complex type whose
