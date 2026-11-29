@@ -103,6 +103,11 @@ harness = false
 required-features = ["codegen"]
 
 [[test]]
+name = "codegen_fixture"
+path = "tests/codegen_fixture.rs"
+required-features = ["codegen"]
+
+[[test]]
 name = "xpath_integration"
 path = "tests/xpath_integration.rs"
 required-features = ["xsd11"]

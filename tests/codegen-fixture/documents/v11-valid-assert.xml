@@ -1,0 +1,3 @@
+<!-- The assertion is false, but the default validation flags do not
+     evaluate assertions: valid, and left to the dynamic validator. -->
+<event xmlns="urn:fixture:v11"><at>2026-11-28T10:00:00+01:00</at><checked><low>5</low><high>3</high></checked></event>

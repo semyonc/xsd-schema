@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- An XSD 1.1 schema: built only with the `xsd11` feature. Assertions and
+     type alternatives are left to the dynamic validator; the rest is in the
+     tables. -->
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:t="urn:fixture:v11" targetNamespace="urn:fixture:v11"
+    elementFormDefault="qualified">
+  <xs:element name="event">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="at" type="t:Stamp"/>
+        <xs:element name="span" type="t:Span" minOccurs="0"/>
+        <xs:element name="checked" type="t:Checked" minOccurs="0"/>
+      </xs:sequence>
+      <xs:attribute name="code" type="t:Word"/>
+    </xs:complexType>
+  </xs:element>
+  <xs:simpleType name="Stamp">
+    <xs:restriction base="xs:dateTimeStamp"/>
+  </xs:simpleType>
+  <xs:simpleType name="Span">
+    <xs:restriction base="xs:dayTimeDuration">
+      <xs:pattern value="P\d+D"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="Word">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="\w+"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:complexType name="Checked">
+    <xs:sequence>
+      <xs:element name="low" type="xs:int"/>
+      <xs:element name="high" type="xs:int"/>
+    </xs:sequence>
+    <xs:assert test="low le high" xpathDefaultNamespace="##targetNamespace"/>
+  </xs:complexType>
+</xs:schema>

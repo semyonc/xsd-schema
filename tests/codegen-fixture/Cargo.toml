@@ -1,0 +1,27 @@
+# A crate that generates validation modules in its build script, as a user of
+# xsd-schema does. Built by xsd-schema's tests (`tests/codegen_fixture.rs`),
+# not published.
+[package]
+name = "xsd-schema-codegen-fixture"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+# Its own workspace: not a member of any other.
+[workspace]
+
+[features]
+# XSD 1.1 on both sides, and the XSD 1.1 module.
+xsd11 = ["xsd-schema/xsd11", "v11-module"]
+# The XSD 1.1 module alone (it needs `xsd11` in the dependency to compile).
+v11-module = []
+
+[dependencies]
+xsd-schema = { path = "../..", features = ["plan"] }
+
+[build-dependencies]
+xsd-schema = { path = "../..", features = ["codegen"] }
+
+[dev-dependencies]
+xsd-schema = { path = "../..", features = ["codegen"] }

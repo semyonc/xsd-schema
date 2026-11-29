@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<order xmlns="urn:fixture:order" kind="plain" version="1.0" debt="-12">
+  <id>AB123</id>
+  <person>Ana María O'Neil</person>
+  <line sku="x-1">
+    <qty>2</qty>
+    <price>10.50</price>
+    <due>2026-01-02</due>
+    <hash>0aFF10c3</hash>
+    <blob>SGVs bG8=</blob>
+    <paid>true</paid>
+    <weight>1.5E3</weight>
+    <year>2026</year>
+    <wait>P1DT2H</wait>
+    <tag>alpha</tag>
+    <tag>beta</tag>
+    <lang>pt-BR</lang>
+    <at>23:59:59.5</at>
+  </line>
+  <line sku="x-2"><qty>1</qty><price>0.01</price></line>
+  <note>  some   note </note>
+  <total>-99999999999999999999999999999999.9999</total>
+  <issued>2000-01-01T00:00:00.125Z</issued>
+  <greeting/>
+  <stamp xmlns="urn:fixture:vendor" by="clerk-7">ok</stamp>
+</order>

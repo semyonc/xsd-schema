@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Sixty-four required attributes: every bit of the required mask. -->
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="wide">
+    <xs:complexType>
+      <xs:attribute name="a00" type="xs:string" use="required"/>
+      <xs:attribute name="a01" type="xs:string" use="required"/>
+      <xs:attribute name="a02" type="xs:string" use="required"/>
+      <xs:attribute name="a03" type="xs:string" use="required"/>
+      <xs:attribute name="a04" type="xs:string" use="required"/>
+      <xs:attribute name="a05" type="xs:string" use="required"/>
+      <xs:attribute name="a06" type="xs:string" use="required"/>
+      <xs:attribute name="a07" type="xs:string" use="required"/>
+      <xs:attribute name="a08" type="xs:string" use="required"/>
+      <xs:attribute name="a09" type="xs:string" use="required"/>
+      <xs:attribute name="a10" type="xs:string" use="required"/>
+      <xs:attribute name="a11" type="xs:string" use="required"/>
+      <xs:attribute name="a12" type="xs:string" use="required"/>
+      <xs:attribute name="a13" type="xs:string" use="required"/>
+      <xs:attribute name="a14" type="xs:string" use="required"/>
+      <xs:attribute name="a15" type="xs:string" use="required"/>
+      <xs:attribute name="a16" type="xs:string" use="required"/>
+      <xs:attribute name="a17" type="xs:string" use="required"/>
+      <xs:attribute name="a18" type="xs:string" use="required"/>
+      <xs:attribute name="a19" type="xs:string" use="required"/>
+      <xs:attribute name="a20" type="xs:string" use="required"/>
+      <xs:attribute name="a21" type="xs:string" use="required"/>
+      <xs:attribute name="a22" type="xs:string" use="required"/>
+      <xs:attribute name="a23" type="xs:string" use="required"/>
+      <xs:attribute name="a24" type="xs:string" use="required"/>
+      <xs:attribute name="a25" type="xs:string" use="required"/>
+      <xs:attribute name="a26" type="xs:string" use="required"/>
+      <xs:attribute name="a27" type="xs:string" use="required"/>
+      <xs:attribute name="a28" type="xs:string" use="required"/>
+      <xs:attribute name="a29" type="xs:string" use="required"/>
+      <xs:attribute name="a30" type="xs:string" use="required"/>
+      <xs:attribute name="a31" type="xs:string" use="required"/>
+      <xs:attribute name="a32" type="xs:string" use="required"/>
+      <xs:attribute name="a33" type="xs:string" use="required"/>
+      <xs:attribute name="a34" type="xs:string" use="required"/>
+      <xs:attribute name="a35" type="xs:string" use="required"/>
+      <xs:attribute name="a36" type="xs:string" use="required"/>
+      <xs:attribute name="a37" type="xs:string" use="required"/>
+      <xs:attribute name="a38" type="xs:string" use="required"/>
+      <xs:attribute name="a39" type="xs:string" use="required"/>
+      <xs:attribute name="a40" type="xs:string" use="required"/>
+      <xs:attribute name="a41" type="xs:string" use="required"/>
+      <xs:attribute name="a42" type="xs:string" use="required"/>
+      <xs:attribute name="a43" type="xs:string" use="required"/>
+      <xs:attribute name="a44" type="xs:string" use="required"/>
+      <xs:attribute name="a45" type="xs:string" use="required"/>
+      <xs:attribute name="a46" type="xs:string" use="required"/>
+      <xs:attribute name="a47" type="xs:string" use="required"/>
+      <xs:attribute name="a48" type="xs:string" use="required"/>
+      <xs:attribute name="a49" type="xs:string" use="required"/>
+      <xs:attribute name="a50" type="xs:string" use="required"/>
+      <xs:attribute name="a51" type="xs:string" use="required"/>
+      <xs:attribute name="a52" type="xs:string" use="required"/>
+      <xs:attribute name="a53" type="xs:string" use="required"/>
+      <xs:attribute name="a54" type="xs:string" use="required"/>
+      <xs:attribute name="a55" type="xs:string" use="required"/>
+      <xs:attribute name="a56" type="xs:string" use="required"/>
+      <xs:attribute name="a57" type="xs:string" use="required"/>
+      <xs:attribute name="a58" type="xs:string" use="required"/>
+      <xs:attribute name="a59" type="xs:string" use="required"/>
+      <xs:attribute name="a60" type="xs:string" use="required"/>
+      <xs:attribute name="a61" type="xs:string" use="required"/>
+      <xs:attribute name="a62" type="xs:string" use="required"/>
+      <xs:attribute name="a63" type="xs:string" use="required"/>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>
