@@ -79,6 +79,35 @@ corpora give the same results.
 
 ### Added
 
+- Validation generated at build time, for schemas known when a project is
+  created ([Generated Validation](doc/GENERATED_VALIDATION.md)).
+  `codegen::Configuration` (feature `codegen`), called from a build script,
+  compiles a schema, builds its validation tables and writes them as Rust
+  source to `$OUT_DIR`, with every schema document it read embedded;
+  `include_validator!` (feature `plan`) declares the module. The module's
+  `check` answers `Verdict::Valid` from the tables alone, without a
+  `SchemaSet`, only for a document the dynamic validator accepts, and
+  `Verdict::Unknown` for every other, which means "ask the dynamic validator";
+  its `validate` runs `check` and, for a document it does not answer `Valid`,
+  the dynamic validator over a `SchemaSet` compiled from the embedded documents
+  once per thread that needs it, so that it accepts exactly what that validator
+  accepts and returns its errors (`plan::ValidateError`); `with_schema_set`
+  lends that set. A program that calls only `check` links neither the schema
+  documents nor the dynamic validator. The tables are `static` and shared by
+  every thread. The generated text is the same in any directory and on any
+  host, compiles for any target, and Cargo runs the build script again when a
+  document it read changes. A build script reads schemas from the file system
+  only: a remote location fails the build unless
+  `Configuration::map_location` maps it to a file of the crate. `codegen`
+  implies `xsd11`: the generator reads a schema as the `xsd11` build does, so a
+  schema error, a pattern that is not an XSD regular expression included,
+  fails the build script. The crate that includes the module needs `plan`, and
+  `xsd11` only for an XSD 1.1 module, whose `validate` evaluates assertions;
+  the build dependency and the dependency must be the same version of this
+  crate, and a module written by another version does not compile, with a
+  message that says so. The plan builder alone is the feature `plan-build`
+  (`plan::build`, `plan::build_roots`), with or without `xsd11`. With none of
+  these features the crate is as it was.
 - Readers for a document that is in memory as a whole, which read the bytes in
   place: each event borrows the input instead of being copied into a buffer
   first. `validation::drive_quick_xml_bytes` and
