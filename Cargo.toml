@@ -10,6 +10,10 @@ repository = "https://github.com/semyonc/xsd-schema"
 readme = "README.md"
 keywords = ["xsd", "xml", "schema", "validation", "xpath"]
 categories = ["parser-implementations", "data-structures"]
+# The tests of generated validation modules build the crate under
+# `tests/codegen-fixture`, which is a package of its own and so is not in
+# this one: without it they could only fail.
+exclude = ["tests/codegen_fixture.rs", "tests/guide_examples.rs"]
 
 [package.metadata.docs.rs]
 # Document every public API: XSD 1.1 and XPath (`xsd11`), composition
