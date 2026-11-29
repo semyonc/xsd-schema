@@ -18,6 +18,7 @@ The public surface changes mainly through the `xsd11` and `async` features.
 | XSD 1.1 | `features = ["xsd11"]` | Full XSD 1.1 mode: XSD 1.1 processing, XPath 2.0 engine, `regexml`, Unicode normalization, and `BufferDocument` / typed document support. |
 | XSD 1.1 + async | `features = ["xsd11", "async"]` | Full XSD 1.1 surface plus async schema-loading/directive-resolution APIs. |
 | XSD 1.1 + composition | `features = ["compose"]` | Full XSD 1.1 mode plus the `compose` module: the `xpath!` and `form!` macros, iterator pipelines and the composition layer of section 9. `compose` implies `xsd11`. |
+| Generated validation | `features = ["plan"]`, and as a build dependency `features = ["codegen"]` | For schemas known when the project is built: a build script (`codegen::Configuration`) writes validation tables and embeds the schema documents; `include_validator!` declares the module, whose `check` answers valid documents from the tables and whose `validate` falls back to the dynamic validator. `codegen` implies `xsd11` (on the build dependency only); the dependency needs `xsd11` only for an XSD 1.1 schema. See [Generated Validation](GENERATED_VALIDATION.md). |
 
 Notes:
 

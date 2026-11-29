@@ -43,6 +43,9 @@
 //! | `compose` | no | XQuery-style composition of XML from Rust (`compose`, the `form!` and `xpath!` macros); implies `xsd11` |
 //! | `async` | no | asynchronous schema loading: `AsyncSchemaLoader`, `SchemaSetBuilder::with_async_loader`, `add_async` and `compile_async`, `load_and_process_schema_async`, `load_schema_async` |
 //! | `unicode-normalization` | yes | the normalization forms of `fn:normalize-unicode` (without it, a call that asks for one, the one-argument form included, raises an error) |
+//! | `plan` | no | validation modules written by a build script, in the crate that includes them: `include_validator!` and the `plan` module (`check`, `validate`, what they answer); for the dependency of a crate whose build dependency has `codegen` |
+//! | `plan-build` | no | validation plans built in this process from a `SchemaSet` (`plan::build`, `plan::build_roots`); implies `plan` |
+//! | `codegen` | no | the generator of validation modules, for a build script (`codegen::Configuration`); implies `plan-build` and `xsd11` |
 //!
 //! ## Single Schema
 //!
