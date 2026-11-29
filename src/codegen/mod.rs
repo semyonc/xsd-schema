@@ -100,8 +100,10 @@ impl Configuration {
     }
 
     /// The module's name: the generator writes `$OUT_DIR/<name>.rs`, and
-    /// `include_validator!(<name>)` declares it. A Rust identifier (ASCII
-    /// letters, digits and `_`, not a keyword).
+    /// `include_validator!(<name>)` declares it. Lower-case ASCII letters,
+    /// digits and `_`, starting with a letter or `_`, not a Rust keyword and
+    /// not a name Windows reserves for a device (`con`, `nul`, `com1` …): a
+    /// file system that ignores case must not see two modules as one file.
     pub fn module(&mut self, name: impl Into<String>) -> &mut Self {
         self.module = Some(name.into());
         self
@@ -154,14 +156,7 @@ impl Configuration {
             .map(PathBuf::from)
             .ok_or("xsd-schema codegen: OUT_DIR is not set (run from a build script)")?;
         let module = self.module_name()?;
-        // One module per name and build script: a second would overwrite
-        // the first.
-        if !lock(&WRITTEN).insert(module.to_string()) {
-            return Err(format!(
-                "xsd-schema codegen: the module {module} is generated twice by this build script"
-            )
-            .into());
-        }
+        claim_module(module)?;
         let generated = self.generate(&manifest)?;
 
         if manifest.join("build.rs").is_file() {
@@ -213,11 +208,17 @@ impl Configuration {
         let ident = name
             .bytes()
             .enumerate()
-            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
+            .all(|(i, b)| b == b'_' || b.is_ascii_lowercase() || (i > 0 && b.is_ascii_digit()));
         if name.is_empty() || name == "_" || !ident || KEYWORDS.contains(&name) {
             return Err(format!(
-                "xsd-schema codegen: the module name {name:?} is not a Rust identifier \
-                 (ASCII letters, digits and `_`, not a keyword)"
+                "xsd-schema codegen: the module name {name:?} is not a lower-case Rust \
+                 identifier (ASCII lower-case letters, digits and `_`, not a keyword)"
+            ));
+        }
+        if is_device_name(name) {
+            return Err(format!(
+                "xsd-schema codegen: the module name {name:?} names a device on Windows: \
+                 choose another"
             ));
         }
         Ok(name)
@@ -529,6 +530,28 @@ fn relative_key(path: &Path, root: &Path) -> String {
 
 /// The modules this process (a build script) generated.
 static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// One module per name and build script: a second would overwrite the first.
+/// Names are lower case, so equal names are the only ones a file system that
+/// ignores case takes for one file.
+fn claim_module(module: &str) -> Result<(), String> {
+    if lock(&WRITTEN).insert(module.to_ascii_lowercase()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "xsd-schema codegen: the module {module} is generated twice by this build script"
+        ))
+    }
+}
+
+/// Whether `name` is a device name of Windows (`con`, `prn`, `aux`, `nul`,
+/// `com0`–`com9`, `lpt0`–`lpt9`), which no file there may be called.
+fn is_device_name(name: &str) -> bool {
+    matches!(name, "con" | "prn" | "aux" | "nul")
+        || (name.len() == 4
+            && (name.starts_with("com") || name.starts_with("lpt"))
+            && name.as_bytes()[3].is_ascii_digit())
+}
 
 /// `text` on one line: every control character (a line break would end a
 /// Cargo directive and start another) as a space.

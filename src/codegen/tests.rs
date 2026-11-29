@@ -264,12 +264,15 @@ fn roots_limit_the_tables_and_must_be_global_elements() {
 #[test]
 fn module_names_are_identifiers() {
     let dir = order_tree("names");
-    for bad in ["", "_", "type", "9x", "a-b", "a.b", "r#x", "é"] {
+    for bad in [
+        "", "_", "type", "9x", "a-b", "a.b", "r#x", "é", "Order", "order2B", "INVOICE", "con",
+        "nul", "com1", "lpt9",
+    ] {
         let mut c = Configuration::new();
         c.schema("schema/main/order.xsd").module(bad);
         assert!(c.generate(dir.path()).is_err(), "{bad:?}");
     }
-    for good in ["invoice", "_x", "Order2", "a_b"] {
+    for good in ["invoice", "_x", "order2", "a_b", "console", "com10"] {
         let mut c = Configuration::new();
         c.schema("schema/main/order.xsd").module(good);
         assert!(c.generate(dir.path()).is_ok(), "{good:?}");
@@ -361,4 +364,18 @@ fn a_location_with_a_line_break_is_only_a_warning_line() {
         g.warnings
     );
     assert!(g.warnings.iter().all(|w| !one_line(w).contains('\n')));
+}
+
+#[test]
+fn a_module_name_is_claimed_once_per_build_script() {
+    // Names that a file system ignoring case would take for one file are
+    // refused as names already (lower case only), and a second module of
+    // one name is refused here.
+    assert!(claim_module("claimed_once").is_ok());
+    let again = claim_module("claimed_once").expect_err("twice");
+    assert!(again.contains("generated twice"), "{again}");
+    let dir = order_tree("case");
+    let mut c = Configuration::new();
+    c.schema("schema/main/order.xsd").module("Claimed_once");
+    assert!(c.generate(dir.path()).is_err());
 }
