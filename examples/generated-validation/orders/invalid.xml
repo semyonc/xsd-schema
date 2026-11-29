@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Three mistakes: the currency is not one of the schema's, the first sku
+     does not match its pattern, and the quantity is not positive. -->
+<order xmlns="urn:example:order" id="1002" currency="CHF">
+  <customer>Charles Babbage</customer>
+  <placed>2026-11-29</placed>
+  <line>
+    <sku>brg-42</sku>
+    <quantity>0</quantity>
+    <price>19.90</price>
+  </line>
+  <total>0.00</total>
+</order>

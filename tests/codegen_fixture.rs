@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const FIXTURE: &str = "tests/codegen-fixture";
+const EXAMPLE: &str = "examples/generated-validation";
 const PACKAGE: &str = "xsd-schema-codegen-fixture";
 
 fn crate_root() -> PathBuf {
@@ -78,6 +79,22 @@ fn fixture_copy_on(dir: &Path, xsd_schema: &Path, edit: impl Fn(String) -> Strin
     );
     std::fs::write(to.join("Cargo.toml"), edit(manifest)).expect("manifest");
     // The versions of this crate's lockfile, so that the build is offline.
+    std::fs::copy(crate_root().join("Cargo.lock"), to.join("Cargo.lock")).expect("lockfile");
+    to
+}
+
+/// A copy of the sample project (`examples/generated-validation`) in `dir`,
+/// its dependencies at this crate, with this crate's lockfile so that the
+/// build is offline.
+fn example_copy(dir: &Path) -> PathBuf {
+    let to = dir.join("example");
+    copy_dir(&crate_root().join(EXAMPLE), &to, &["target", "Cargo.lock"]);
+    let manifest = std::fs::read_to_string(to.join("Cargo.toml")).expect("manifest");
+    let manifest = manifest.replace(
+        "path = \"../..\"",
+        &format!("path = {:?}", crate_root().to_string_lossy()),
+    );
+    std::fs::write(to.join("Cargo.toml"), manifest).expect("manifest");
     std::fs::copy(crate_root().join("Cargo.lock"), to.join("Cargo.lock")).expect("lockfile");
     to
 }
@@ -611,4 +628,39 @@ fn the_fixture_builds_and_passes_with_another_toolchain() {
         let out = ok(cargo(&fixture, Some(&toolchain), &args));
         assert!(out.contains("test result: ok. 6 passed"), "{out}");
     }
+}
+
+/// The sample project of `examples/generated-validation` builds and runs as
+/// its README says: the tables answer its valid order, its invalid order gets
+/// the dynamic validator's three errors and a failing exit status, and the
+/// README shows the lines the program prints.
+#[test]
+#[ignore = "runs Cargo on the example (minutes)"]
+fn the_example_project_builds_and_runs_as_its_readme_says() {
+    let dir = work("example");
+    let example = example_copy(&dir);
+    let all = cargo(&example, None, &["run", "--quiet"]);
+    let printed = text(&all).replace(&format!("{}/", example.to_string_lossy()), "");
+    assert!(
+        !all.status.success(),
+        "an invalid order: a failing status\n{printed}"
+    );
+    let readme = std::fs::read_to_string(example.join("README.md")).expect("README");
+    let start = readme
+        .find("orders/valid.xml: valid")
+        .expect("the shown output");
+    let shown = &readme[start..start + readme[start..].find("```").expect("its end")];
+    assert_eq!(shown.lines().count(), 6, "{shown}");
+    for line in shown.lines() {
+        assert!(printed.contains(line), "not printed: {line}\n{printed}");
+    }
+    let valid = ok(cargo(
+        &example,
+        None,
+        &["run", "--quiet", "--", "orders/valid.xml"],
+    ));
+    assert!(
+        valid.contains("orders/valid.xml: valid (answered by the generated tables)"),
+        "{valid}"
+    );
 }

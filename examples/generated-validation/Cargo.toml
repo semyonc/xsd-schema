@@ -1,0 +1,21 @@
+# A ready-to-run sample of generated validation: a build script compiles the
+# order schema into validation tables, and the program validates orders with
+# them. See README.md here and doc/GENERATED_VALIDATION.md.
+[package]
+name = "generated-validation-example"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A package of its own: it is not part of the crate two directories up.
+[workspace]
+
+[dependencies]
+# In a project of your own:
+# xsd-schema = { version = "0.4", features = ["plan"] }
+xsd-schema = { path = "../..", features = ["plan"] }
+
+[build-dependencies]
+# In a project of your own:
+# xsd-schema = { version = "0.4", features = ["codegen"] }
+xsd-schema = { path = "../..", features = ["codegen"] }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<order xmlns="urn:example:order" id="1001" currency="EUR">
+  <customer>Ada Lovelace</customer>
+  <placed>2026-11-29</placed>
+  <line>
+    <sku>BRG-0042</sku>
+    <quantity>3</quantity>
+    <price>19.90</price>
+  </line>
+  <line>
+    <sku>NUT-0007</sku>
+    <quantity>12</quantity>
+    <price>0.35</price>
+  </line>
+  <total>63.90</total>
+</order>
