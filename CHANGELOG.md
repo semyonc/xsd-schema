@@ -337,6 +337,15 @@ corpora give the same results.
   referenced only with `minOccurs="0" maxOccurs="0"` is still checked for
   Element Declarations Consistent on its own. `maxOccurs="0"` with the default
   `minOccurs` is still an error (`p-props-correct`).
+- XSD 1.1 (`xsd11`): an element matched by a lax or strict wildcard is checked
+  against the type of a declaration of its name that the content model
+  contains (cvc-complex-type clause 5, Structures §3.4.4.1), and a declaration
+  in a particle with `minOccurs="0" maxOccurs="0"` is contained nowhere: it no
+  longer counts. Documents that were invalid are now valid. With `<xs:element
+  name="e1" type="xs:int" minOccurs="0" maxOccurs="0"/>` beside `<xs:any
+  processContents="lax"/>` and a global `e1` of type `xs:string`, `<e1>x</e1>`
+  was refused (`cvc-complex-type.5`); beside a live `e1` of type `xs:string`
+  the verdict depended on which of the two declarations came first.
 
 ### Performance
 

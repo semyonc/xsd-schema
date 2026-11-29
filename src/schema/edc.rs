@@ -15,7 +15,10 @@ use std::collections::HashMap;
 
 use crate::compiler::SubstitutionGroupMap;
 use crate::ids::{ComplexTypeKey, ElementKey, NameId, TypeKey};
-use crate::parser::frames::{ComplexContentResult, ParticleResult, ParticleTerm};
+use crate::parser::frames::{
+    particle_element_slots, particle_is_no_component, ComplexContentResult, ParticleResult,
+    ParticleTerm,
+};
 use crate::schema::model::{DerivationSet, SchemaSet};
 
 /// Default binding tracked for a QName in a content model.
@@ -144,6 +147,15 @@ fn walk_particle(
     depth: usize,
 ) {
     if depth > schema_set.recursion_bound(64) {
+        return;
+    }
+    // The locally declared type comes from an element declaration "·contained·
+    // by CTD's content model" (Structures §3.4.4.1); a particle with
+    // minOccurs = maxOccurs = 0 "maps to no component at all" (§3.3.2,
+    // §3.7.2, §3.8.2) and is contained nowhere. Its elements keep their slots
+    // of `local_keys` / `local_types`.
+    if particle_is_no_component(particle) {
+        *flat_idx += particle_element_slots(particle);
         return;
     }
     match &particle.term {
