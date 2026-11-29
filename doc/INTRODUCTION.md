@@ -1105,11 +1105,13 @@ Concretely, `LenientMs` does three things:
 
 1. **Skips** `validate_xml_pattern_syntax` — the XSD 1.0 §F hyphen rule
    gate (rejects forms like `[a-c-1]`).
-2. **Skips** the XSD dialect of the `xsd11` engine — in `Strict` mode a
-   pattern is compiled with regexml's `Regex::xsd(...)`, which rejects
-   XPath-only constructs and reads `^` and `$` as ordinary characters,
-   as XSD Part 2 §F/§G define them; under `LenientMs` it is compiled with
-   regexml's XPath dialect, `Regex::xpath(...)`, where `^` and `$` anchor.
+2. **Reads `^` and `$` as anchors.** In `Strict` mode they are ordinary
+   characters outside a character class, as XSD Part 2 §F/§G define them, in
+   both builds; under `LenientMs` they anchor. With the `xsd11` feature a
+   `Strict` pattern is compiled with regexml's `Regex::xsd(...)`, which also
+   rejects XPath-only constructs, and a `LenientMs` one with regexml's XPath
+   dialect, `Regex::xpath(...)`; without it the translation for Rust `regex`
+   escapes `^` and `$` under `Strict` and keeps them under `LenientMs`.
 3. **Strips** `(?#...)` comments textually before compilation, because
    neither Rust `regex` nor regexml's `xpath()` recognise that .NET
    syntax. Comments inside character classes are left alone.

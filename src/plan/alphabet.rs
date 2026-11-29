@@ -232,10 +232,11 @@ impl ComposedAlphabet {
 pub enum Refused {
     /// A block escape with a name the block table does not know.
     UnknownBlock(String),
-    /// A construct the translation and regexml may read differently: `^` or
-    /// `$` outside a class, `&&`, `~~` or `--` inside one, a nested class
-    /// that is no subtraction, an escape outside XSD's, `(?`, a property
-    /// escape without its braces.
+    /// A construct the translation and regexml may read differently, or that
+    /// the tables leave out: `^` or `$` outside a class (both engines read
+    /// them as characters, but no table is built for them), `&&`, `~~` or
+    /// `--` inside one, a nested class that is no subtraction, an escape
+    /// outside XSD's, `(?`, a property escape without its braces.
     Construct(String),
 }
 

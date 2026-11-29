@@ -111,6 +111,12 @@ corpora give the same results.
 
 ### Changed
 
+- `regex_convert::convert_xml_pattern` with `ConvertOptions::xsd()` or
+  `xsd_v1_0()` (`anchor: true`) returns the branches grouped inside the
+  anchors, `a|ab` as `^(?:^a|ab$)$`, and writes `^` and `$` outside a
+  character class escaped, as the characters they are in an XSD pattern; with
+  `ConvertOptions::xpath()` the text is unchanged. A pattern whose parentheses
+  do not pair up is not grouped.
 - quick-xml 0.42 (was 0.41) reads the XML text. It refuses input that is not
   UTF-8 while it reads; the readers report such input as before, with the same
   well-formedness rule, message and byte position.
@@ -154,6 +160,25 @@ corpora give the same results.
 
 ### Fixed
 
+- Without the `xsd11` feature, a pattern facet accepted a value when one
+  branch of a `|` outside parentheses matched its start or its end, and read
+  `^` and `$` as anchors: `\d{5}|\d{5}-\d{4}` accepted `12345-67`, `123456`
+  and `x12345-6789`, `a|ab` accepted `abc`, and `^[A-Z]{2}$` accepted `AB`
+  (the pattern is `^`, two capital letters, `$`). Documents that were valid in
+  that build can now be invalid; a few go the other way (`abc$` now accepts
+  the value `abc$`). A pattern matches the whole value against the whole
+  regular expression, all its branches together (XSD 1.0 Part 2 Appendix F:
+  "\[1\] regExp ::= branch ( '|' branch )*", "the regular expression language
+  defined here implicitly anchors all regular expressions at the head and
+  tail"), and `^` and `$` outside a character class are normal characters
+  ("\[10\] Char ::= \[^.\\?*+()|#x5B#x5D\]"; XSD 1.1 Appendix G alike), as the
+  build with `xsd11` reads them. The two engines still differ on some atoms:
+  `\i`, `\c` and their complements (ASCII in the translation, the XML name
+  characters with `xsd11`), `\s` and `\S`, `.`, and under XSD 1.1 `\w` and
+  `\W`. With the whole value matched these differences show in more values:
+  `\c+|-` used to accept `Müller` because its first letter matched, and now
+  refuses it there. Under `RegexCompat::LenientMs` `^` and `$` stay anchors
+  and the whole value is matched too. Every earlier release has the defect.
 - `xs:base64Binary` accepts Base64 with white space between its characters,
   so a value wrapped in lines is valid. Datatypes §3.3.16.2 allows a space
   after each character but the last (`B64 ::= B64char #x20?`) and the type's

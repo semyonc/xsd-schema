@@ -27,7 +27,9 @@ use crate::regex_convert::lenient_ms_preprocess;
 use crate::regex_convert::rewrite_xsd10_category_escapes;
 use crate::regex_convert::validate_xml_pattern_syntax;
 #[cfg(not(feature = "xsd11"))]
-use crate::regex_convert::{convert_xml_pattern, try_convert_xml_pattern, ConvertOptions};
+use crate::regex_convert::{
+    convert_xml_pattern, try_convert_lenient_pattern, try_convert_xml_pattern, ConvertOptions,
+};
 use crate::schema::model::{RegexCompat, XsdVersion};
 #[cfg(not(feature = "xsd11"))]
 use regex::Regex;
@@ -247,9 +249,10 @@ impl PatternFacet {
     /// `regex_compat` controls grammar leniency: `Strict` enforces XSD
     /// Part 2 §F/§G; `LenientMs` first applies [`lenient_ms_preprocess`]
     /// to drop `(?#…)` comments common in .NET-authored schemas and skips the
-    /// strict grammar checks. With the `xsd11` feature, `^` and `$` are
+    /// strict grammar checks. `^` and `$` outside a character class are
     /// ordinary characters under `Strict`, as §F/§G define them, and anchors
-    /// under `LenientMs`, whose patterns the engine reads in its XPath dialect.
+    /// under `LenientMs` (with the `xsd11` feature its patterns are read in the
+    /// engine's XPath dialect). Under both the whole value is matched.
     pub fn new(
         value: String,
         source: Option<SourceRef>,
@@ -296,11 +299,15 @@ impl PatternFacet {
                 XsdVersion::V1_0 => ConvertOptions::xsd_v1_0(),
                 XsdVersion::V1_1 => ConvertOptions::xsd(),
             };
-            let rust_pattern = try_convert_xml_pattern(&effective, opts).map_err(|message| {
-                FacetError::InvalidPattern {
-                    pattern: self.value.clone(),
-                    message,
-                }
+            // The whole value is matched under both modes; `^` and `$` outside a
+            // class are characters under `Strict` and anchors under `LenientMs`.
+            let converted = match regex_compat {
+                RegexCompat::Strict => try_convert_xml_pattern(&effective, opts),
+                RegexCompat::LenientMs => try_convert_lenient_pattern(&effective, opts),
+            };
+            let rust_pattern = converted.map_err(|message| FacetError::InvalidPattern {
+                pattern: self.value.clone(),
+                message,
             })?;
             let compiled = Regex::new(&rust_pattern).map_err(|e| FacetError::InvalidPattern {
                 pattern: self.value.clone(),
@@ -2963,8 +2970,7 @@ mod tests {
     /// any XML character that is not a ·metacharacter·"; XSD 1.0 Second
     /// Edition Appendix F: "\[10\] Char ::= \[^.\\?*+()|#x5B#x5D\]". So `^`
     /// and `$` outside a character class stand for themselves, in both
-    /// versions; they used to be compiled as anchors.
-    #[cfg(feature = "xsd11")]
+    /// versions and both builds; they used to be compiled as anchors.
     #[test]
     fn test_caret_and_dollar_are_ordinary_characters() {
         for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
@@ -2974,9 +2980,13 @@ mod tests {
             let p = facet("^abc", version, RegexCompat::Strict).unwrap();
             assert!(p.matches("^abc"), "{version:?}");
             assert!(!p.matches("abc"), "{version:?}");
-            let p = facet(r"\d+\$?", version, RegexCompat::Strict);
-            // `\$` is not an XSD escape: `$` needs none.
-            assert!(p.is_err(), "{version:?}");
+            // `\$` is not an XSD escape: `$` needs none. Without the `xsd11`
+            // feature the pattern is accepted: the translation for the `regex`
+            // crate does not check single-character escapes.
+            if cfg!(feature = "xsd11") {
+                let p = facet(r"\d+\$?", version, RegexCompat::Strict);
+                assert!(p.is_err(), "{version:?}");
+            }
             let p = facet("x^*y$+", version, RegexCompat::Strict).unwrap();
             assert!(p.matches("x^^y$$"), "{version:?}");
             assert!(p.matches("xy$"), "{version:?}");
@@ -3059,8 +3069,7 @@ mod tests {
     /// matching is tried, not only the one a search finds first, and a counted
     /// repetition keeps its bounds even when its operand can match the empty
     /// string (XSD 1.1 Part 2 §G.2: S{n,m} denotes "All strings in L(S)^k for
-    /// all k such that n <= k <= m").
-    #[cfg(feature = "xsd11")]
+    /// all k such that n <= k <= m"). Both builds.
     #[test]
     fn test_whole_value_matching() {
         for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
