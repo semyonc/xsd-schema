@@ -59,12 +59,7 @@ fn functions(name: &str) -> Option<Functions> {
 /// The flags of a module's `validate`: the defaults, and the evaluation of
 /// assertions for an XSD 1.1 module.
 fn flags(m: &Module) -> ValidationFlags {
-    #[cfg(feature = "xsd11")]
-    if m.xsd11 {
-        return ValidationFlags::default() | ValidationFlags::PROCESS_ASSERTIONS;
-    }
-    let _ = m;
-    ValidationFlags::default()
+    plan::fallback::module_flags(m.xsd11)
 }
 
 /// The dynamic validator over `set`: `Ok`, or what it reported, as text.
@@ -93,6 +88,27 @@ fn as_text(r: Result<(), ValidateError>) -> Result<(), Vec<String>> {
     }
 }
 
+/// A message that cites a schema document names it by its location: the
+/// file here, `xsd-schema-module:///<key>` in the module's set (the key is the
+/// path under the crate root). Both as keys.
+fn at_keys(r: Result<(), Vec<String>>) -> Result<(), Vec<String>> {
+    let mut roots = vec![format!("{}/", root().display())];
+    if let Ok(c) = root().canonicalize() {
+        roots.push(format!("{}/", c.display()));
+    }
+    r.map_err(|v| {
+        v.into_iter()
+            .map(|m| {
+                let mut m = m.replace("xsd-schema-module:///", "");
+                for r in &roots {
+                    m = m.replace(r.as_str(), "");
+                }
+                m
+            })
+            .collect()
+    })
+}
+
 /// The fixture's documents of `m` and their mutants.
 fn inputs(m: &Module) -> Vec<String> {
     let mut out = Vec::new();
@@ -118,8 +134,8 @@ fn validate_is_the_dynamic_validators_verdict() {
             let bytes = input.as_bytes();
             let expected = dynamic(&set, flags(m), bytes);
             assert_eq!(
-                as_text((f.validate)(bytes)),
-                expected,
+                at_keys(as_text((f.validate)(bytes))),
+                at_keys(expected.clone()),
                 "{}: {input}",
                 m.name
             );
@@ -255,20 +271,42 @@ fn one_scratch_serves_every_module() {
 }
 
 /// An XSD 1.1 module's `validate` evaluates assertions, which the default
-/// validation flags leave out: the document whose assertion is false is
-/// refused, though `check` leaves it to the dynamic validator.
+/// validation flags leave out: each document that breaks one (of its type,
+/// inherited from a base type, an assertion facet) is refused, though `check`
+/// leaves it to the dynamic validator, and the document whose assertions all
+/// hold is accepted.
 #[cfg(feature = "v11-module")]
 #[test]
 fn an_xsd11_modules_validate_evaluates_assertions() {
+    for name in [
+        "v11-invalid-assert.xml",
+        "v11-invalid-inherited-assert.xml",
+        "v11-invalid-assertion-facet.xml",
+    ] {
+        let doc = std::fs::read(root().join("documents").join(name)).expect("document");
+        assert!(
+            matches!(
+                fx::v11::check(&doc, &mut Scratch::new()),
+                Verdict::Unknown(_)
+            ),
+            "{name}"
+        );
+        match fx::v11::validate(&doc) {
+            Err(ValidateError::Invalid(i)) => {
+                assert!(
+                    i.errors()
+                        .iter()
+                        .any(|e| e.constraint.starts_with("cvc-assertion")),
+                    "{name}: {i}"
+                );
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
     let doc = std::fs::read(root().join("documents/v11-valid-assert.xml")).expect("document");
     assert!(matches!(
         fx::v11::check(&doc, &mut Scratch::new()),
         Verdict::Unknown(_)
     ));
-    match fx::v11::validate(&doc) {
-        Err(ValidateError::Invalid(i)) => {
-            assert!(i.errors()[0].constraint.starts_with("cvc-assertion"), "{i}");
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(fx::v11::validate(&doc).is_ok());
 }

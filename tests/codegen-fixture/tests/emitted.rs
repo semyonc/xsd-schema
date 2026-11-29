@@ -8,7 +8,7 @@ use std::path::Path;
 
 use xsd_schema::plan::emit::first_difference;
 use xsd_schema::plan::{self, PlanRef, Verdict};
-use xsd_schema::validation::{SchemaValidator, ValidationFlags};
+use xsd_schema::validation::SchemaValidator;
 
 #[allow(dead_code)]
 #[path = "../modules.rs"]
@@ -104,7 +104,9 @@ fn the_same_answers_on_documents_and_mutants() {
             continue;
         };
         let (set, data) = in_process(m);
-        let validator = SchemaValidator::new(&set, ValidationFlags::default());
+        // The verdict of the module's `validate`: the defaults, and the
+        // evaluation of assertions for XSD 1.1.
+        let validator = SchemaValidator::new(&set, plan::fallback::module_flags(m.xsd11));
         let mut scratch = plan::Scratch::new();
         let mut valid_shipped = 0;
         let mut checked = 0;

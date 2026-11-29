@@ -63,7 +63,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use xsd_schema::plan::{self, BuildReport, PlanData, Verdict};
-use xsd_schema::validation::{SchemaValidator, ValidationFlags};
+use xsd_schema::validation::SchemaValidator;
 use xsd_schema::{SchemaSet, SchemaSetBuilder};
 
 #[path = "common/emitted_plan.rs"]
@@ -263,7 +263,7 @@ fn mutations(ws: &Path, only: Option<&str>) -> bool {
         for r in report.patterns_refused.iter().take(5) {
             println!("    pattern refused: {r}");
         }
-        let validator = SchemaValidator::new(&set, ValidationFlags::default());
+        let validator = SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
         for doc in case.docs {
             let bytes = std::fs::read(ws.join(doc)).expect("document");
             let dynamic = plan::dynamic_valid(&validator, &bytes);
@@ -1680,7 +1680,8 @@ mod derived {
                 };
                 schemas += 1;
                 let (data, _) = build_plan(&set);
-                let validator = SchemaValidator::new(&set, ValidationFlags::default());
+                let validator =
+                    SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
                 let mut scratch = plan::Scratch::new();
                 for a in values {
                     for b in values {
@@ -2756,7 +2757,8 @@ mod values {
                 };
                 schemas += 1;
                 let (data, _) = build_plan(&set);
-                let validator = SchemaValidator::new(&set, ValidationFlags::default());
+                let validator =
+                    SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
                 let mut scratch = plan::Scratch::new();
                 let mut vals: Vec<String> = f.values.iter().map(|v| v.to_string()).collect();
                 for b in &bounds {
@@ -2888,7 +2890,8 @@ mod fuzz {
                 }
             };
             let (data, _) = build_plan(&set);
-            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            let validator =
+                SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
             let mut scratch = plan::Scratch::new();
             for doc in case.mutate {
                 let bytes = std::fs::read(ws.join(doc)).expect("document");

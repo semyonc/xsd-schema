@@ -178,10 +178,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The flags of a module's dynamic validator: the defaults, and for an XSD
-/// 1.1 module the evaluation of assertions (`xs:assert`), which the defaults
-/// leave out.
-fn module_flags(xsd11: bool) -> ValidationFlags {
+/// The flags of a module's dynamic validator, and so the verdict its
+/// `validate` gives and its `check`'s `Valid` implies: validity as the
+/// module's XSD version defines it. The defaults, and for an XSD 1.1 module
+/// the evaluation of assertions (`xs:assert`), which the defaults leave out.
+/// (The harness judges plans by it too.)
+#[doc(hidden)]
+pub fn module_flags(xsd11: bool) -> ValidationFlags {
     #[cfg(feature = "xsd11")]
     if xsd11 {
         return ValidationFlags::default() | ValidationFlags::PROCESS_ASSERTIONS;

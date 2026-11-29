@@ -3,8 +3,9 @@
 //! For each instance test whose schema compiles, the plan is built in process
 //! from the test's schema set and run on the instance twice: as shipped, and
 //! with the delegating value tier. A `Valid` is checked against the dynamic
-//! verdict the plan's `Valid` is defined by (`drive_quick_xml_bytes` with
-//! default flags: `Ok`, no error, root valid). A `Valid` the dynamic verdict
+//! verdict the plan's `Valid` is defined by (`drive_quick_xml_bytes` with a
+//! module's flags, the defaults and for XSD 1.1 the evaluation of assertions:
+//! `Ok`, no error, root valid). A `Valid` the dynamic verdict
 //! refuses is printed as `PLAN-UNSOUND` and makes the run exit with code 3.
 //! Coverage is the share of dynamically valid instances answered `Valid`.
 //!
@@ -18,7 +19,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use xsd_schema::plan::{self, Verdict};
-use xsd_schema::validation::{SchemaValidator, ValidationFlags};
+use xsd_schema::validation::SchemaValidator;
 use xsd_schema::SchemaSet;
 
 /// Whether the mode is on.
@@ -111,7 +112,7 @@ pub fn observe(set: &SchemaSet, instance: &Path, name: &str, driver_valid: Optio
             );
         }
         let build_ms = t.elapsed().as_secs_f64() * 1000.0;
-        let validator = SchemaValidator::new(set, ValidationFlags::default());
+        let validator = SchemaValidator::new(set, plan::fallback::module_flags(set.is_xsd11()));
         let dynamic = plan::dynamic_valid(&validator, &content);
         let mut scratch = plan::Scratch::new();
         let shipped = plan::check(data.as_ref(), &content, &mut scratch);

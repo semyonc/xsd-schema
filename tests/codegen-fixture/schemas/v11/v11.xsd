@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- An XSD 1.1 schema: built only with the `xsd11` feature. Assertions and
-     type alternatives are left to the dynamic validator; the rest is in the
-     tables. -->
+<!-- An XSD 1.1 schema: built only with the `xsd11` feature. Assertions (of
+     a type, inherited from a base, and the assertion facet) are left to the
+     dynamic validator; the rest is in the tables. -->
 <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
     xmlns:t="urn:fixture:v11" targetNamespace="urn:fixture:v11"
     elementFormDefault="qualified">
@@ -11,6 +11,8 @@
         <xs:element name="at" type="t:Stamp"/>
         <xs:element name="span" type="t:Span" minOccurs="0"/>
         <xs:element name="checked" type="t:Checked" minOccurs="0"/>
+        <xs:element name="window" type="t:Window" minOccurs="0"/>
+        <xs:element name="even" type="t:Even" minOccurs="0"/>
       </xs:sequence>
       <xs:attribute name="code" type="t:Word"/>
     </xs:complexType>
@@ -35,4 +37,20 @@
     </xs:sequence>
     <xs:assert test="low le high" xpathDefaultNamespace="##targetNamespace"/>
   </xs:complexType>
+  <!-- Inherits the assertion of its base. -->
+  <xs:complexType name="Window">
+    <xs:complexContent>
+      <xs:extension base="t:Checked">
+        <xs:sequence>
+          <xs:element name="label" type="xs:string"/>
+        </xs:sequence>
+      </xs:extension>
+    </xs:complexContent>
+  </xs:complexType>
+  <!-- An assertion facet. -->
+  <xs:simpleType name="Even">
+    <xs:restriction base="xs:int">
+      <xs:assertion test="$value mod 2 eq 0"/>
+    </xs:restriction>
+  </xs:simpleType>
 </xs:schema>

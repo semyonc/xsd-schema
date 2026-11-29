@@ -746,7 +746,10 @@ pub fn check(input: &[u8], scratch: &mut __xsd_plan::Scratch) -> __xsd_plan::Ver
 /// `Valid`, the dynamic validator over this thread's `SchemaSet`, compiled
 /// from the embedded schema documents on its first use in the thread. `Ok`
 /// exactly when the dynamic validator accepts the document; otherwise its
-/// errors, or why it could not run.
+/// errors, or why it could not run. The verdict is validity as the module's
+/// XSD version defines it: the validator's default flags, and for XSD 1.1
+/// also the evaluation of assertions. For other flags, build a validator over
+/// `with_schema_set`.
 #[allow(dead_code)]
 pub fn validate(input: &[u8]) -> ::std::result::Result<(), __xsd_plan::ValidateError> {
     __xsd_plan::validate(&FALLBACK, &MODULE, input)

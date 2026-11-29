@@ -166,8 +166,37 @@ that validator found: `ValidateError::Invalid` with its errors (and warnings),
 the default parse limits. Warnings of an accepted document are not reported:
 a document the tables accept is never run through the dynamic validator.
 
-For an XSD 1.1 module, `validate` evaluates assertions (`xs:assert`), which
-the default validation flags of the dynamic validator leave out.
+### What `validate` decides
+
+The verdict is validity as the module's XSD version defines it. For an XSD 1.0
+module that is the dynamic validator with `ValidationFlags::default()`; for an
+XSD 1.1 module, the same flags and `PROCESS_ASSERTIONS`, so that `xs:assert`
+of a type (its own or one it inherits) is evaluated as the assertion facets of
+simple types are. A caller who wants other flags builds its own validator over
+the module's set (`with_schema_set`, below).
+
+With those flags the dynamic validator applies every constraint of the
+schema: content models, attributes, simple types and their facets, identity
+constraints, `xs:ID` and `xs:IDREF`, and in XSD 1.1 assertions, type
+alternatives and open content. What it does not do, for `validate` as for any
+caller of `SchemaValidator` with these settings:
+
+- it processes no DTD: an entity the internal subset declares cannot be
+  referred to (the document is not well-formed), and an `xs:ENTITY` or
+  `xs:ENTITIES` value is checked as a name only, since no unparsed entity is
+  declared (`ValidationRuntime::set_unparsed_entities` is how a caller with a
+  DTD supplies them);
+- it does not read the schema documents an `xsi:schemaLocation` or
+  `xsi:noNamespaceSchemaLocation` names: they are hints, and the module's
+  schema is the one it was built with;
+- warnings stay warnings, and an accepted document's warnings are not
+  returned;
+- an attribute in the `xml:` namespace needs a declaration or a wildcard that
+  allows it, as the Recommendation says (`ALLOW_XML_ATTRIBUTES` is off);
+- the root must be a declared global element, or carry an `xsi:type` (the
+  default validation root);
+- the default `ParseLimits` apply;
+- in XSD 1.1, `fn:current-dateTime` is the system clock, in UTC.
 
 <!-- the fixture: tests/codegen-fixture/tests/guide.rs -->
 ```rust,ignore

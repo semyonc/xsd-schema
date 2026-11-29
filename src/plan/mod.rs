@@ -27,7 +27,7 @@
 //! | Function | What it does |
 //! | --- | --- |
 //! | `invoice::check(&[u8], &mut Scratch) -> Verdict` | The tables alone. [`Verdict::Valid`]: the dynamic validator accepts the document. [`Verdict::Unknown`]: ask it; this does not mean the document is invalid. Touches no `SchemaSet` |
-//! | `invoice::validate(&[u8]) -> Result<(), ValidateError>` | `check`, then, for a document it does not answer `Valid`, the dynamic validator: `Ok` exactly when it accepts the document, otherwise its errors ([`ValidateError`]) |
+//! | `invoice::validate(&[u8]) -> Result<(), ValidateError>` | `check`, then, for a document it does not answer `Valid`, the dynamic validator: `Ok` exactly when it accepts the document, otherwise its errors ([`ValidateError`]). The verdict is validity as the module's XSD version defines it: the validator's default flags, and for XSD 1.1 also the evaluation of assertions; other flags: a validator built over `with_schema_set` |
 //! | `invoice::with_schema_set(\|set\| …) -> Result<R, SchemaUnavailable>` | This thread's [`SchemaSet`](crate::SchemaSet), the one `validate` falls back to, for typed values, other validation flags or other parse limits |
 //!
 //! A [`Scratch`] holds the buffers of `check` between calls: one per thread
@@ -40,10 +40,11 @@
 //! `check` answers [`Verdict::Valid`] only for a document that the dynamic
 //! validator of the program's own build accepts: `drive_quick_xml_bytes`
 //! over the same bytes, against the set compiled from the schema documents
-//! the module embeds, with [`ValidationFlags::default`] (and, for an XSD 1.1
-//! module, the evaluation of assertions, which `validate` turns on) and the
-//! default [`ParseLimits`](crate::xml::ParseLimits), returns `Ok`, reports no
-//! error, and finds the root valid. Everything else answers
+//! the module embeds, with the flags of the module's `validate`
+//! ([`ValidationFlags::default`], and for an XSD 1.1 module also
+//! `PROCESS_ASSERTIONS`) and the default
+//! [`ParseLimits`](crate::xml::ParseLimits), returns `Ok`, reports no error,
+//! and finds the root valid. Everything else answers
 //! [`Verdict::Unknown`], with an [`UnknownReason`] that says where the tables
 //! stopped (a construct they do not cover, a value they do not accept, the
 //! structure), not why a document would be invalid. So:

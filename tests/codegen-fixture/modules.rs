@@ -74,6 +74,12 @@ pub const MODULES: &[Module] = &[
         maps: &[],
         xsd11: true,
         report: false,
-        documents: &["documents/v11-valid.xml", "documents/v11-valid-assert.xml"],
+        documents: &[
+            "documents/v11-valid.xml",
+            "documents/v11-valid-assert.xml",
+            "documents/v11-invalid-assert.xml",
+            "documents/v11-invalid-inherited-assert.xml",
+            "documents/v11-invalid-assertion-facet.xml",
+        ],
     },
 ];
