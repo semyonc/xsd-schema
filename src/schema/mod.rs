@@ -20,6 +20,7 @@
 pub mod annotation;
 pub(crate) mod attribute_uses;
 pub mod composition;
+pub(crate) mod content_type;
 #[cfg(feature = "xsd11")]
 pub mod cta;
 pub mod decl;

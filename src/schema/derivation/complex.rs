@@ -188,95 +188,110 @@ fn validate_complex_extension(
                 // Exception: XSD 1.1 allows all-over-all extensions (clause 3 of
                 // cos-particle-extend). If both base and extension are all groups,
                 // skip this check.
-                if let ComplexContentResult::Complex(ref base_complex) = base_type.content {
-                    if let Some(ref base_particle) = base_complex.particle {
-                        if let ComplexContentResult::Complex(ref derived_complex) = type_def.content
-                        {
-                            if let Some(ref ext_particle) = derived_complex.particle {
-                                let ext_compositor = match &ext_particle.term {
-                                    ParticleTerm::Group(mg) => mg.compositor,
-                                    _ => None,
-                                };
-                                let base_is_all = matches!(
-                                    base_particle.term,
-                                    ParticleTerm::Group(ModelGroupDefResult {
-                                        compositor: Some(Compositor::All),
-                                        ..
-                                    })
-                                );
+                // XSD 1.0: the content type of the extension decided by §3.4.2
+                // (`schema::content_type`), and All Group Limited applied to it.
+                // XSD 1.1: a base whose content type is empty (§3.4.2.3.3
+                // clauses 2.1.1–2.1.4, not mixed, no open content) leaves the
+                // extension's own particle as the content type's (clause
+                // 4.2.1), so no placement question arises.
+                if schema_set.is_xsd10() {
+                    validate_xsd10_extension_all_placement(schema_set, type_def, base_type)?;
+                } else if crate::validation::runtime::determine_content_type(schema_set, base_type)
+                    != crate::validation::info::ContentType::Empty
+                {
+                    if let ComplexContentResult::Complex(ref base_complex) = base_type.content {
+                        if let Some(ref base_particle) = base_complex.particle {
+                            if let ComplexContentResult::Complex(ref derived_complex) =
+                                type_def.content
+                            {
+                                if let Some(ref ext_particle) = derived_complex.particle {
+                                    let ext_compositor = match &ext_particle.term {
+                                        ParticleTerm::Group(mg) => mg.compositor,
+                                        _ => None,
+                                    };
+                                    let base_is_all = matches!(
+                                        base_particle.term,
+                                        ParticleTerm::Group(ModelGroupDefResult {
+                                            compositor: Some(Compositor::All),
+                                            ..
+                                        })
+                                    );
 
-                                // cos-particle-extend §3.9.6.2: over a non-empty base,
-                                // the only valid extension shapes are:
-                                // (1) No extension particle  (handled by outer if-let)
-                                // (2) Extension particle is a sequence
-                                // (3) XSD 1.1: all-over-all
-                                match ext_compositor {
-                                    Some(Compositor::Sequence) => {
-                                        // OK: sequence extension is always valid
-                                    }
-                                    Some(Compositor::All)
-                                        if base_is_all
-                                            && schema_set.xsd_version
-                                                == crate::schema::model::XsdVersion::V1_1 =>
-                                    {
-                                        // OK: XSD 1.1 all-over-all
-                                    }
-                                    Some(Compositor::Choice) if !base_is_all => {
-                                        // OK: the effective content type is
-                                        // sequence(base, extension) per §3.4.2.3.3
-                                        // clause 4.2.3.3, so cos-particle-extend
-                                        // clause 2 is satisfied regardless of the
-                                        // extension particle's compositor — as long
-                                        // as the base particle is not xs:all (which
-                                        // would get nested inside the sequence and
-                                        // violate cos-all-limited.1).
-                                    }
-                                    Some(compositor @ (Compositor::All | Compositor::Choice)) => {
-                                        let location = type_def
-                                            .source
-                                            .as_ref()
-                                            .and_then(|s| schema_set.source_maps.locate(s));
-                                        let type_name = format_type_name(
-                                            schema_set,
-                                            type_def.name,
-                                            type_def.target_namespace,
-                                        );
-                                        let base_name = format_type_name(
-                                            schema_set,
-                                            base_type.name,
-                                            base_type.target_namespace,
-                                        );
-                                        let (comp_name, reason) = match compositor {
-                                            Compositor::All => (
-                                                "all",
-                                                "the resulting content model would \
-                                                 violate cos-all-limited placement \
-                                                 constraints",
-                                            ),
-                                            Compositor::Choice => (
-                                                "choice",
-                                                "the base type's xs:all particle would \
-                                                 be nested inside a sequence, \
-                                                 violating cos-all-limited.1",
-                                            ),
-                                            Compositor::Sequence => unreachable!(),
-                                        };
-                                        return Err(SchemaError::structural(
-                                            "cos-ct-extends",
-                                            format!(
-                                                "Complex type '{}' cannot extend '{}' with \
-                                                 an xs:{} compositor because the base type \
-                                                 has non-empty content; {}",
-                                                type_name, base_name, comp_name, reason,
-                                            ),
-                                            location,
-                                        ));
-                                    }
-                                    None => {
-                                        // Bare element or wildcard term (no model group
-                                        // wrapper).  The effective content type mapping
-                                        // wraps it in a sequence with the base, so this
-                                        // is equivalent to a sequence extension — OK.
+                                    // cos-particle-extend §3.9.6.2: over a non-empty base,
+                                    // the only valid extension shapes are:
+                                    // (1) No extension particle  (handled by outer if-let)
+                                    // (2) Extension particle is a sequence
+                                    // (3) XSD 1.1: all-over-all
+                                    match ext_compositor {
+                                        Some(Compositor::Sequence) => {
+                                            // OK: sequence extension is always valid
+                                        }
+                                        Some(Compositor::All)
+                                            if base_is_all
+                                                && schema_set.xsd_version
+                                                    == crate::schema::model::XsdVersion::V1_1 =>
+                                        {
+                                            // OK: XSD 1.1 all-over-all
+                                        }
+                                        Some(Compositor::Choice) if !base_is_all => {
+                                            // OK: the effective content type is
+                                            // sequence(base, extension) per §3.4.2.3.3
+                                            // clause 4.2.3.3, so cos-particle-extend
+                                            // clause 2 is satisfied regardless of the
+                                            // extension particle's compositor — as long
+                                            // as the base particle is not xs:all (which
+                                            // would get nested inside the sequence and
+                                            // violate cos-all-limited.1).
+                                        }
+                                        Some(
+                                            compositor @ (Compositor::All | Compositor::Choice),
+                                        ) => {
+                                            let location = type_def
+                                                .source
+                                                .as_ref()
+                                                .and_then(|s| schema_set.source_maps.locate(s));
+                                            let type_name = format_type_name(
+                                                schema_set,
+                                                type_def.name,
+                                                type_def.target_namespace,
+                                            );
+                                            let base_name = format_type_name(
+                                                schema_set,
+                                                base_type.name,
+                                                base_type.target_namespace,
+                                            );
+                                            let (comp_name, reason) = match compositor {
+                                                Compositor::All => (
+                                                    "all",
+                                                    "the resulting content model would \
+                                                     violate cos-all-limited placement \
+                                                     constraints",
+                                                ),
+                                                Compositor::Choice => (
+                                                    "choice",
+                                                    "the base type's xs:all particle would \
+                                                     be nested inside a sequence, \
+                                                     violating cos-all-limited.1",
+                                                ),
+                                                Compositor::Sequence => unreachable!(),
+                                            };
+                                            return Err(SchemaError::structural(
+                                                "cos-ct-extends",
+                                                format!(
+                                                    "Complex type '{}' cannot extend '{}' with \
+                                                     an xs:{} compositor because the base type \
+                                                     has non-empty content; {}",
+                                                    type_name, base_name, comp_name, reason,
+                                                ),
+                                                location,
+                                            ));
+                                        }
+                                        None => {
+                                            // Bare element or wildcard term (no model group
+                                            // wrapper).  The effective content type mapping
+                                            // wraps it in a sequence with the base, so this
+                                            // is equivalent to a sequence extension — OK.
+                                        }
                                     }
                                 }
                             }
@@ -524,6 +539,75 @@ fn effective_mixed_of(
     complex.mixed || type_def.mixed
 }
 
+/// XSD 1.0 cos-ct-extends with All Group Limited (§3.8.6: an all group
+/// "appears only as … the {term} property of a particle with {max occurs}=1
+/// which is part of a pair which constitutes the {content type} of a complex
+/// type definition"): when §3.4.2 clause 3.2.3 makes the extension's content
+/// type a sequence of the base's particle and its own effective content, an
+/// all group on either side would be a member of that sequence.
+fn validate_xsd10_extension_all_placement(
+    schema_set: &SchemaSet,
+    type_def: &crate::arenas::ComplexTypeDefData,
+    base_type: &crate::arenas::ComplexTypeDefData,
+) -> SchemaResult<()> {
+    use crate::schema::content_type::{
+        particle_term_is_all, xsd10_content_particle_is_all, xsd10_extension, Xsd10Extension,
+    };
+    if xsd10_extension(schema_set, type_def) != Xsd10Extension::Sequence {
+        return Ok(());
+    }
+    let ComplexContentResult::Complex(ref derived) = type_def.content else {
+        return Ok(());
+    };
+    let own = derived.particle.as_ref();
+    let own_all = own.is_some_and(|p| particle_term_is_all(schema_set, p));
+    let base_all = xsd10_content_particle_is_all(schema_set, base_type);
+    if !own_all && !base_all {
+        return Ok(());
+    }
+    let location = type_def
+        .source
+        .as_ref()
+        .and_then(|s| schema_set.source_maps.locate(s));
+    let type_name = format_type_name(schema_set, type_def.name, type_def.target_namespace);
+    let base_name = format_type_name(schema_set, base_type.name, base_type.target_namespace);
+    // What the extension itself contributes to the sequence of clause 3.2.3.
+    let own_desc = match own {
+        _ if own_all => "an xs:all group",
+        Some(p) if !crate::parser::frames::particle_is_explicit_empty(p) => match &p.term {
+            ParticleTerm::Group(mg) if mg.ref_name.is_some() => "a group reference",
+            ParticleTerm::Group(mg) => match mg.compositor {
+                Some(Compositor::Choice) => "an xs:choice",
+                Some(Compositor::Sequence) => "an xs:sequence",
+                _ => "a model group",
+            },
+            ParticleTerm::Element(_) => "an element",
+            ParticleTerm::Any(_) => "a wildcard",
+        },
+        // A mixed extension without a particle of its own: its effective
+        // content is an empty sequence (clause 2.1.4), not empty.
+        _ => {
+            "no particle, but it is mixed, so its effective content is an empty sequence \
+              (§3.4.2 clause 2.1.4)"
+        }
+    };
+    let nested = match (base_all, own_all) {
+        (true, true) => "both xs:all groups",
+        (true, false) => "the base type's xs:all particle",
+        (false, _) => "the extension's xs:all group",
+    };
+    Err(SchemaError::structural(
+        "cos-ct-extends",
+        format!(
+            "Complex type '{}' cannot extend '{}': the extension has {}, so its content type is \
+             a sequence of the base type's particle and its own effective content (§3.4.2 clause \
+             3.2.3), and {} would be nested inside that sequence, violating cos-all-limited.1",
+            type_name, base_name, own_desc, nested,
+        ),
+        location,
+    ))
+}
+
 /// cos-ct-extends clause 1.4.3.2.2.4.1 (§3.4.6.2): when the derived type
 /// supplies its own particle, the effective mixed of the derived {content
 /// type} must match the base's — both element-only, or both mixed. Also
@@ -554,6 +638,20 @@ fn validate_extension_mixed_parity(
     // trivially inherited from the base; nothing to check.
     if derived_complex.particle.is_none() && !derived_complex.mixed && !type_def.mixed {
         return Ok(());
+    }
+    // XSD 1.0 (§3.4.2, `schema::content_type`): an extension whose effective
+    // content is empty has the base's content type (clause 3.2.1), and a base
+    // whose content type is empty constrains nothing (cos-ct-extends clause
+    // 1.4.3.2.1).
+    if schema_set.is_xsd10() {
+        use crate::schema::content_type::{
+            xsd10_content_type_is_empty, xsd10_extension, Xsd10Extension,
+        };
+        if xsd10_extension(schema_set, type_def) == Xsd10Extension::BaseContent
+            || xsd10_content_type_is_empty(schema_set, base_type)
+        {
+            return Ok(());
+        }
     }
     let (location, type_name) = type_error_context(schema_set, type_def);
     let base_name = format_type_name(schema_set, base_type.name, base_type.target_namespace);

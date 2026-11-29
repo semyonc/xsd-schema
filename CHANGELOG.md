@@ -379,6 +379,36 @@ corpora give the same results.
   `load_and_process_schema` without inline types assembled refused such a
   schema that the build without the feature accepts at that stage. It now runs
   for XSD 1.1 schema sets only.
+- Under XSD 1.0 the {content type} of an extension is decided once, as §3.4.2
+  says, for the derivation checks and the content model alike, and All Group
+  Limited is applied to it. A base whose content is an empty `<xs:sequence/>`,
+  `<xs:all/>` or `<xs:choice minOccurs="0"/>`, or a particle with
+  `minOccurs="0" maxOccurs="0"`, has an empty content type (clauses 2.1.2,
+  2.1.3), so an extension's own content is its content type (clause 3.2.2), an
+  all group with each element as often as the group says. Before, over an
+  empty `<xs:sequence/>` or `<xs:choice minOccurs="0"/>`, a reference to an all
+  group made its elements optional (`<doc/>` was valid for a required `e1`)
+  and, in a group of two or more, let one stand in for another
+  (`<doc><e1/><e1/></doc>` was valid for a required `e1` and `e2`); an inline
+  `<xs:all>` over `<xs:sequence/>`, `<xs:all/>` or a particle with
+  `minOccurs="0" maxOccurs="0"`, an inline `<xs:choice>` over `<xs:all/>`, and
+  a mixed extension of an empty `<xs:sequence/>` or `<xs:all/>` were refused.
+  An extension that puts an all group into the sequence of clause 3.2.3 is
+  now refused, where it was accepted: an all group, inline or referenced,
+  extended by a non-empty sequence; a reference to an all group extended by
+  one; a reference to an all group extending a base that references an empty
+  all group, a mixed empty base, a base `<xs:choice/>` with the default
+  `minOccurs`, or a sequence; and a mixed extension without content of its
+  own (attributes only, or a particle with `minOccurs="0" maxOccurs="0"`) of
+  a mixed type whose content is an all group, as its effective content is an
+  empty sequence (clause 2.1.4), not empty (XSD 1.1 accepts this one,
+  §3.4.2.3.3 clause 4.2.3.1). An all group extended by a particle with
+  `minOccurs="0" maxOccurs="0"` that holds a defaulted element keeps the
+  base's content type (clause 3.2.1); every element of the group was
+  optional. Under XSD 1.1 an inline `<xs:all>` over an empty `<xs:sequence/>`
+  or `<xs:choice minOccurs="0"/>` or over a particle with `minOccurs="0"
+  maxOccurs="0"`, and an inline `<xs:choice>` over `<xs:all/>`, are accepted
+  too (§3.4.2.3.3 clause 4.2.1); they were refused.
 
 ### Performance
 

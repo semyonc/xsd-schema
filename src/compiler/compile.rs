@@ -1309,6 +1309,7 @@ impl<'a> LazyBase<'a> {
     }
 
     /// The base type's content model (compiled on first use).
+    #[cfg_attr(not(feature = "xsd11"), allow(dead_code))]
     fn get(&mut self) -> NfaCompileResult<&ContentModelMatcher> {
         self.compile();
         match self.compiled.as_ref().expect("compiled") {
@@ -1323,42 +1324,6 @@ impl<'a> LazyBase<'a> {
         self.compile();
         self.compiled.take().expect("compiled")
     }
-}
-
-/// Recognize the XSD 1.0 empty-base xs:all + group-ref-to-all extension
-/// shape (mgO007, mgZ003) and produce its AllGroup matcher. Returns `None`
-/// when the shape doesn't apply, leaving the caller to fall through.
-///
-/// An XSD 1.0 rule, compiled with and without the `xsd11` feature: without
-/// it the type would reach [`compile_nfa_matcher`], which concatenates the
-/// base's (empty) all group with the group reference compiled as an NFA,
-/// and an all group compiled as an NFA makes its elements optional.
-fn try_xsd10_empty_base_all_extension(
-    ctx: &mut CompileContext<'_>,
-    schema_set: &SchemaSet,
-    type_def: &ComplexTypeDefData,
-    is_extension: bool,
-    base: &mut LazyBase<'_>,
-) -> NfaCompileResult<Option<ContentModelMatcher>> {
-    if !is_extension || !schema_set.is_xsd10() || base.def().is_none() {
-        return Ok(None);
-    }
-    match base.get()? {
-        ContentModelMatcher::AllGroup(model) if model.particles.is_empty() => {}
-        _ => return Ok(None),
-    }
-    let ComplexContentResult::Complex(def) = &type_def.content else {
-        return Ok(None);
-    };
-    let Some(particle) = def.particle.as_ref() else {
-        return Ok(None);
-    };
-    let Some(group_data) = resolve_top_level_all_group_ref(particle, schema_set) else {
-        return Ok(None);
-    };
-    Ok(Some(compile_top_level_all_group_ref_matcher(
-        ctx, schema_set, type_def, particle, group_data,
-    )?))
 }
 
 /// The explicit form of a symbolic `##other` / `##targetNamespace`
@@ -1789,10 +1754,11 @@ fn compile_nfa_matcher(
     schema_set: &SchemaSet,
     type_def: &ComplexTypeDefData,
     is_extension: bool,
+    own: bool,
     base: &mut LazyBase<'_>,
 ) -> NfaCompileResult<ContentModelMatcher> {
     let own_nfa = match &type_def.content {
-        ComplexContentResult::Complex(def) => match &def.particle {
+        ComplexContentResult::Complex(def) if own => match &def.particle {
             Some(particle) => {
                 ctx.resolved_particle_types = type_def.resolved_content_particle_types.to_vec();
                 ctx.resolved_particle_elements =
@@ -1802,7 +1768,9 @@ fn compile_nfa_matcher(
             }
             None => None,
         },
-        ComplexContentResult::Empty | ComplexContentResult::Simple(_) => None,
+        ComplexContentResult::Complex(_)
+        | ComplexContentResult::Empty
+        | ComplexContentResult::Simple(_) => None,
     };
 
     // For extensions, prepend the base type's content model. Capture base's effective
@@ -1920,31 +1888,64 @@ fn compile_content_model_matcher_impl(
         return Ok(matcher);
     }
 
-    // An extension of a base whose {content type} has {variety} empty takes
-    // its own content as a restriction would: Structures 1.1 §3.4.2.3.3
-    // clause "4.2.1 If the {base type definition} is a simple type definition
-    // or is a complex type definition whose {content type}.{variety} = empty
-    // or simple, then a Content Type as per clause 4.1.1 and clause 4.1.2
-    // above" (XSD 1.0 §3.4.2 clause 3.2.2, "a pair as per clause 3.1.2
-    // above"). An all group there — inline or referenced — is the
-    // {particle} of the content type (All Group Limited clause 1.2), not a
-    // member of a sequence after the base's (empty) particle.
+    // XSD 1.0: the extension's content type as §3.4.2 decides it
+    // (`schema::content_type`, the determination the derivation checks use):
+    // clause 3.2.2, a base whose content type is empty (`<xs:all/>`,
+    // `<xs:sequence/>`, `<xs:choice minOccurs="0"/>`, no content, W3C mgZ003,
+    // mgO007), leaves the extension's own effective content, compiled as a
+    // restriction's would be, so an all group there (inline or referenced) is
+    // the content type's {particle} (All Group Limited clause 1.2) and gets the
+    // strict all-group matcher; clause 3.2.1, an empty effective content
+    // (also a particle with minOccurs = maxOccurs = 0), keeps the base's
+    // content type; clause 3.2.3 is the sequence of the two, where the
+    // derivation check has refused an all group on either side.
+    if is_extension && schema_set.is_xsd10() {
+        use crate::schema::content_type::{xsd10_extension, Xsd10Extension};
+        return match xsd10_extension(schema_set, type_def) {
+            Xsd10Extension::OwnContent => {
+                match compile_all_group_matcher(&mut ctx, schema_set, type_def, false)? {
+                    Some(matcher) => Ok(matcher),
+                    None => {
+                        compile_nfa_matcher(&mut ctx, schema_set, type_def, false, true, &mut base)
+                    }
+                }
+            }
+            Xsd10Extension::BaseContent => {
+                // The extension's own particle is no particle of its content
+                // type, but it is compiled all the same, so that errors in it
+                // (an unresolved group reference) are reported as before.
+                if let ComplexContentResult::Complex(def) = &type_def.content {
+                    if let Some(particle) = &def.particle {
+                        ctx.resolved_particle_types =
+                            type_def.resolved_content_particle_types.to_vec();
+                        ctx.resolved_particle_elements =
+                            type_def.resolved_content_particle_elements.to_vec();
+                        ctx.content_flat_idx = Some(0);
+                        ctx.compile_particle(particle)?;
+                    }
+                }
+                compile_nfa_matcher(&mut ctx, schema_set, type_def, true, false, &mut base)
+            }
+            Xsd10Extension::Sequence => {
+                compile_nfa_matcher(&mut ctx, schema_set, type_def, true, true, &mut base)
+            }
+        };
+    }
+
+    // XSD 1.1: an extension of a base whose {content type} has {variety}
+    // empty takes its own content as a restriction would: Structures 1.1
+    // §3.4.2.3.3 clause "4.2.1 If the {base type definition} is a simple type
+    // definition or is a complex type definition whose {content
+    // type}.{variety} = empty or simple, then a Content Type as per clause
+    // 4.1.1 and clause 4.1.2 above". An all group there — inline or
+    // referenced — is the {particle} of the content type (All Group Limited
+    // clause 1.2), not a member of a sequence after the base's (empty)
+    // particle.
     if is_extension && extends_empty_content(schema_set, type_def) {
         if let Some(matcher) = compile_all_group_matcher(&mut ctx, schema_set, type_def, false)? {
             return Ok(matcher);
         }
-        return compile_nfa_matcher(&mut ctx, schema_set, type_def, false, &mut base);
-    }
-
-    // XSD 1.0: empty-base xs:all extended via a top-level group reference to
-    // an xs:all (mgO007, mgZ003). Per §3.4.2.2 / §3.8 cos-all-limited, the
-    // empty base contributes nothing so the result is the extension's own
-    // all-group. Without this branch the standard NFA path below would make
-    // the all group's elements optional, so it is compiled in every build.
-    if let Some(matcher) =
-        try_xsd10_empty_base_all_extension(&mut ctx, schema_set, type_def, is_extension, &mut base)?
-    {
-        return Ok(matcher);
+        return compile_nfa_matcher(&mut ctx, schema_set, type_def, false, true, &mut base);
     }
 
     // XSD 1.1: extension from an all-group base type — produce the all-group
@@ -1961,7 +1962,14 @@ fn compile_content_model_matcher_impl(
     }
 
     // Standard NFA path (sequences, choices, named group refs, extensions)
-    compile_nfa_matcher(&mut ctx, schema_set, type_def, is_extension, &mut base)
+    compile_nfa_matcher(
+        &mut ctx,
+        schema_set,
+        type_def,
+        is_extension,
+        true,
+        &mut base,
+    )
 }
 
 /// Whether `type_def`'s {base type definition} is a complex type whose
