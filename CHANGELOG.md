@@ -422,6 +422,31 @@ corpora give the same results.
   `SchemaValidator::describe_content_model` describes a model compiled on
   demand, as for every type with empty content. Under XSD 1.1 these types
   were read so already.
+- Under XSD 1.1 the placement of an all group in an extension follows the
+  base particle of §3.4.2.3.3 clause 4.2.3, with All Group Limited
+  (§3.8.6.1): an all group reached through `<xs:group ref>` is placed as one
+  written inline is; and a base without a particle, or whose particle is
+  explicitly empty (an empty `<xs:sequence/>` or `<xs:all/>`, an empty
+  `<xs:choice minOccurs="0"/>`, or `minOccurs="0" maxOccurs="0"`), has the
+  empty sequence of clause 3.1.1 (mixed) or 6.2 (open content) as its base
+  particle, no all group. Now refused, as clause 4.2.3.3 puts an all group
+  into a sequence: an all group, inline or referenced, extending a mixed base
+  without a particle (attributes only too), an empty base with
+  `<xs:openContent>`, or a mixed base of such an explicitly empty particle; a
+  reference to an all group extending a base `<xs:choice/>` with the default
+  `minOccurs`, a mixed empty `<xs:sequence/>`, an empty `<xs:sequence/>` with
+  `<xs:openContent>`, or a sequence with an optional element; and a base that
+  references an empty all group extended by a choice or a sequence. These
+  were accepted; over the mixed, open or optional bases every instance tried
+  was valid, `<doc/>` and `<doc><e1/><e1/></doc>` for a required `e1`
+  included. Now accepted: a mixed base `<xs:all/>`, or a mixed base whose
+  `<xs:all>` has `minOccurs="0" maxOccurs="0"`, extended by a choice, which
+  was refused; and, with the `xsd11` feature, a base that references an all
+  group extended by an inline `<xs:all>`, the two groups merged (clause
+  4.2.3.2), which was refused. Without the feature the merging matcher is not
+  compiled, so a merge through a reference is refused there: an inline all
+  group extended by a reference to one was accepted with the groups'
+  constraints lost.
 
 ### Performance
 
