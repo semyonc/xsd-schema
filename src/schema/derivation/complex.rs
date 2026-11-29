@@ -532,10 +532,23 @@ fn validate_xsd11_extension_all_placement(
     let nested = match (base_all, ext_all) {
         (false, false) => return Ok(()),
         // 4.2.3.2: the two all groups merge.
-        (true, true) if base.is_some_and(|b| merge_is_compiled(b, ext)) => return Ok(()),
+        (true, true) if merge_is_compiled() => return Ok(()),
         (true, true) => {
-            "the two xs:all groups (their merge through a group reference, clause 4.2.3.2, is \
-             compiled only with the `xsd11` feature)"
+            let type_name = format_type_name(schema_set, type_def.name, type_def.target_namespace);
+            let base_name =
+                format_type_name(schema_set, base_type.name, base_type.target_namespace);
+            return Err(SchemaError::feature(
+                format!(
+                    "Complex type '{}' extends '{}' by merging two xs:all groups (§3.4.2.3.3 \
+                     clause 4.2.3.2); the merge is compiled with the `xsd11` feature of this \
+                     crate only",
+                    type_name, base_name,
+                ),
+                type_def
+                    .source
+                    .as_ref()
+                    .and_then(|s| schema_set.source_maps.locate(s)),
+            ));
         }
         (true, false) => "the base type's xs:all particle",
         (false, true) => "the extension's xs:all group",
@@ -558,15 +571,13 @@ fn validate_xsd11_extension_all_placement(
     ))
 }
 
-/// Whether the merged all group of §3.4.2.3.3 clause 4.2.3.2 is compiled for
-/// these two particles. The merging matcher belongs to the `xsd11` feature;
-/// without it the general matcher would lose the all groups' constraints, so
-/// a merge through a group reference is refused there (two inline all groups
-/// are left as they were).
-fn merge_is_compiled(base: &ParticleResult, ext: &ParticleResult) -> bool {
-    let through_reference =
-        |p: &ParticleResult| matches!(&p.term, ParticleTerm::Group(g) if g.ref_name.is_some());
-    cfg!(feature = "xsd11") || !(through_reference(base) || through_reference(ext))
+/// Whether the merged all group of §3.4.2.3.3 clause 4.2.3.2 is compiled. The
+/// merging matcher belongs to the `xsd11` feature; without it the general
+/// matcher would lose the all groups' constraints (`<doc/>` valid for required
+/// elements), so the merge is refused there, inline or through a group
+/// reference.
+fn merge_is_compiled() -> bool {
+    cfg!(feature = "xsd11")
 }
 
 /// The compositor of `particle`'s model group, a group reference resolved to

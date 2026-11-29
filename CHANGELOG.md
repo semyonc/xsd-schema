@@ -553,6 +553,14 @@ corpora give the same results.
   type}"), which was accepted. Schemas that were accepted are now refused,
   some refused ones are accepted, and documents that were invalid become
   valid; every earlier release has the defect.
+- Without the `xsd11` feature, an XSD 1.1 schema set refuses every extension
+  that merges two all groups (Structures 1.1 §3.4.2.3.3 clause 4.2.3.2),
+  written inline or through group references, with a
+  `SchemaError::FeatureError` that names the feature: the merging matcher is
+  compiled with the feature only, and without it the merged group was
+  validated without the all groups' constraints (`<doc/>` was valid for
+  required elements). Earlier releases accepted most such schemas in that
+  build. Nothing changes with the feature or under XSD 1.0.
 
 ### Performance
 

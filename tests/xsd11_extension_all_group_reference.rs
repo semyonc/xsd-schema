@@ -417,6 +417,9 @@ fn without_the_xsd11_feature_a_merge_through_a_reference_is_refused() {
         ),
     ] {
         let e = compile(XsdVersion::V1_1, &text).expect_err("no merging matcher in this build");
-        assert!(e.contains("cos-all-limited"), "{e}");
+        assert!(
+            e.contains("Feature not supported") && e.contains("`xsd11` feature"),
+            "{e}"
+        );
     }
 }

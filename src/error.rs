@@ -211,7 +211,9 @@ pub enum SchemaError {
         location: Option<SourceLocation>,
     },
 
-    /// Feature gate error (XSD 1.1 feature used in 1.0 mode)
+    /// Feature gate error: an XSD 1.1 construct used in 1.0 mode, or a
+    /// construct this build does not compile (one that needs the `xsd11`
+    /// cargo feature)
     #[error("Feature not supported{}: {message}", location_str(.location))]
     FeatureError {
         message: String,
