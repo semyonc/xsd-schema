@@ -19,7 +19,7 @@ The public surface changes mainly through the `xsd11` and `async` features.
 | XSD 1.1 + async | `features = ["xsd11", "async"]` | Full XSD 1.1 surface plus async schema-loading/directive-resolution APIs. |
 | XSD 1.1 + composition | `features = ["compose"]` | Full XSD 1.1 mode plus the `compose` module: the `xpath!` and `form!` macros, iterator pipelines and the composition layer of section 9. `compose` implies `xsd11`. |
 | Generated validation, in the program | `features = ["plan"]` (with `"xsd11"` for an XSD 1.1 schema) | The validation modules a build script wrote: `include_validator!` and the `plan` module (`Verdict`, `Scratch`, `ValidateError`); each module's `check`, `validate` and `with_schema_set`. No new dependency. Section 10. |
-| Generated validation, in the build script | `features = ["codegen"]` on the build dependency | `codegen::Configuration`: compiles a schema when the project is built and writes its module. Implies `xsd11` and `plan-build`, for the build dependency only. |
+| Generated validation, in the build script | `features = ["codegen"]` on the build dependency | `codegen::Configuration`: compiles a schema when the project is built and writes its module. Implies `xsd11` and `plan-build`, for the build dependency only (with Cargo's feature resolver 2, see the notes). |
 | The plan builder alone | `features = ["plan-build"]` | The generator's builder without the generator, with or without `xsd11`: support for this crate's tests, not a public API in this release. |
 
 Notes:
@@ -29,8 +29,12 @@ Notes:
   and directive resolution I/O.
 - If you just want the smallest build, use XSD 1.0 without default features.
 - `plan` and `codegen` are set on two lines of `Cargo.toml`, `[dependencies]`
-  and `[build-dependencies]`: Cargo builds the build dependency apart, so the
-  `xsd11` that `codegen` brings does not reach the program.
+  and `[build-dependencies]`. With Cargo's feature resolver 2 (the default
+  from edition 2021, or `resolver = "2"`) Cargo builds the build dependency
+  apart, so the `xsd11` that `codegen` brings does not reach the program.
+  With resolver 1 (editions 2015 and 2018 without that setting) the features
+  unify: the program is built with `codegen` and `xsd11` too, links the
+  generator, and its modules fall back to the `xsd11` engine.
 - If you need XSD 1.0 validation with the XPath engine (or full `regexml`-backed
   XSD regex features like character-class subtraction), enable the `xsd11`
   feature and create your schema set with `SchemaSet::new()` (XSD 1.0 mode).

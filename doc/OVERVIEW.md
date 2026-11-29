@@ -362,9 +362,13 @@ answer `Valid`, the dynamic validator over the module's fallback set: compiled
 from the embedded documents through a loader that serves them by their keys
 (`xsd-schema-module:///<key>`) and reads nothing else, once per thread
 (`SchemaSet` is not `Sync`), with the flags of the module's XSD version (the
-defaults, and `PROCESS_ASSERTIONS` for 1.1). The generator compiles the
-embedded documents that way before it writes a module; a set that reads other
-documents than the embedded ones is refused (`SchemaUnavailable`).
+defaults, and `PROCESS_ASSERTIONS` for 1.1). Each directive leads where it led
+the generator: the module holds a table from (the document, the location as
+written) to the document the generator read, since a file system and a URI
+resolve some spellings differently. The generator compiles the embedded
+documents that way before it writes a module, and refuses to write one whose
+set differs from its own (the same documents in the same namespaces, composed
+by the same directives).
 
 The tables are tied to the crate version and sources that wrote them: a
 module starts with `abi_check`, a constant evaluation that fails to compile
@@ -707,7 +711,8 @@ DOM implementation, and they should not reimplement type machinery — see the
   generated module's `check` answers `Valid` only for a document that the
   dynamic validator of the program's own build accepts (the set compiled from
   the embedded documents, the module's flags, default parse limits: no error,
-  root valid), and `Unknown` otherwise; it never says "invalid", so every
+  root valid) when that build compiles the module's schema, and `Unknown`
+  otherwise; it never says "invalid", so every
   error comes from the dynamic validator. A false `Valid` is the only way the
   tables can be wrong, and the differentials in the gate (the W3C instance
   tests, mutated real documents, patterns, the module's `validate`) look for

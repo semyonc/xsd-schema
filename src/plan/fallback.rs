@@ -541,9 +541,10 @@ pub enum ValidateError {
     /// validator reported.
     Invalid(Invalid),
     /// The dynamic driver stopped: the document is not well-formed XML 1.0
-    /// or 1.1 with namespaces (bytes that are not UTF-8 included), it broke
-    /// one of the default [`ParseLimits`](crate::xml::ParseLimits), or the
-    /// validator could not run ([`DriveError::Validation`]).
+    /// or 1.1 with namespaces (bytes that are not UTF-8 included), or the
+    /// validator could not run ([`DriveError::Validation`]). (No parse limit
+    /// applies: the default [`ParseLimits`](crate::xml::ParseLimits) bound
+    /// nothing.)
     Drive(DriveError),
     /// This build cannot compile the module's schema, so there is no
     /// dynamic validator to ask: the document is neither accepted nor

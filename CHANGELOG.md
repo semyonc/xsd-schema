@@ -86,7 +86,8 @@ corpora give the same results.
   source to `$OUT_DIR`, with every schema document it read embedded;
   `include_validator!` (feature `plan`) declares the module. The module's
   `check` answers `Verdict::Valid` from the tables alone, without a
-  `SchemaSet`, only for a document the dynamic validator accepts, and
+  `SchemaSet`, only for a document the dynamic validator accepts (in a build
+  that compiles the module's schema), and
   `Verdict::Unknown` for every other, which means "ask the dynamic validator";
   its `validate` runs `check` and, for a document it does not answer `Valid`,
   the dynamic validator over a `SchemaSet` compiled from the embedded documents
@@ -95,7 +96,8 @@ corpora give the same results.
   lends that set. A program that calls only `check` links neither the schema
   documents nor the dynamic validator. The tables are `static` and shared by
   every thread. The generated text is the same in any directory and on any
-  host, compiles for any target, and Cargo runs the build script again when a
+  host, names no path of the build machine unless a schema document writes
+  one, compiles for any target, and Cargo runs the build script again when a
   document it read changes. A build script reads schemas from the file system
   only: a remote location fails the build unless
   `Configuration::map_location` maps it to a file of the crate. `codegen`

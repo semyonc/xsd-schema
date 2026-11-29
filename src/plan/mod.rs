@@ -43,8 +43,14 @@
 //! the module embeds, with the flags of the module's `validate`
 //! ([`ValidationFlags::default`], and for an XSD 1.1 module also
 //! `PROCESS_ASSERTIONS`) and the default
-//! [`ParseLimits`](crate::xml::ParseLimits), returns `Ok`, reports no error,
-//! and finds the root valid. Everything else answers
+//! [`ParseLimits`](crate::xml::ParseLimits) (which bound nothing), returns
+//! `Ok`, reports no error, and finds the root valid, provided this build
+//! compiles the module's schema. A build with `xsd11` does (the generator is
+//! that build, and it compiled the same documents the same way before it
+//! wrote the module); a build without it compiles them with its own regular
+//! expression engine, and when that refuses one (a pattern beyond its size
+//! limit), `validate` and `with_schema_set` say so ([`SchemaUnavailable`])
+//! and `Valid` stands for the generator's build only. Everything else answers
 //! [`Verdict::Unknown`], with an [`UnknownReason`] that says where the tables
 //! stopped (a construct they do not cover, a value they do not accept, the
 //! structure), not why a document would be invalid. So:

@@ -132,7 +132,9 @@ procedural macro crate can export nothing else.
 
 The build dependency and the dependency must be the same version of this
 crate: a module written by another version does not compile, and says so. The
-generator runs unoptimized by default, as every build script does; for a large
+two entries are built apart with Cargo's feature resolver 2 (the default from
+edition 2021); with resolver 1 their features unify, and the program is built
+with `codegen` and `xsd11` too. The generator runs unoptimized by default, as every build script does; for a large
 schema an optimized generator cuts the build script's time (the table above)
 at the cost of compiling it once more:
 
@@ -188,7 +190,9 @@ exactly when the dynamic validator accepts the document, and otherwise what
 that validator found: `ValidateError::Invalid` with its errors (and warnings,
 and the root's validity), `ValidateError::Drive` when the document is not
 well-formed XML (bytes that are not UTF-8 included: transcode with
-`decode_xml_to_utf8_bytes` first) or breaks one of the default parse limits.
+`decode_xml_to_utf8_bytes` first; a transcoded document whose declaration
+still names its old encoding is left to the dynamic validator by the
+tables).
 Warnings of an accepted document are not reported: a document the tables
 accept is never run through the dynamic validator.
 
@@ -221,7 +225,10 @@ caller of `SchemaValidator` with these settings:
   allows it, as the Recommendation says (`ALLOW_XML_ATTRIBUTES` is off);
 - the root must be a declared global element, or carry an `xsi:type` (the
   default validation root);
-- the default `ParseLimits` apply;
+- no parse limit applies: the default `ParseLimits` bound nothing. A service
+  that must bound its input checks the document's size first, or validates
+  through `with_schema_set` with `ValidationRuntime::set_parse_limits` (and
+  then does not take `check`'s `Valid` for a document beyond its limits);
 - in XSD 1.1, `fn:current-dateTime` is the system clock, in UTC.
 
 ## The fast path by hand
@@ -535,11 +542,17 @@ and `map_location` does not map fails the build with that location named.
 
 The build script compiles the schema as the `xsd11` build of this crate does.
 A program built **without** `xsd11` compiles the embedded documents with its
-own engine. The difference known between the two is in the regular
-expressions of pattern facets: the build without `xsd11` accepts some patterns
-that are not XSD regular expressions, and the generator refuses those, so they
-never reach a module. In the W3C XSD 1.0 test suite, no schema that the
-`xsd11` build accepts is refused by the build without it. Should one be, the
+own regular expression engine, and the two differ in which patterns they
+take, both ways:
+
+- the build without `xsd11` accepts some patterns that are not XSD regular
+  expressions; the generator refuses those, so they never reach a module;
+- the build without `xsd11` refuses some patterns that are, whose compiled
+  form exceeds the size limit of its engine (a counted repetition such as
+  `\w{1000}`); the generator takes them.
+
+In the W3C XSD 1.0 test suite no schema is of the second kind. For a module
+of one, a program built without `xsd11` has no dynamic validator, and the
 outcome is defined:
 
 - `validate` and `with_schema_set` return `ValidateError::Schema` and
@@ -547,11 +560,12 @@ outcome is defined:
   from the first: in a build without `xsd11` the first `Ok` of the process
   waits until one thread has compiled the set, so `validate` never accepts a
   document its build could not validate;
-- `check` is not affected: it reads the tables only.
+- `check` still answers from the tables, which the generator's build checked:
+  its `Valid` is that build's verdict.
 
-In a build with `xsd11` the generator has compiled the embedded documents
-itself, from memory and by their keys, before it wrote the module, so the
-fallback compiles there.
+The remedy is `xsd11` on the dependency. In a build with `xsd11` the generator
+has compiled the embedded documents itself, from memory and by their keys,
+before it wrote the module, so the fallback compiles there.
 
 ## Coverage
 
@@ -577,12 +591,17 @@ location a `map_location` maps to a file. A document outside the crate root is
 keyed with `..` from the crate root, so the key spells the directories on the
 way, which may hold a user name; keep schemas inside the crate to avoid that.
 At run time the documents are found by their keys and nothing else is read:
-no file and no network. A message that cites a schema document (an assertion
-error, say) names it as `xsd-schema-module:///<key>`, and that is also the
-base URI an assertion sees.
+no file and no network; each directive leads to the document it led the
+generator to. A message that cites a schema document (an assertion error,
+say) names it by its location in the module's set:
+`xsd-schema-module:///<key>` (with `_/` segments before the key when a key
+starts with `..`), a mapped document by its URL, the XML namespace's document
+as `embedded://xml.xsd`.
 
-The generated file names no path of the machine that built it, and it is the
-same from any directory and any host.
+The generated file names no path of the machine that built it, unless a schema
+document writes one (an absolute `schemaLocation`, which the module keeps as
+written), and the same project gives the same file in any directory and on any
+host.
 
 ## See also
 
