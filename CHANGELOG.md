@@ -518,6 +518,41 @@ corpora give the same results.
   compiled, so a merge through a reference is refused there: an inline all
   group extended by a reference to one was accepted with the groups'
   constraints lost.
+- Derivation Valid (Extension) compares the content types of an extension and
+  its base (cos-ct-extends clause 1.4: a base whose content type is empty
+  takes any extension, otherwise "Both {content type}s must be mixed or both
+  must be element-only"), not the types' own `mixed` flags, and so does the
+  check that a mixed restriction has a mixed base. Now refused: a base
+  `<xs:complexType mixed="true"/>`, whose content type is mixed with an empty
+  sequence, extended by an element-only sequence or choice; an element-only
+  extension of a type that has a mixed content type from its own base without
+  adding content; under XSD 1.0 an element-only extension of a type whose
+  simple content comes through a `<complexContent>` extension without content
+  (clause 1.4.1 takes the same simple content only); and under XSD 1.1 a mixed
+  extension of `<xs:complexType/>` that a `<xs:defaultOpenContent
+  appliesToEmpty="true">` makes element-only (§3.4.2.3.3 clause 6.2). Now
+  accepted: a mixed extension, or a mixed restriction, of a type whose mixed
+  content type comes from its own base; and under XSD 1.1, as under XSD 1.0,
+  a mixed extension of a base whose particle is explicitly empty
+  (`<xs:sequence/>`, `<xs:choice minOccurs="0"/>`, a compositor with
+  `maxOccurs="0"`). Under XSD 1.1 an extension that adds only open content
+  (its own `<xs:openContent>`, or a `<xs:defaultOpenContent
+  appliesToEmpty="true">`) keeps the mixed content type of its base
+  (clauses 4.2.2 and 6.2): text in it was refused and is now valid, and its
+  content type in the PSVI is mixed, so in a typed document such an element
+  has its text as typed value rather than none. A `default` or `fixed` value
+  follows the content type as well (Element Default Valid (Immediate)): it is
+  accepted on an element whose type extends a mixed type, or a type with
+  simple content, without content of its own (clause 2.1: "its {content type}
+  must be a simple type definition or mixed"; the value is checked against
+  that simple content, facets included), and refused on mixed content whose
+  particle is not emptiable (XSD 1.0 clause 2.2.2, Structures 1.1 clause
+  2.2), which was accepted. Under XSD 1.0 it is refused too where the simple
+  content of a complex type is or derives from `xs:ID` (Element Declaration
+  Properties Correct: "the {type definition} or {type definition}'s {content
+  type}"), which was accepted. Schemas that were accepted are now refused,
+  some refused ones are accepted, and documents that were invalid become
+  valid; every earlier release has the defect.
 
 ### Performance
 

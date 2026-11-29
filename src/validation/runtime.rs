@@ -1017,15 +1017,28 @@ pub(crate) fn determine_content_type(
                 .as_ref()
                 .is_none_or(crate::parser::frames::particle_is_explicit_empty);
             let has_open_content = type_has_effective_open_content(schema_set, ct_data, def);
-            if particle_empty && !ct_data.mixed && !def.mixed && !has_open_content {
-                // For extensions with no own particle, inherit base type's content type
-                if matches!(ct_data.derivation_method, Some(DerivationMethod::Extension)) {
-                    if let Some(TypeKey::Complex(base_ct_key)) = ct_data.resolved_base_type {
-                        let base_data = &schema_set.arenas.complex_types[base_ct_key];
-                        return determine_content_type(schema_set, base_data);
+            if particle_empty && !ct_data.mixed && !def.mixed {
+                // The effective content is empty. An extension then has its
+                // base's content type (XSD 1.0 §3.4.2 clause 3.2.1; 1.1
+                // §3.4.2.3.3 clause 4.2.2 over an element-only or mixed base),
+                // and open content (clause 6.2) keeps that variety: a mixed
+                // base stays mixed. Otherwise the explicit content type is
+                // empty, which open content makes element-only.
+                let inherited = match (ct_data.derivation_method, ct_data.resolved_base_type) {
+                    (Some(DerivationMethod::Extension), Some(TypeKey::Complex(base_ct_key))) => {
+                        Some(determine_content_type(
+                            schema_set,
+                            &schema_set.arenas.complex_types[base_ct_key],
+                        ))
                     }
+                    _ => None,
+                };
+                match (inherited, has_open_content) {
+                    (Some(base), false) => base,
+                    (Some(base @ (ContentType::Mixed | ContentType::ElementOnly)), true) => base,
+                    (_, true) => ContentType::ElementOnly,
+                    (None, false) => ContentType::Empty,
                 }
-                ContentType::Empty
             } else if ct_data.mixed || def.mixed {
                 ContentType::Mixed
             } else {

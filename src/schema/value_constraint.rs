@@ -335,18 +335,19 @@ impl SchemaSet {
     /// Whether the particle of the complex type `ck` is ·emptiable· (§3.9.6.3)
     /// — whether its content model accepts no element at all.
     fn emptiable(&self, ck: crate::ids::ComplexTypeKey) -> bool {
-        let Some(ct) = self.arenas.complex_types.get(ck) else {
-            return false;
-        };
-        crate::compiler::compile_content_model_matcher(self, ct)
-            .ok()
-            .and_then(|matcher| {
-                crate::validation::content::CompiledContentModel::try_from_matcher(matcher).ok()
-            })
-            .is_some_and(|model| {
-                crate::validation::content::ContentValidatorState::from_compiled(&model)
-                    .is_complete()
-            })
+        self.particle_emptiable(ck).unwrap_or(false)
+    }
+
+    /// Whether the particle of the complex type `ck` is ·emptiable·, read from
+    /// its content model; `None` when the content model cannot be prepared (a
+    /// compile error, or a limit of the matcher, which the runtime reports as
+    /// an operational failure), so that nothing is decided on it.
+    pub(crate) fn particle_emptiable(&self, ck: crate::ids::ComplexTypeKey) -> Option<bool> {
+        let ct = self.arenas.complex_types.get(ck)?;
+        let matcher = crate::compiler::compile_content_model_matcher(self, ct).ok()?;
+        let model =
+            crate::validation::content::CompiledContentModel::try_from_matcher(matcher).ok()?;
+        Some(crate::validation::content::ContentValidatorState::from_compiled(&model).is_complete())
     }
 
     /// The ·effective simple type definition· of `type_key` (§3.3.2.1): the

@@ -352,6 +352,10 @@ pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResul
 
     let id_key = schema_set.builtin_types().get_by_type_code(XmlTypeCode::Id);
     let any_type_key = TypeKey::Complex(schema_set.any_type_key());
+    // A content model is compiled once per type, however many declarations
+    // with a value constraint use it.
+    let mut emptiable: std::collections::HashMap<ComplexTypeKey, Option<bool>> =
+        std::collections::HashMap::new();
 
     for (_key, elem) in schema_set.arenas.elements.iter() {
         let (value, is_fixed) = match (&elem.default_value, &elem.fixed_value) {
@@ -378,39 +382,92 @@ pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResul
         let location = || schema_set.locate(elem.source.as_ref());
         let constraint = if is_fixed { "fixed" } else { "default" };
 
-        // src-element §3.3.3 clause 3.2: when an element declaration has a
-        // `default` or `fixed` value, the type definition must be either a
-        // simple type, a complex type with simple content, or a complex
-        // type with mixed=true. Anything else (complex non-simple, non-mixed
-        // content) is invalid.
+        // src-element §3.3.3 clause 3.2 with Element Default Valid
+        // (Immediate) clause 2.1: when an element declaration has a `default`
+        // or `fixed` value, a complex type's "{content type} must be a simple
+        // type definition or mixed" — its content type, which an extension
+        // without content of its own takes from its base, not its own
+        // `mixed` flag. Mixed content also needs an ·emptiable· particle
+        // (XSD 1.0 clause 2.2.2, 1.1 clause 2.2): the value stands for
+        // content without elements.
         if let TypeKey::Complex(ct_key) = type_key {
             if let Some(ct) = schema_set.arenas.complex_types.get(ct_key) {
-                let simple_content = matches!(ct.content, ComplexContentResult::Simple(_));
-                if !simple_content && !ct.mixed {
-                    return Err(SchemaError::structural(
-                        "src-element",
-                        format!(
-                            "Element '{}' has '{}' value but its type is a complex type \
-                             with non-mixed, non-simple content",
-                            elem_name(),
-                            constraint
-                        ),
-                        location(),
-                    ));
+                use crate::validation::info::ContentType;
+                match crate::validation::runtime::determine_content_type(schema_set, ct) {
+                    ContentType::TextOnly => {}
+                    ContentType::Mixed => {
+                        // A content model that cannot be prepared decides
+                        // nothing here; the runtime reports it.
+                        let known = *emptiable
+                            .entry(ct_key)
+                            .or_insert_with(|| schema_set.particle_emptiable(ct_key));
+                        if known == Some(false) {
+                            return Err(SchemaError::structural(
+                                "e-props-correct.2",
+                                format!(
+                                    "Element '{}' has '{}' value but its type has mixed content \
+                                     whose particle is not emptiable (Element Default Valid \
+                                     (Immediate) clause {})",
+                                    elem_name(),
+                                    constraint,
+                                    if schema_set.is_xsd11() {
+                                        "2.2"
+                                    } else {
+                                        "2.2.2"
+                                    },
+                                ),
+                                location(),
+                            ));
+                        }
+                    }
+                    ContentType::Empty | ContentType::ElementOnly => {
+                        return Err(SchemaError::structural(
+                            "src-element",
+                            format!(
+                                "Element '{}' has '{}' value but its type is a complex type \
+                                 with non-mixed, non-simple content",
+                                elem_name(),
+                                constraint
+                            ),
+                            location(),
+                        ));
+                    }
                 }
             }
         }
 
         // e-props-correct.4: xs:ID (or derived) cannot have a value constraint.
         // XSD 1.1 §3.3.6.1 removes this restriction (it has no analogous clause);
-        // only apply in XSD 1.0 mode.
+        // only apply in XSD 1.0 mode. XSD 1.0: "If the {type definition} or
+        // {type definition}'s {content type} is or is derived from ID" — the
+        // simple content of a complex type too, also when an extension
+        // without content of its own has it from its base.
         if !schema_set.is_xsd11() {
-            if let (Some(id_simple_key), TypeKey::Simple(st_key)) = (id_key, type_key) {
+            let simple_key = match type_key {
+                TypeKey::Simple(st_key) => Some(st_key),
+                TypeKey::Complex(ck) => schema_set
+                    .arenas
+                    .complex_types
+                    .get(ck)
+                    .filter(|ct| {
+                        matches!(
+                            crate::validation::runtime::determine_content_type(schema_set, ct),
+                            crate::validation::info::ContentType::TextOnly
+                        )
+                    })
+                    .and_then(
+                        |ct| match effective_simple_content_type_key(schema_set, ct) {
+                            Some(TypeKey::Simple(st_key)) => Some(st_key),
+                            _ => None,
+                        },
+                    ),
+            };
+            if let (Some(id_simple_key), Some(st_key)) = (id_key, simple_key) {
                 if schema_set.derives_from(st_key, id_simple_key) {
                     return Err(SchemaError::structural(
                         "e-props-correct.4",
                         format!(
-                            "Element '{}' has type xs:ID (or derived) and must not have a {} value constraint",
+                            "Element '{}' has type xs:ID (or derived), or simple content of it, and must not have a {} value constraint",
                             elem_name(), constraint
                         ),
                         location(),
@@ -428,6 +485,11 @@ pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResul
             TypeKey::Complex(ck) => schema_set.arenas.complex_types.get(ck).and_then(|ct| {
                 if matches!(ct.content, ComplexContentResult::Simple(_)) {
                     Some(type_key)
+                } else if matches!(
+                    crate::validation::runtime::determine_content_type(schema_set, ct),
+                    crate::validation::info::ContentType::TextOnly
+                ) {
+                    simple_content_ancestor(schema_set, ct)
                 } else {
                     effective_simple_content_type_key(schema_set, ct)
                 }
@@ -454,6 +516,31 @@ pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResul
     }
 
     Ok(())
+}
+
+/// The nearest type `type_def` derives from whose content is a
+/// `<simpleContent>` one: the type whose content type an extension without
+/// content of its own has (XSD 1.0 §3.4.2 clause 3.2.1), with the facets of
+/// its restrictions.
+fn simple_content_ancestor(
+    schema_set: &SchemaSet,
+    type_def: &crate::arenas::ComplexTypeDefData,
+) -> Option<TypeKey> {
+    let mut current = type_def;
+    // A derivation chain holds each complex type once at most.
+    for _ in 0..=schema_set.arenas.complex_types.len() {
+        let Some(TypeKey::Complex(base_key)) = current.resolved_base_type else {
+            return None;
+        };
+        current = schema_set.arenas.complex_types.get(base_key)?;
+        if matches!(
+            current.content,
+            crate::parser::frames::ComplexContentResult::Simple(_)
+        ) {
+            return Some(TypeKey::Complex(base_key));
+        }
+    }
+    None
 }
 
 /// `ct-props-correct.4` / `ag-props-correct.2`: every complex type's

@@ -297,13 +297,19 @@ fn validate_complex_restriction(
                 // "pointless mixed restriction" tolerated by Saxon/Xerces and
                 // exercised by valid-schema tests particlesL012 / mgA015 /
                 // idK012, so only the asymmetric error is enforced here.
-                // ctF006 (element-only choice + mixed restriction).
+                // ctF006 (element-only choice + mixed restriction). The base
+                // is mixed by its content type, which an extension without
+                // content of its own takes from its base, not by its own
+                // `mixed` flags; the restriction's content type is its own.
                 if let (
-                    ComplexContentResult::Complex(base_complex),
+                    ComplexContentResult::Complex(_),
                     ComplexContentResult::Complex(derived_complex),
                 ) = (&base_type.content, &type_def.content)
                 {
-                    let base_mixed = effective_mixed_of(base_type, base_complex);
+                    let base_mixed = matches!(
+                        crate::validation::runtime::determine_content_type(schema_set, base_type),
+                        crate::validation::info::ContentType::Mixed
+                    );
                     let derived_mixed = effective_mixed_of(type_def, derived_complex);
                     if derived_mixed && !base_mixed {
                         let (location, type_name) = type_error_context(schema_set, type_def);
@@ -652,66 +658,62 @@ fn validate_xsd10_extension_all_placement(
     ))
 }
 
-/// cos-ct-extends clause 1.4.3.2.2.4.1 (§3.4.6.2): when the derived type
-/// supplies its own particle, the effective mixed of the derived {content
-/// type} must match the base's — both element-only, or both mixed. Also
-/// fires when the derived has no own particle but explicitly declares a
-/// `mixed=` value that disagrees with the base (ctF008): per §3.4.2.3
-/// clause 4.1 the {content type} inherits from the base, but Saxon/Xerces
-/// (and the W3C suite) treat the contradictory `mixed="true"` declaration
-/// as a structural error. The "no-particle and no explicit mixed flag"
-/// case is the only scenario that must be skipped, because there is then
-/// no inconsistency.
+/// Derivation Valid (Extension) clause 1.4 (XSD 1.0 cos-ct-extends: "1.4.2
+/// The {content type} of both the {base type definition} and the complex type
+/// definition itself must be empty. 1.4.3 … 1.4.3.2.1 The {content type} of
+/// the {base type definition} must be empty. 1.4.3.2.2 … 1.4.3.2.2.1 Both
+/// {content type}s must be mixed or both must be element-only"; Structures
+/// 1.1 §3.4.6.2 alike): a base whose content type is empty takes any
+/// extension, otherwise both content types are mixed or both are
+/// element-only. The varieties are the content types', read by
+/// `determine_content_type` (the XSD 1.0 reading of `schema::content_type`;
+/// for XSD 1.1 with open content), not the types' own `mixed` flags: an
+/// extension without content of its own has its base's content type, and a
+/// mixed type without a particle is mixed, not empty. Simple content reached
+/// through such an extension (XSD 1.0) takes only the same simple content
+/// (clause 1.4.1); a `<simpleContent>` type on either side is not checked
+/// here.
 fn validate_extension_mixed_parity(
     schema_set: &SchemaSet,
     type_def: &crate::arenas::ComplexTypeDefData,
     base_type: &crate::arenas::ComplexTypeDefData,
 ) -> SchemaResult<()> {
-    let ComplexContentResult::Complex(ref base_complex) = base_type.content else {
+    use crate::validation::info::ContentType;
+    use crate::validation::runtime::determine_content_type;
+    if matches!(base_type.content, ComplexContentResult::Simple(_))
+        || matches!(type_def.content, ComplexContentResult::Simple(_))
+    {
         return Ok(());
+    }
+    let base = determine_content_type(schema_set, base_type);
+    let derived = determine_content_type(schema_set, type_def);
+    let clause = match (base, derived) {
+        (ContentType::Empty, _) | (_, ContentType::Empty) => return Ok(()),
+        (b, d) if b == d => return Ok(()),
+        // Simple content reached through an extension without content of its
+        // own (XSD 1.0 §3.4.2 clause 3.2.1): clause 1.4.1 takes the same simple
+        // type only, and clause 1.4.3.2 neither mixed nor element-only content.
+        (ContentType::TextOnly, _) | (_, ContentType::TextOnly) => "1.4",
+        _ => "1.4.3.2.2.1",
     };
-    let ComplexContentResult::Complex(ref derived_complex) = type_def.content else {
-        return Ok(());
+    let describe = |content| match content {
+        ContentType::Mixed => "mixed",
+        ContentType::ElementOnly => "element-only",
+        ContentType::TextOnly => "simple",
+        ContentType::Empty => "empty",
     };
-    let base_mixed = effective_mixed_of(base_type, base_complex);
-    let derived_mixed = effective_mixed_of(type_def, derived_complex);
-    if derived_mixed == base_mixed {
-        return Ok(());
-    }
-    // No own particle and no explicit mixed declaration → parity is
-    // trivially inherited from the base; nothing to check.
-    if derived_complex.particle.is_none() && !derived_complex.mixed && !type_def.mixed {
-        return Ok(());
-    }
-    // XSD 1.0 (§3.4.2, `schema::content_type`): an extension whose effective
-    // content is empty has the base's content type (clause 3.2.1), and a base
-    // whose content type is empty constrains nothing (cos-ct-extends clause
-    // 1.4.3.2.1).
-    if schema_set.is_xsd10() {
-        use crate::schema::content_type::{
-            xsd10_content_type_is_empty, xsd10_extension, Xsd10Extension,
-        };
-        if xsd10_extension(schema_set, type_def) == Xsd10Extension::BaseContent
-            || xsd10_content_type_is_empty(schema_set, base_type)
-        {
-            return Ok(());
-        }
-    }
     let (location, type_name) = type_error_context(schema_set, type_def);
     let base_name = format_type_name(schema_set, base_type.name, base_type.target_namespace);
     Err(SchemaError::structural(
         "cos-ct-extends",
         format!(
             "Complex type '{}' cannot extend '{}' — derived is {} but base is {} \
-             (cos-ct-extends clause 1.4.3.2.2.4.1)",
+             (cos-ct-extends clause {})",
             type_name,
             base_name,
-            if derived_mixed {
-                "mixed"
-            } else {
-                "element-only"
-            },
-            if base_mixed { "mixed" } else { "element-only" },
+            describe(derived),
+            describe(base),
+            clause,
         ),
         location,
     ))
