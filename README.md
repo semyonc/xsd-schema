@@ -9,12 +9,18 @@
 | [What's New in 0.3](doc/WHATS_NEW.md) | A short overview of what 0.3.0 brings: new capabilities, correctness and conformance, safety and limits, performance, and the breaking changes. |
 | [Introduction](doc/INTRODUCTION.md) | Public API overview, feature sets, schema loading, validation flow, XPath entry points, and async loading notes. |
 | [Architecture Overview](doc/OVERVIEW.md) | Crate structure, pipeline diagram, module map, key abstractions, milestone history, and build reference. |
+| [Generated Validation](doc/GENERATED_VALIDATION.md) | Validation modules written by a build script for schemas known when the project is built: the set-up, the module's `check` and `validate`, what the tables cover and what they cost, with examples. |
 | [Extensibility Guide](doc/EXTENSIBILITY.md) | Extension points for annotations/appinfo, schema loaders, DOM navigation, and custom XPath functions. |
 | [Unsafe Code](doc/UNSAFE.md) | Inventory of unsafe blocks, safety invariants, and Miri verification commands. |
 | [Composing XML from Rust](doc/COMPOSE.md) | XPath 2.0 with Rust values bound as `$variables`, the Lisp-style `form!` constructor, iterator pipelines for the FLWOR clauses, and serialization. |
 | [Implementation Limits](doc/IMPLEMENTATION_LIMITS.md) | Where values are bounded and what happens at the bound: `xs:decimal` beyond `rust_decimal` — exact validation, the typed value, the `xs-decimal-capacity` warning, XPath behaviour; regular expressions nested more than 64 levels deep. |
 | [Upgrading to 0.3](doc/UPGRADING_0_3.md) | Every breaking change with the 0.2.x and the 0.3 code, then the verdict changes users will see. |
 | [Changelog](CHANGELOG.md) | Release notes for every version, with upgrade notes for breaking releases. |
+
+To validate documents against schemas that are fixed when the project is
+created, compile them at build time into validation tables inside the binary,
+with the dynamic validator for every document the tables do not accept:
+[Generated Validation](doc/GENERATED_VALIDATION.md).
 
 To see exactly what the validator compiled for a complex type — the authored
 particle tree, the automaton it became, counters, and where each state comes
@@ -33,6 +39,13 @@ constructor — use the composition layer:
 | W3C XSD 1.0  | `cargo test --test conformance --features xsd11 --release -- --test-suite ../../xsdtests --version 1.0` | 39,510 | 39,461 | 15 | 34 | 0 | 99.96% |
 | W3C XSD 1.1  | `cargo test --test conformance --features xsd11 --release -- --test-suite ../../xsdtests --version 1.1` | 2,319 | 2,313 | 6 | 0 | 0 | 99.7% |
 | XQTS XPath 2.0 | `cargo test --test xqts_xpath --features xsd11 --release -- -s ../../XQTS_1_0_2 --all -v -f` | 8,047 | 8,047 | 0 | 0 | 0 | 100.0% |
+
+These results are for the build with the `xsd11` feature, the XSD 1.0 suite
+included. The project is aimed at XSD 1.1, since validators for XSD 1.0 are
+already available to Rust programs, and its conformance work is done in that
+build. Without the feature, patterns are checked through a translation for the
+`regex` crate that is not conformance-grade, and the suites are not part of
+that build's claims.
 
 All 15 remaining XSD 1.0 failures and all 6 XSD 1.1 failures are documented
 disputes: W3C-queried tests (Bugzilla 4146/4680/4957/6901/29085), tests that
