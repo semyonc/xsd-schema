@@ -1,12 +1,12 @@
-//! T2 and T8 (pattern level) for the validation plan (feature `codegen`).
+//! T2 and T8 (pattern level) for the validation plan (feature `plan-build`).
 //!
 //! The corpora live outside the repository, so this binary does nothing
 //! without arguments:
 //!
 //! ```text
-//! cargo test --release --features xsd11,codegen --test plan_differential -- \
+//! cargo test --release --features xsd11,plan-build --test plan_differential -- \
 //!     --mutations --workspace /path/to/XmlPad-Windows
-//! cargo test --release --features xsd11,codegen --test plan_differential -- \
+//! cargo test --release --features xsd11,plan-build --test plan_differential -- \
 //!     --patterns --workspace /path/to/XmlPad-Windows
 //! ```
 //!

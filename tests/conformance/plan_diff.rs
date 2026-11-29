@@ -1,4 +1,4 @@
-//! T1, the plan differential (`--plan-differential`, feature `codegen`).
+//! T1, the plan differential (`--plan-differential`, feature `plan-build`).
 //!
 //! For each instance test whose schema compiles, the plan is built in process
 //! from the test's schema set and run on the instance twice: as shipped, and

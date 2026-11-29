@@ -1,4 +1,4 @@
-//! Pattern steps as DFA tables (feature `codegen`, generation time only).
+//! Pattern steps as DFA tables (feature `plan-build`, generation time only).
 //!
 //! A step's patterns are translated with `regex_convert` exactly as the
 //! pattern facets of a build without `xsd11` translate them before

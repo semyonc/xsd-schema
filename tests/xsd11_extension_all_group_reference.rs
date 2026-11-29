@@ -340,9 +340,9 @@ fn verdict(ss: &SchemaSet, xml: &str) -> char {
     }
 }
 
-/// With `codegen`: a plan answers `Valid` for no document the row calls
+/// With `plan-build`: a plan answers `Valid` for no document the row calls
 /// invalid.
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 fn plan_valid(ss: &SchemaSet, xml: &str) -> bool {
     use xsd_schema::plan;
     let (data, _) = plan::build(ss);
@@ -375,7 +375,7 @@ fn check(
         if got != want {
             wrong.push(format!("{version:?} {label} {doc}: {got}, want {want}"));
         }
-        #[cfg(feature = "codegen")]
+        #[cfg(feature = "plan-build")]
         if want == 'I' && plan_valid(&ss, doc) {
             wrong.push(format!("{version:?} {label} {doc}: plan Valid"));
         }

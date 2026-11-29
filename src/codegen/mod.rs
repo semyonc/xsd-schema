@@ -20,6 +20,12 @@
 //! document it read embedded. The build dependency and the dependency must be
 //! the same version of this crate.
 //!
+//! The generator reads a schema as the `xsd11` build of this crate does (the
+//! feature implies `xsd11`), so a schema error fails the build script, a
+//! `pattern` that is not an XSD regular expression included. The dependency
+//! needs `plan`, and `xsd11` only for an XSD 1.1 module: the tables of an XSD
+//! 1.0 schema are read by a dependency with or without `xsd11`.
+//!
 //! A build script does not fetch schemas: documents are read from the file
 //! system only, and a remote location (an `http:` import, say) fails the
 //! build with its name unless [`Configuration::map_location`] maps it to a
@@ -120,9 +126,9 @@ impl Configuration {
         self
     }
 
-    /// The XSD version the schema is compiled as (default 1.0). XSD 1.1
-    /// needs the `xsd11` feature on this build dependency, and the module
-    /// needs it on the dependency that includes it.
+    /// The XSD version the schema is compiled as (default 1.0). An XSD 1.1
+    /// module needs the `xsd11` feature on the dependency that includes it;
+    /// an XSD 1.0 module compiles with or without it.
     pub fn xsd_version(&mut self, version: XsdVersion) -> &mut Self {
         self.version = version;
         self
@@ -242,13 +248,6 @@ impl Configuration {
         let module = self.module_name()?;
         if self.schemas.is_empty() {
             return Err("xsd-schema codegen: no schema (`Configuration::schema`)".into());
-        }
-        if self.version == XsdVersion::V1_1 && !cfg!(feature = "xsd11") {
-            return Err(
-                "xsd-schema codegen: XSD 1.1 needs the `xsd11` feature of the xsd-schema build \
-                 dependency (the generator), in `[build-dependencies]`"
-                    .into(),
-            );
         }
         let root = std::fs::canonicalize(manifest).map_err(|e| {
             format!(
@@ -540,7 +539,6 @@ impl Configuration {
             XsdVersion::V1_0 => crate::plan::abi::XSD10,
             XsdVersion::V1_1 => crate::plan::abi::XSD11,
         };
-        let xsd11 = if cfg!(feature = "xsd11") { "on" } else { "off" };
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -548,7 +546,6 @@ impl Configuration {
             env!("CARGO_PKG_VERSION")
         );
         let _ = writeln!(out, "// schemas: {:016x}", h.finish());
-        let _ = writeln!(out, "// features: xsd11={xsd11};{version}");
         let _ = writeln!(
             out,
             "const _: () = __xsd_plan::abi_check({});",

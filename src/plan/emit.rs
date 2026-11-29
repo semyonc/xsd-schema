@@ -1,4 +1,4 @@
-//! The emitter (feature `codegen`): a [`PlanData`] as Rust source, the
+//! The emitter (feature `plan-build`): a [`PlanData`] as Rust source, the
 //! statics a generated module holds, and the comparison of two plans that
 //! checks an emitted plan against the one it was written from.
 //!

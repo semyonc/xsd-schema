@@ -2,10 +2,13 @@
 //!
 //! A generated module starts with `const _: () = abi_check("…");`, the
 //! generator's [`ABI`] followed by the XSD version of its schema. Tables are
-//! only read by the interpreter of the build that wrote them: a module from
-//! another version, or from other sources under the same version, fails to
-//! compile with a message saying so, and so does an XSD 1.1 module in a build
-//! without the `xsd11` feature (its fallback could not validate there).
+//! only read by the interpreter of the version and sources that wrote them: a
+//! module from another version, or from other sources under the same
+//! version, fails to compile with a message saying so, and so does an XSD 1.1
+//! module in a build without the `xsd11` feature (its fallback could not
+//! validate there). The `xsd11` feature is not part of the [`ABI`]: the
+//! generator always reads schemas as the `xsd11` build does, and the tables
+//! of an XSD 1.0 schema are read by a build with or without it.
 //!
 //! The signature of [`abi_check`] and the way a generated module reaches it
 //! never change, so that a module from any version gets this message rather

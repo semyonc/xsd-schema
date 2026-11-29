@@ -66,7 +66,7 @@ pub(crate) struct AttributeUseEntry<'s> {
     pub(crate) value_source: Option<&'s SourceRef>,
     /// Whether `value` is a `fixed` value constraint (otherwise a
     /// `default`). Read by the validation plan's builder.
-    #[cfg_attr(not(feature = "codegen"), allow(dead_code))]
+    #[cfg_attr(not(feature = "plan-build"), allow(dead_code))]
     pub(crate) fixed: bool,
     /// The use's `inheritable` (XSD 1.1).
     #[cfg(feature = "xsd11")]

@@ -20,7 +20,7 @@
 //! XML 1.1 document as XML 1.0, so the rows of XML 1.1 line ends leave the
 //! navigator out; `the_roxmltree_navigator_reads_xml_1_1_as_xml_1_0` records
 //! what it gives there (`doc/IMPLEMENTATION_LIMITS.md`, "Known gaps"). With
-//! `codegen` the plan answers `Valid` for no document a row calls invalid.
+//! `plan-build` the plan answers `Valid` for no document a row calls invalid.
 
 use xsd_schema::validation::{
     drive_navigator, drive_quick_xml, drive_quick_xml_bytes, CollectingValidationSink,
@@ -142,8 +142,8 @@ fn verdicts(ss: &SchemaSet, xml: &str, tree: bool) -> Vec<(&'static str, char)> 
     out
 }
 
-/// With `codegen`: whether the plan answers `Valid`.
-#[cfg(feature = "codegen")]
+/// With `plan-build`: whether the plan answers `Valid`.
+#[cfg(feature = "plan-build")]
 fn plan_valid(ss: &SchemaSet, xml: &str) -> bool {
     use xsd_schema::plan;
     let (data, _) = plan::build(ss);
@@ -165,7 +165,7 @@ fn check(label: &str, text: &str, rows: &[Row], wrong: &mut Vec<String>) {
                     ));
                 }
             }
-            #[cfg(feature = "codegen")]
+            #[cfg(feature = "plan-build")]
             if *want == 'I' && plan_valid(&ss, xml) {
                 wrong.push(format!("{version:?} {label} / {row}: plan Valid"));
             }

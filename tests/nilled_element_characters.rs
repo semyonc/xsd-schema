@@ -128,8 +128,8 @@ fn verdicts(ss: &SchemaSet, xml: &str) -> Vec<(&'static str, char)> {
     out
 }
 
-/// With `codegen`: whether the plan answers `Valid`.
-#[cfg(feature = "codegen")]
+/// With `plan-build`: whether the plan answers `Valid`.
+#[cfg(feature = "plan-build")]
 fn plan_valid(ss: &SchemaSet, xml: &str) -> bool {
     use xsd_schema::plan;
     let (data, _) = plan::build(ss);
@@ -222,7 +222,7 @@ fn a_nilled_element_takes_no_character_in_any_content_type() {
                 }
                 // The plan answers `Unknown` for a document with `xsi:nil`, so
                 // only the controls exercise this check.
-                #[cfg(feature = "codegen")]
+                #[cfg(feature = "plan-build")]
                 if *want == 'I' && plan_valid(&ss, xml) {
                     wrong.push(format!("{version:?} {label} / {row}: plan Valid"));
                 }

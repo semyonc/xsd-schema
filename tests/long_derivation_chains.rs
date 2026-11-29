@@ -13,7 +13,7 @@
 //! Each row builds a chain of `n` links and asks for verdicts whose answer is
 //! written down per row: `A` the schema is accepted, then one letter per
 //! document (`V` valid, `I` invalid); `REFUSED:x` a schema error whose
-//! message names `x`. With `codegen`, a plan answers `Valid` for none of the
+//! message names `x`. With `plan-build`, a plan answers `Valid` for none of the
 //! invalid documents.
 
 use xsd_schema::validation::{
@@ -62,8 +62,8 @@ fn verdict(ss: &SchemaSet, xml: &str) -> char {
     }
 }
 
-/// With `codegen`: whether a plan answers `Valid` for the document.
-#[cfg(feature = "codegen")]
+/// With `plan-build`: whether a plan answers `Valid` for the document.
+#[cfg(feature = "plan-build")]
 fn plan_valid(ss: &SchemaSet, xml: &str) -> bool {
     use xsd_schema::plan;
     let (data, _) = plan::build(ss);
@@ -630,7 +630,7 @@ fn check(
                 "n={n} {version:?} {label} {doc}: {got}, want {want}"
             ));
         }
-        #[cfg(feature = "codegen")]
+        #[cfg(feature = "plan-build")]
         if want == 'I' && plan_valid(&ss, doc) {
             wrong.push(format!("n={n} {version:?} {label} {doc}: plan Valid"));
         }

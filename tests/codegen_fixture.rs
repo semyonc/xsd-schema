@@ -163,13 +163,19 @@ fn generated(dir: &Path) -> Vec<(String, Vec<u8>)> {
 
 /// The fixture's own tests (emitted tables against the in-process plan,
 /// embedded documents, answers on documents and mutants) and clippy, in
-/// both feature configurations.
+/// both feature configurations: the generator (`codegen`, so `xsd11`) with a
+/// dependency that has `plan` alone, and with one that has `plan` and
+/// `xsd11`. The build has the dependency as declared; the tests add
+/// `plan-build` for the plans they compare with.
 #[test]
 #[ignore = "runs Cargo on the fixture (minutes)"]
 fn the_fixture_builds_from_clean_and_matches_the_in_process_plans() {
     let dir = work("t4");
     let fixture = fixture_copy(&dir, |m| m);
     for features in [&[][..], &["--features", "xsd11"][..]] {
+        let mut args = vec!["build"];
+        args.extend_from_slice(features);
+        ok(cargo(&fixture, None, &args));
         let mut args = vec!["test"];
         args.extend_from_slice(features);
         let out = ok(cargo(&fixture, None, &args));
@@ -444,32 +450,68 @@ fn other_sources_under_the_same_version_write_another_fingerprint() {
     assert_ne!(ours, theirs);
 }
 
-/// An XSD 1.1 module in a build whose dependency lacks `xsd11`.
+/// An XSD 1.1 module in a build whose dependency lacks `xsd11` (the
+/// generator has it, as `codegen` always does).
 #[test]
 #[ignore = "runs Cargo on the fixture (minutes)"]
 fn xsd11_tables_need_the_feature_in_the_dependency() {
     let dir = work("xsd11");
-    // The generator with `xsd11`, the dependency without.
-    let fixture = fixture_copy(&dir, |m| {
-        with_features(&m, "[build-dependencies]", "\"codegen\", \"xsd11\"")
-    });
+    let fixture = fixture_copy(&dir, |m| m);
     fails_with(
         cargo(&fixture, None, &["build", "--features", "v11-module"]),
         "these validation tables are for XSD 1.1",
     );
 }
 
-/// `features = [...]` of the first dependency line of `section` replaced.
-fn with_features(manifest: &str, section: &str, features: &str) -> String {
-    let at = manifest.find(section).expect("section");
-    let (head, tail) = manifest.split_at(at);
-    let start = tail.find("features = [").expect("features");
-    let end = start + tail[start..].find(']').expect("]") + 1;
-    format!(
-        "{head}{}features = [{features}]{}",
-        &tail[..start],
-        &tail[end..]
-    )
+/// A schema whose `pattern` is not an XSD regular expression fails the build
+/// script with the schema's error, whatever the dependency's `xsd11` setting:
+/// the generator reads it as the `xsd11` build does. (A build without `xsd11`
+/// accepts both patterns as its validator's own; a plan built there would
+/// answer for a schema an `xsd11` build refuses.)
+#[test]
+#[ignore = "runs Cargo on the fixture (minutes)"]
+fn a_pattern_that_is_no_xsd_regular_expression_fails_the_build_script() {
+    let dir = work("bad-pattern");
+    let fixture = fixture_copy(&dir, |m| m);
+    let modules = fixture.join("modules.rs");
+    let list = std::fs::read_to_string(&modules).expect("modules.rs");
+    let end = list.rfind("];").expect("end of MODULES");
+    let entry = "    Module {
+        name: \"bad_pattern\",
+        schemas: &[\"schemas/bad-pattern.xsd\"],
+        roots: &[],
+        maps: &[],
+        xsd11: false,
+        report: false,
+        documents: &[],
+    },
+";
+    std::fs::write(&modules, format!("{}{entry}{}", &list[..end], &list[end..]))
+        .expect("modules.rs");
+    for pattern in [r"([0-9]+?)([\w]+?)", "(?:..)*a"] {
+        std::fs::write(
+            fixture.join("schemas/bad-pattern.xsd"),
+            format!(
+                r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="r">
+    <xs:simpleType>
+      <xs:restriction base="xs:string"><xs:pattern value="{pattern}"/></xs:restriction>
+    </xs:simpleType>
+  </xs:element>
+</xs:schema>
+"#
+            ),
+        )
+        .expect("schema");
+        for features in [&[][..], &["--features", "xsd11"][..]] {
+            let mut args = vec!["build"];
+            args.extend_from_slice(features);
+            fails_with(
+                cargo(&fixture, None, &args),
+                &format!("invalid pattern regex '{pattern}'"),
+            );
+        }
+    }
 }
 
 /// A build for another target (`XSD_SCHEMA_FIXTURE_TARGET`): the tables are

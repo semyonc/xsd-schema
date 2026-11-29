@@ -2,7 +2,7 @@
 //! inside them.
 //!
 //! [`PlanData`] owns the tables (built in process from a `SchemaSet`, feature
-//! `codegen`); [`PlanRef`] borrows them as slices, which is what the
+//! `plan-build`); [`PlanRef`] borrows them as slices, which is what the
 //! interpreter reads and what generated statics will provide.
 
 /// No entry: a missing name, child, literal or table.
@@ -427,7 +427,7 @@ pub struct PlanData {
     /// For the harness's delegating tier only: the type each delegated
     /// check stands for. Not part of [`PlanRef`]: an emitted plan has no
     /// such tier.
-    #[cfg(feature = "codegen")]
+    #[cfg(feature = "plan-build")]
     pub delegates: Vec<crate::ids::TypeKey>,
 }
 

@@ -18,20 +18,20 @@ mod interp;
 pub mod model;
 mod values;
 
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 pub mod alphabet;
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 pub mod builder;
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 pub mod delegate;
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 pub mod emit;
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 pub mod pattern;
 
-#[cfg(all(test, feature = "codegen", feature = "xsd11"))]
+#[cfg(all(test, feature = "plan-build", feature = "xsd11"))]
 mod t8;
-#[cfg(all(test, feature = "codegen"))]
+#[cfg(all(test, feature = "plan-build"))]
 mod tests;
 
 pub use interp::{
@@ -40,7 +40,7 @@ pub use interp::{
 };
 pub use model::{PlanData, PlanRef};
 
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 pub use builder::{build, build_roots, BuildReport};
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 pub use delegate::{dynamic_valid, Delegating};

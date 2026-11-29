@@ -614,7 +614,7 @@ fn verdicts(ss: &SchemaSet, xml: &str) -> Vec<(&'static str, Option<SchemaValidi
 
 /// A plan built from the schema set answers `Valid` only for a document the
 /// dynamic validator accepts.
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 fn plan_check(ss: &SchemaSet, case: &Case, version: XsdVersion, wrong: &mut Vec<String>) {
     use xsd_schema::plan;
     let (data, _) = plan::build(ss);
@@ -684,7 +684,7 @@ fn a_zero_occurrence_particle_is_no_component() {
                     }
                 }
             }
-            #[cfg(feature = "codegen")]
+            #[cfg(feature = "plan-build")]
             plan_check(&ss, case, version, &mut wrong);
         }
     }

@@ -1,4 +1,4 @@
-//! The plan builder (feature `codegen`): a [`PlanData`] from a compiled
+//! The plan builder (feature `plan-build`): a [`PlanData`] from a compiled
 //! [`SchemaSet`].
 //!
 //! It decides nothing the runtime decides elsewhere: content models are

@@ -305,16 +305,38 @@ fn a_schema_that_does_not_compile_fails_with_the_error() {
 }
 
 #[test]
-fn xsd11_tables_need_the_feature_on_the_generator() {
+fn an_xsd11_schema_writes_an_xsd11_module() {
     let dir = order_tree("v11");
     let mut c = order_config();
     c.xsd_version(XsdVersion::V1_1);
-    let out = c.generate(dir.path());
-    if cfg!(feature = "xsd11") {
-        let g = out.expect("1.1");
-        assert!(g.source.contains(" XSD 1.1\");"));
-    } else {
-        assert!(out.err().expect("refused").contains("xsd11"));
+    let g = c.generate(dir.path()).expect("1.1");
+    assert!(g.source.contains(" XSD 1.1\");"));
+}
+
+/// A `pattern` that is not an XSD regular expression fails the generator, as
+/// the `xsd11` build reads the schema: a reluctant quantifier, a
+/// non-capturing group.
+#[test]
+fn a_pattern_that_is_no_xsd_regular_expression_fails_the_generator() {
+    for (n, pattern) in [r"([0-9]+?)([\w]+?)", "(?:..)*a"].into_iter().enumerate() {
+        let dir = TempDir::new(&format!("pattern{n}"));
+        let schema = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="r">
+                <xs:simpleType>
+                  <xs:restriction base="xs:string"><xs:pattern value="{pattern}"/></xs:restriction>
+                </xs:simpleType>
+              </xs:element>
+            </xs:schema>"#
+        );
+        dir.write("p.xsd", schema.as_bytes());
+        let mut c = Configuration::new();
+        c.schema("p.xsd").module("m");
+        let err = c.generate(dir.path()).err().expect("refused");
+        assert!(
+            err.contains("does not compile") && err.contains("invalid pattern regex"),
+            "{pattern}: {err}"
+        );
     }
 }
 

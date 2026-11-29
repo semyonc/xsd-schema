@@ -1,4 +1,4 @@
-//! The harness's delegating value tier (feature `codegen`): with a
+//! The harness's delegating value tier (feature `plan-build`): with a
 //! `SchemaSet` at hand, a value check the plan does not cover asks the
 //! dynamic validator's own function (`validate_simple_type`) instead of
 //! answering `Unknown`. Emitted and `'static` plans have no such tier.

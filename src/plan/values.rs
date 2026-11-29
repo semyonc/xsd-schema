@@ -565,7 +565,7 @@ fn read_hms(s: &[u8]) -> Option<(i128, &[u8])> {
 
 /// [`read_moment_as`] with the position: how the builder reads the literal
 /// of a range facet.
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 pub(crate) fn read_moment(v: &str, lex: Lex) -> Option<(i128, &str, bool)> {
     read_moment_as(v, lex, true)
 }

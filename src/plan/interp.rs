@@ -59,10 +59,10 @@ pub enum UnknownReason {
 ///
 /// The shipped tier ([`Shipped`]) has none: a value check the plan does not
 /// cover, or a value its check does not accept, answers `Unknown`. The
-/// harness's delegating tier (feature `codegen`) asks the dynamic validator's
-/// own function instead, so the differential also tests names, content
-/// models and attributes where a value the plan leaves out occurs. A plan
-/// without a `SchemaSet` has only the shipped tier.
+/// harness's delegating tier (feature `plan-build`) asks the dynamic
+/// validator's own function instead, so the differential also tests names,
+/// content models and attributes where a value the plan leaves out occurs. A
+/// plan without a `SchemaSet` has only the shipped tier.
 pub trait ValueTier {
     /// Whether the delegating tier is on.
     fn delegating(&self) -> bool;

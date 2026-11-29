@@ -215,7 +215,8 @@ pub mod validation;
 pub mod plan;
 
 // Generated validation modules: the generator (`codegen`, in a build
-// script) and the support a generated module reads (`plan`).
+// script; the builder and emitter it uses are `plan-build`) and the support a
+// generated module reads (`plan`).
 #[cfg(feature = "codegen")]
 pub mod codegen;
 
@@ -241,7 +242,8 @@ pub mod __plan {
 ///
 /// The build dependency and the dependency must be the same version of this
 /// crate: a module written by another version does not compile, with a
-/// message that says so.
+/// message that says so. The dependency needs `plan`, and `xsd11` only for an
+/// XSD 1.1 module; an XSD 1.0 module compiles with or without it.
 #[cfg(feature = "plan")]
 #[macro_export]
 macro_rules! include_validator {

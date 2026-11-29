@@ -24,11 +24,11 @@
 #[path = "report.rs"]
 mod report;
 
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 #[path = "plan_diff.rs"]
 mod plan_diff;
 
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 #[path = "../common/emitted_plan.rs"]
 mod emitted_plan;
 
@@ -1219,7 +1219,7 @@ impl TestRunner {
                 };
 
                 let validated = validate_instance(&schema_set, instance_file);
-                #[cfg(feature = "codegen")]
+                #[cfg(feature = "plan-build")]
                 plan_diff::observe(
                     &schema_set,
                     instance_file,
@@ -1884,16 +1884,16 @@ fn main() {
                 versionless_11 = true;
             }
             "--plan-differential" | "--plan-emitted" => {
-                #[cfg(feature = "codegen")]
+                #[cfg(feature = "plan-build")]
                 {
                     plan_diff::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
                     if args[i] == "--plan-emitted" {
                         plan_diff::EMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                #[cfg(not(feature = "codegen"))]
+                #[cfg(not(feature = "plan-build"))]
                 {
-                    eprintln!("Error: {} needs the `codegen` feature", args[i]);
+                    eprintln!("Error: {} needs the `plan-build` feature", args[i]);
                     std::process::exit(2);
                 }
             }
@@ -1919,7 +1919,7 @@ fn main() {
                 println!(
                     "  --plan-differential     Also run the validation plan on every instance"
                 );
-                println!("                          test and compare (feature `codegen`; T1)");
+                println!("                          test and compare (feature `plan-build`; T1)");
                 println!(
                     "  --plan-emitted          The same, with each plan written as a generated"
                 );
@@ -2009,9 +2009,9 @@ fn main() {
 
     // Print summary
     print_summary(&stats_by_group);
-    #[cfg(feature = "codegen")]
+    #[cfg(feature = "plan-build")]
     let plan_unsound = plan_diff::print_summary();
-    #[cfg(not(feature = "codegen"))]
+    #[cfg(not(feature = "plan-build"))]
     let plan_unsound = false;
 
     if expect_pass {

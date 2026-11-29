@@ -147,7 +147,7 @@ fn valid(ss: &SchemaSet, value: &str) -> bool {
 
 /// A plan built from the schema set answers `Valid` only for a value the
 /// dynamic validator accepts.
-#[cfg(feature = "codegen")]
+#[cfg(feature = "plan-build")]
 fn plan_valid(ss: &SchemaSet, value: &str) -> bool {
     use xsd_schema::plan;
     let value = value.replace('&', "&amp;").replace('<', "&lt;");
@@ -180,7 +180,7 @@ fn a_pattern_matches_the_whole_value() {
                             "{version:?} {compat:?} {pattern:?} on {value:?}: {got}, want {want}"
                         ));
                     }
-                    #[cfg(feature = "codegen")]
+                    #[cfg(feature = "plan-build")]
                     if plan_valid(&ss, value) && !want {
                         wrong.push(format!(
                             "{version:?} {compat:?} {pattern:?} on {value:?}: plan Valid"

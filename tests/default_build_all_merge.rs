@@ -118,8 +118,8 @@ fn verdict(ss: &SchemaSet, xml: &str) -> char {
     }
 }
 
-/// With `codegen`: whether a plan answers `Valid` for the document.
-#[cfg(feature = "codegen")]
+/// With `plan-build`: whether a plan answers `Valid` for the document.
+#[cfg(feature = "plan-build")]
 fn plan_valid(ss: &SchemaSet, xml: &str) -> bool {
     use xsd_schema::plan;
     let (data, _) = plan::build(ss);
@@ -408,7 +408,7 @@ fn check(version: XsdVersion, r: &Row, want: &str, wrong: &mut Vec<String>) {
         if got != want {
             wrong.push(format!("{version:?} {label} {doc}: {got}, want {want}"));
         }
-        #[cfg(feature = "codegen")]
+        #[cfg(feature = "plan-build")]
         if want == 'I' && plan_valid(&ss, doc) {
             wrong.push(format!("{version:?} {label} {doc}: plan Valid"));
         }
@@ -417,7 +417,7 @@ fn check(version: XsdVersion, r: &Row, want: &str, wrong: &mut Vec<String>) {
 
 /// The base's all group stays an all group (each member once, the required
 /// ones present) under an extension without content of its own, in every
-/// build and under both versions; with `codegen`, a plan answers `Valid` for
+/// build and under both versions; with `plan-build`, a plan answers `Valid` for
 /// none of the invalid documents.
 #[test]
 fn an_extension_without_content_of_its_own_keeps_the_base_all_group() {
