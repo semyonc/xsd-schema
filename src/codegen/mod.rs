@@ -1,0 +1,596 @@
+//! Validation tables generated at build time from a schema (feature
+//! `codegen`), for a build script.
+//!
+//! A crate that knows its schema when it is built names it in `build.rs`:
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! xsd_schema::codegen::Configuration::new()
+//!     .schema("schema/maindoc/UBL-Invoice-2.1.xsd")
+//!     .module("invoice")
+//!     .process()?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! and declares the module in its source with
+//! `xsd_schema::include_validator!(pub invoice);` (feature `plan` of the
+//! dependency). The generator compiles the schema, builds its validation
+//! tables and writes them to `$OUT_DIR/<module>.rs`, with every schema
+//! document it read embedded. The build dependency and the dependency must be
+//! the same version of this crate.
+//!
+//! A build script does not fetch schemas: documents are read from the file
+//! system only, and a remote location (an `http:` import, say) fails the
+//! build with its name unless [`Configuration::map_location`] maps it to a
+//! file of the crate. Cargo is told to run the build script again when
+//! `build.rs` or any document it read changes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::builder::SchemaSetBuilder;
+use crate::error::{SchemaError, SchemaResult};
+use crate::parser::resolver::{
+    decode_xml_bytes, EmbeddedLoader, LocationRequest, SchemaLoader, SchemaResolver,
+};
+use crate::plan::emit::{byte_string, emit_tables, str_literal};
+use crate::plan::{self, BuildReport, PlanData};
+use crate::schema::model::XsdVersion;
+use crate::schema::SchemaSet;
+
+/// The settings of one generated module.
+///
+/// Every setter returns the configuration, so that a build script can chain
+/// them and end with [`process`](Self::process).
+#[derive(Clone, Debug)]
+pub struct Configuration {
+    schemas: Vec<PathBuf>,
+    module: Option<String>,
+    roots: Vec<(String, String)>,
+    version: XsdVersion,
+    maps: Vec<(String, PathBuf)>,
+    emit_report: bool,
+}
+
+impl Default for Configuration {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What one run of the generator produced.
+pub(crate) struct Generated {
+    /// The module's source.
+    pub(crate) source: String,
+    /// The report (`emit_report`).
+    pub(crate) report: String,
+    /// The files the build depends on: every schema document read, and the
+    /// directories of local documents that could not be read.
+    pub(crate) watch: Vec<PathBuf>,
+    /// Warnings for the build's output.
+    pub(crate) warnings: Vec<String>,
+    /// The number of uncovered types, declarations and checks.
+    pub(crate) uncovered: usize,
+}
+
+impl Configuration {
+    /// A configuration with no schema yet, for XSD 1.0, covering every
+    /// global element.
+    pub fn new() -> Self {
+        Configuration {
+            schemas: Vec::new(),
+            module: None,
+            roots: Vec::new(),
+            version: XsdVersion::V1_0,
+            maps: Vec::new(),
+            emit_report: false,
+        }
+    }
+
+    /// A schema document to compile, relative to the crate root (the
+    /// directory of `Cargo.toml`). Several documents are compiled into one
+    /// schema set; the documents they include and import are read too.
+    pub fn schema(&mut self, path: impl AsRef<Path>) -> &mut Self {
+        self.schemas.push(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// The module's name: the generator writes `$OUT_DIR/<name>.rs`, and
+    /// `include_validator!(<name>)` declares it. A Rust identifier (ASCII
+    /// letters, digits and `_`, not a keyword).
+    pub fn module(&mut self, name: impl Into<String>) -> &mut Self {
+        self.module = Some(name.into());
+        self
+    }
+
+    /// Limit the tables to documents whose root is this global element
+    /// (`namespace` is `""` for no namespace); may be given several times.
+    /// Without it, every global element is a possible root. A document with
+    /// another root is left to the dynamic validator.
+    pub fn root(&mut self, namespace: &str, local: &str) -> &mut Self {
+        self.roots.push((namespace.to_string(), local.to_string()));
+        self
+    }
+
+    /// The XSD version the schema is compiled as (default 1.0). XSD 1.1
+    /// needs the `xsd11` feature on this build dependency, and the module
+    /// needs it on the dependency that includes it.
+    pub fn xsd_version(&mut self, version: XsdVersion) -> &mut Self {
+        self.version = version;
+        self
+    }
+
+    /// Read the document at `from` (a location as a schema document writes
+    /// it, such as an `http:` URL) from the file `to`, relative to the crate
+    /// root. The document is embedded under `from`.
+    pub fn map_location(&mut self, from: &str, to: impl AsRef<Path>) -> &mut Self {
+        self.maps
+            .push((from.to_string(), to.as_ref().to_path_buf()));
+        self
+    }
+
+    /// Also write `$OUT_DIR/<module>.report`: the types, declarations and
+    /// value checks the tables do not cover, and why (a document that needs
+    /// one of them is left to the dynamic validator), and the pattern facets
+    /// without a table. The build prints a warning naming the file.
+    pub fn emit_report(&mut self, on: bool) -> &mut Self {
+        self.emit_report = on;
+        self
+    }
+
+    /// Compile the schema and write the module, from a build script (it
+    /// reads `CARGO_MANIFEST_DIR` and `OUT_DIR`). A schema that does not
+    /// compile, a remote location that is not mapped, or a root that is no
+    /// global element fails with a message that says which.
+    pub fn process(&self) -> Result<(), Box<dyn Error>> {
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .ok_or("xsd-schema codegen: CARGO_MANIFEST_DIR is not set (run from a build script)")?;
+        let out_dir = std::env::var_os("OUT_DIR")
+            .map(PathBuf::from)
+            .ok_or("xsd-schema codegen: OUT_DIR is not set (run from a build script)")?;
+        let module = self.module_name()?;
+        // One module per name and build script: a second would overwrite
+        // the first.
+        if !lock(&WRITTEN).insert(module.to_string()) {
+            return Err(format!(
+                "xsd-schema codegen: the module {module} is generated twice by this build script"
+            )
+            .into());
+        }
+        let generated = self.generate(&manifest)?;
+
+        if manifest.join("build.rs").is_file() {
+            println!("cargo:rerun-if-changed=build.rs");
+        }
+        // A directive is one line: a path with a line break in it (from a
+        // schema location) is not watched, but named in a warning.
+        let mut warnings = generated.warnings.clone();
+        for path in &generated.watch {
+            let text = path.display().to_string();
+            if text.chars().any(char::is_control) {
+                warnings.push(format!("not watched for changes: {}", one_line(&text)));
+            } else {
+                println!("cargo:rerun-if-changed={text}");
+            }
+        }
+        for warning in &warnings {
+            println!(
+                "cargo:warning=xsd-schema codegen ({module}): {}",
+                one_line(warning)
+            );
+        }
+
+        let target = out_dir.join(format!("{module}.rs"));
+        // Written only when it changes, so its time stays that of the
+        // tables it holds.
+        if std::fs::read(&target).ok().as_deref() != Some(generated.source.as_bytes()) {
+            std::fs::write(&target, &generated.source)
+                .map_err(|e| format!("xsd-schema codegen: writing {}: {e}", target.display()))?;
+        }
+        if self.emit_report {
+            let report = out_dir.join(format!("{module}.report"));
+            std::fs::write(&report, &generated.report)
+                .map_err(|e| format!("xsd-schema codegen: writing {}: {e}", report.display()))?;
+            println!(
+                "cargo:warning=xsd-schema codegen ({module}): {} uncovered; report in {}",
+                generated.uncovered,
+                one_line(&report.display().to_string())
+            );
+        }
+        Ok(())
+    }
+
+    /// The module name, checked.
+    fn module_name(&self) -> Result<&str, String> {
+        let Some(name) = self.module.as_deref() else {
+            return Err("xsd-schema codegen: no module name (`Configuration::module`)".into());
+        };
+        let ident = name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
+        if name.is_empty() || name == "_" || !ident || KEYWORDS.contains(&name) {
+            return Err(format!(
+                "xsd-schema codegen: the module name {name:?} is not a Rust identifier \
+                 (ASCII letters, digits and `_`, not a keyword)"
+            ));
+        }
+        Ok(name)
+    }
+
+    /// Compile, build and write the module's source, with the crate root at
+    /// `manifest`.
+    pub(crate) fn generate(&self, manifest: &Path) -> Result<Generated, String> {
+        let module = self.module_name()?;
+        if self.schemas.is_empty() {
+            return Err("xsd-schema codegen: no schema (`Configuration::schema`)".into());
+        }
+        if self.version == XsdVersion::V1_1 && !cfg!(feature = "xsd11") {
+            return Err(
+                "xsd-schema codegen: XSD 1.1 needs the `xsd11` feature of the xsd-schema build \
+                 dependency (the generator), in `[build-dependencies]`"
+                    .into(),
+            );
+        }
+        let root = std::fs::canonicalize(manifest).map_err(|e| {
+            format!(
+                "xsd-schema codegen: the crate root {}: {e}",
+                manifest.display()
+            )
+        })?;
+
+        let (set, read, maps_used) = self.compile(&root)?;
+        let mut warnings = Vec::new();
+        for (from, _) in &self.maps {
+            if !maps_used.contains(from) {
+                warnings.push(format!("map_location({from:?}): no document names it"));
+            }
+        }
+
+        // Every directive that read nothing: a remote location is an error
+        // (a build script does not fetch), a local one a warning.
+        let mut remote = BTreeSet::new();
+        let mut watch_dirs = BTreeSet::new();
+        for f in set.directive_failures() {
+            let location = f
+                .resolved_location()
+                .or(f.schema_location())
+                .unwrap_or_default()
+                .to_string();
+            if is_remote(&location) {
+                remote.insert(location);
+            } else {
+                warnings.push(format!("could not read {location}: {}", f.error()));
+                // Watched by its directory, so that the file appearing runs
+                // the build again (a missing file would run it every time).
+                if let Some(dir) = Path::new(&location).parent().filter(|d| d.is_dir()) {
+                    watch_dirs.insert(dir.to_path_buf());
+                }
+            }
+        }
+        for location in &read.refused {
+            remote.insert(location.clone());
+        }
+        if !remote.is_empty() {
+            let list: Vec<&str> = remote.iter().map(String::as_str).collect();
+            return Err(format!(
+                "xsd-schema codegen: a build script does not fetch schemas; map these locations \
+                 to files of the crate with `Configuration::map_location`: {}",
+                list.join(", ")
+            ));
+        }
+
+        let (data, report) = plan::build_roots(&set, &self.roots)
+            .map_err(|e| format!("xsd-schema codegen: `Configuration::root`: {e}"))?;
+
+        // The documents, keyed as the module embeds them.
+        let mapped: BTreeMap<String, String> = self.mapped_targets(&root, &maps_used);
+        let mut documents: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut watch: BTreeSet<PathBuf> = watch_dirs;
+        let mut identities = BTreeSet::new();
+        for (location, bytes) in &read.documents {
+            identities.insert(crate::parser::resolver::canonicalize_file_location(
+                location.clone(),
+            ));
+            let key = if location.starts_with("embedded://") {
+                location.clone()
+            } else {
+                let path = crate::parser::uri::file_uri_to_path(location)
+                    .unwrap_or_else(|| PathBuf::from(location));
+                let canonical = canonical_or_joined(&path);
+                watch.insert(PathBuf::from(&canonical));
+                match mapped.get(&canonical) {
+                    Some(from) => from.clone(),
+                    None => relative_key(Path::new(&canonical), &root),
+                }
+            };
+            documents.push((key, bytes.clone()));
+        }
+        documents.sort();
+        // Every document of the set is one that was read (and so embedded).
+        for location in set.loaded_schema_locations() {
+            if !identities.contains(location) {
+                return Err(format!(
+                    "xsd-schema codegen: internal: {location} is in the set but was not read"
+                ));
+            }
+        }
+
+        let source = self.module_source(&data, &documents);
+        let report_text = report_text(module, &report, &documents);
+        Ok(Generated {
+            source,
+            report: report_text,
+            watch: watch.into_iter().collect(),
+            warnings,
+            uncovered: report.uncovered.len(),
+        })
+    }
+
+    /// The absolute target of each used mapping, to the first `from` (in
+    /// order) that names it.
+    fn mapped_targets(&self, root: &Path, used: &BTreeSet<String>) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut froms: Vec<&(String, PathBuf)> =
+            self.maps.iter().filter(|(f, _)| used.contains(f)).collect();
+        froms.sort();
+        for (from, to) in froms {
+            let target = canonical_or_joined(&root.join(to));
+            out.entry(target)
+                .or_insert_with(|| crate::parser::uri::normalize(from));
+        }
+        out
+    }
+
+    /// Compile the schema set, reading through the recording loader.
+    fn compile(&self, root: &Path) -> Result<(SchemaSet, Recorded, BTreeSet<String>), String> {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let loader = RecordingLoader {
+            recorded: Arc::clone(&recorded),
+        };
+        let mut resolver = SchemaResolver::with_loader(Box::new(loader));
+        resolver.catalog_mut().add_xml_catalog();
+        let maps: Vec<(String, String, String)> = self
+            .maps
+            .iter()
+            .map(|(from, to)| {
+                (
+                    from.clone(),
+                    crate::parser::uri::normalize(from),
+                    canonical_or_joined(&root.join(to)),
+                )
+            })
+            .collect();
+        let used = Arc::new(Mutex::new(BTreeSet::new()));
+        let used_in = Arc::clone(&used);
+        resolver.set_location_rewriter(
+            move |request: &LocationRequest<'_>, _: &SchemaResolver| -> Option<String> {
+                let normalized = crate::parser::uri::scheme(request.location)
+                    .map(|_| crate::parser::uri::normalize(request.location));
+                let (from, _, to) = maps.iter().find(|(from, norm, _)| {
+                    request.location == from || normalized.as_deref() == Some(norm.as_str())
+                })?;
+                lock(&used_in).insert(from.clone());
+                Some(to.clone())
+            },
+        );
+        let mut builder = SchemaSetBuilder::with_resolver(resolver, self.version);
+        for schema in &self.schemas {
+            let path = canonical_or_joined(&root.join(schema));
+            builder
+                .try_add(&path)
+                .map_err(|e| format!("xsd-schema codegen: {}: {e}", schema.display()))?;
+        }
+        let compiled = builder
+            .compile()
+            .map_err(|e| format!("xsd-schema codegen: the schema does not compile: {e}"))?;
+        let set = compiled.into_schema_set();
+        let read = std::mem::take(&mut *lock(&recorded));
+        let used = std::mem::take(&mut *lock(&used));
+        Ok((set, read, used))
+    }
+
+    /// The generated module's text.
+    fn module_source(&self, data: &PlanData, documents: &[(String, Vec<u8>)]) -> String {
+        let mut h = Fnv::new();
+        for (key, bytes) in documents {
+            h.eat(key.as_bytes());
+            h.eat(&[0]);
+            h.eat(&(bytes.len() as u64).to_le_bytes());
+            h.eat(bytes);
+        }
+        let version = match self.version {
+            XsdVersion::V1_0 => crate::plan::abi::XSD10,
+            XsdVersion::V1_1 => crate::plan::abi::XSD11,
+        };
+        let xsd11 = if cfg!(feature = "xsd11") { "on" } else { "off" };
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "// auto-generated: \"xsd-schema {}\" (validation tables; do not edit)",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = writeln!(out, "// schemas: {:016x}", h.finish());
+        let _ = writeln!(out, "// features: xsd11={xsd11};{version}");
+        let _ = writeln!(
+            out,
+            "const _: () = __xsd_plan::abi_check({});",
+            str_literal(&format!("{}{version}", crate::plan::abi::ABI))
+        );
+        emit_tables(data, "__xsd_plan", &mut out);
+        out.push_str(
+            "#[doc(hidden)]\n#[allow(dead_code)]\npub static SCHEMAS: &[(&str, &[u8])] = &[\n",
+        );
+        for (key, bytes) in documents {
+            let _ = writeln!(out, "    ({}, {}),", str_literal(key), byte_string(bytes));
+        }
+        out.push_str("];\n");
+        out
+    }
+}
+
+/// Rust's keywords, strict and reserved: no module name.
+const KEYWORDS: [&str; 52] = [
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen",
+];
+
+/// The report text.
+fn report_text(module: &str, report: &BuildReport, documents: &[(String, Vec<u8>)]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "xsd-schema codegen report: module {module}");
+    let _ = writeln!(out, "\nschema documents ({}):", documents.len());
+    for (key, bytes) in documents {
+        let _ = writeln!(out, "  {key} ({} bytes)", bytes.len());
+    }
+    let _ = writeln!(
+        out,
+        "\nnot covered ({}): a document that needs one of these is left to the dynamic validator",
+        report.uncovered.len()
+    );
+    for line in &report.uncovered {
+        let _ = writeln!(out, "  {line}");
+    }
+    let _ = writeln!(
+        out,
+        "\npattern facets: {} with a table, {} without:",
+        report.patterns_built,
+        report.patterns_refused.len()
+    );
+    for line in &report.patterns_refused {
+        let _ = writeln!(out, "  {line}");
+    }
+    out
+}
+
+/// A 64-bit FNV-1a hash: stable, not for security.
+pub(crate) struct Fnv(u64);
+
+impl Fnv {
+    pub(crate) fn new() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+
+    pub(crate) fn eat(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Whether a location names a remote document (a scheme other than `file:`
+/// and `embedded:`).
+fn is_remote(location: &str) -> bool {
+    match crate::parser::uri::scheme(location) {
+        None => false,
+        Some(s) => {
+            !(s.eq_ignore_ascii_case("file") || s.eq_ignore_ascii_case("embedded"))
+                // A drive letter is no scheme.
+                && s.len() > 1
+        }
+    }
+}
+
+/// A path in its canonical form when it exists, else as given.
+fn canonical_or_joined(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The key of a local document: its path relative to the crate root, with
+/// `/` between the parts (`..` for a document outside the root).
+fn relative_key(path: &Path, root: &Path) -> String {
+    let parts = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    };
+    let (p, r) = (parts(path), parts(root));
+    let common = p.iter().zip(&r).take_while(|(a, b)| a == b).count();
+    let mut out: Vec<String> = std::iter::repeat_n("..".to_string(), r.len() - common).collect();
+    out.extend(p[common..].iter().cloned());
+    out.join("/")
+}
+
+/// The modules this process (a build script) generated.
+static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// `text` on one line: every control character (a line break would end a
+/// Cargo directive and start another) as a space.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What the loader read.
+#[derive(Debug, Default)]
+struct Recorded {
+    /// Each document read, by the location it was read from: its bytes as
+    /// they are in the file.
+    documents: BTreeMap<String, Vec<u8>>,
+    /// Remote locations asked for.
+    refused: BTreeSet<String>,
+}
+
+/// The generator's loader: local files and the crate's embedded documents
+/// only, each recorded with its bytes.
+#[derive(Debug)]
+struct RecordingLoader {
+    recorded: Arc<Mutex<Recorded>>,
+}
+
+impl SchemaLoader for RecordingLoader {
+    fn load(&self, location: &str) -> SchemaResult<String> {
+        if location.starts_with("embedded://") {
+            let text = EmbeddedLoader::new().load(location)?;
+            lock(&self.recorded)
+                .documents
+                .insert(location.to_string(), text.clone().into_bytes());
+            return Ok(text);
+        }
+        if is_remote(location) && crate::parser::uri::file_uri_to_path(location).is_none() {
+            lock(&self.recorded).refused.insert(location.to_string());
+            return Err(SchemaError::resolution(format!(
+                "a build script does not fetch {location}: map it to a file with \
+                 `Configuration::map_location`"
+            )));
+        }
+        let path = crate::parser::uri::file_uri_to_path(location)
+            .unwrap_or_else(|| PathBuf::from(location));
+        let bytes = std::fs::read(&path).map_err(|e| {
+            SchemaError::resolution(format!("Failed to read file '{location}': {e}"))
+        })?;
+        let text = decode_xml_bytes(bytes.clone())?;
+        lock(&self.recorded)
+            .documents
+            .insert(location.to_string(), bytes);
+        Ok(text)
+    }
+
+    fn can_load(&self, _location: &str) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;

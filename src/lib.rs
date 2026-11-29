@@ -214,6 +214,11 @@ pub mod validation;
 #[doc(hidden)]
 pub mod plan;
 
+// Generated validation modules: the generator (`codegen`, in a build
+// script) and the support a generated module reads (`plan`).
+#[cfg(feature = "codegen")]
+pub mod codegen;
+
 /// What a generated validation module refers to. Not a public API: its
 /// contents follow the crate version, and a generated module checks that it
 /// was written by the same build ([`plan::abi::abi_check`]).

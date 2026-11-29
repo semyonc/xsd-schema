@@ -1,0 +1,364 @@
+//! Tests of the generator: what it reads, what it refuses, and that its
+//! output depends on nothing but the schema documents.
+
+use std::path::{Path, PathBuf};
+
+use super::*;
+
+/// A fresh directory under the system's temporary directory, removed on
+/// drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "xsd_codegen_{name}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        TempDir(dir)
+    }
+
+    fn write(&self, rel: &str, content: &[u8]) {
+        let path = self.0.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, content).expect("write");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const MAIN: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:o="urn:order" xmlns:c="urn:common" targetNamespace="urn:order"
+    elementFormDefault="qualified">
+  <xs:import namespace="urn:common" schemaLocation="../common/common.xsd"/>
+  <xs:import namespace="http://www.w3.org/XML/1998/namespace"/>
+  <xs:include schemaLocation="parts.xsd"/>
+  <xs:element name="order">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="id" type="c:Code"/>
+        <xs:element name="line" type="o:Line" maxOccurs="unbounded"/>
+      </xs:sequence>
+      <xs:attribute ref="xml:lang"/>
+    </xs:complexType>
+  </xs:element>
+  <xs:element name="note" type="xs:string"/>
+</xs:schema>"#;
+
+const PARTS: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    targetNamespace="urn:order" elementFormDefault="qualified">
+  <xs:complexType name="Line">
+    <xs:sequence>
+      <xs:element name="qty" type="xs:positiveInteger"/>
+      <xs:element name="text" type="xs:string" default="caf&#xE9; &quot;\&quot;"/>
+    </xs:sequence>
+  </xs:complexType>
+</xs:schema>"#;
+
+const COMMON: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    targetNamespace="urn:common">
+  <xs:simpleType name="Code">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="[A-Z]{2}\d{3}"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>"#;
+
+fn order_tree(name: &str) -> TempDir {
+    let dir = TempDir::new(name);
+    dir.write("schema/main/order.xsd", MAIN.as_bytes());
+    dir.write("schema/main/parts.xsd", PARTS.as_bytes());
+    dir.write("schema/common/common.xsd", COMMON.as_bytes());
+    dir
+}
+
+fn order_config() -> Configuration {
+    let mut c = Configuration::new();
+    c.schema("schema/main/order.xsd").module("order");
+    c
+}
+
+fn keys(source: &str) -> Vec<String> {
+    let start = source.find("pub static SCHEMAS").expect("SCHEMAS");
+    source[start..]
+        .lines()
+        .skip(1)
+        .take_while(|l| *l != "];")
+        .map(|l| {
+            let l = l.trim_start().strip_prefix("(\"").expect("key");
+            l[..l.find('"').expect("end")].to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn every_document_read_is_embedded_under_a_relative_key() {
+    let dir = order_tree("keys");
+    let g = order_config().generate(dir.path()).expect("generate");
+    assert_eq!(
+        keys(&g.source),
+        [
+            "embedded://xml.xsd",
+            "schema/common/common.xsd",
+            "schema/main/order.xsd",
+            "schema/main/parts.xsd",
+        ]
+    );
+    // The embedded bytes are the files'.
+    let common = byte_string(COMMON.as_bytes());
+    assert!(g.source.contains(&common));
+    // Watched: the three files, by their canonical paths.
+    let root = std::fs::canonicalize(dir.path()).expect("root");
+    let watched: Vec<PathBuf> = g.watch.clone();
+    assert_eq!(
+        watched,
+        [
+            root.join("schema/common/common.xsd"),
+            root.join("schema/main/order.xsd"),
+            root.join("schema/main/parts.xsd"),
+        ]
+    );
+    assert!(g.warnings.is_empty(), "{:?}", g.warnings);
+    assert!(g.source.starts_with(&format!(
+        "// auto-generated: \"xsd-schema {}\"",
+        env!("CARGO_PKG_VERSION")
+    )));
+}
+
+#[test]
+fn the_output_is_the_same_from_another_directory_and_names_no_path() {
+    let a = order_tree("same_a");
+    let b = order_tree("same_b");
+    let ga = order_config().generate(a.path()).expect("a");
+    let gb = order_config().generate(b.path()).expect("b");
+    let ga2 = order_config().generate(a.path()).expect("a again");
+    assert_eq!(ga.source, gb.source);
+    assert_eq!(ga.source, ga2.source);
+    for dir in [a.path(), b.path()] {
+        let canonical = std::fs::canonicalize(dir).expect("canonical");
+        for p in [dir.to_string_lossy(), canonical.to_string_lossy()] {
+            assert!(!ga.source.contains(p.as_ref()), "{p} in the output");
+        }
+    }
+    let tmp = std::env::temp_dir();
+    assert!(!ga.source.contains(tmp.to_string_lossy().as_ref()));
+}
+
+#[test]
+fn the_tables_are_the_plan_of_the_set_compiled_the_usual_way() {
+    let dir = order_tree("inprocess");
+    let g = order_config().generate(dir.path()).expect("generate");
+    let path = dir.path().join("schema/main/order.xsd");
+    let set = crate::SchemaSetBuilder::new()
+        .add("", &path.to_string_lossy())
+        .expect("add")
+        .compile()
+        .expect("compile")
+        .into_schema_set();
+    let (data, _) = plan::build(&set);
+    let mut tables = String::new();
+    emit_tables(&data, "__xsd_plan", &mut tables);
+    assert!(g.source.contains(&tables));
+}
+
+#[test]
+fn a_remote_location_is_refused_by_name_unless_mapped() {
+    let dir = TempDir::new("remote");
+    let main = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+      <xs:import namespace="http://www.w3.org/2000/09/xmldsig#"
+          schemaLocation="http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd"/>
+      <xs:element name="r" type="xs:string"/>
+    </xs:schema>"#;
+    let dsig = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        targetNamespace="http://www.w3.org/2000/09/xmldsig#">
+      <xs:element name="Signature" type="xs:string"/>
+    </xs:schema>"#;
+    dir.write("main.xsd", main.as_bytes());
+    dir.write("vendor/dsig.xsd", dsig.as_bytes());
+    let mut c = Configuration::new();
+    c.schema("main.xsd").module("m");
+    let err = c.generate(dir.path()).err().expect("refused");
+    assert!(
+        err.contains("http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd"),
+        "{err}"
+    );
+    assert!(err.contains("map_location"), "{err}");
+
+    c.map_location(
+        "http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd",
+        "vendor/dsig.xsd",
+    );
+    let g = c.generate(dir.path()).expect("mapped");
+    assert_eq!(
+        keys(&g.source),
+        [
+            "http://www.w3.org/TR/xmldsig-core/xmldsig-core-schema.xsd",
+            "main.xsd"
+        ]
+    );
+    let root = std::fs::canonicalize(dir.path()).expect("root");
+    assert!(g.watch.contains(&root.join("vendor/dsig.xsd")));
+
+    // A mapping no document uses is a warning.
+    c.map_location("http://example.com/unused.xsd", "vendor/none.xsd");
+    let g = c.generate(dir.path()).expect("mapped");
+    assert_eq!(g.warnings.len(), 1, "{:?}", g.warnings);
+}
+
+#[test]
+fn a_document_outside_the_crate_root_is_keyed_with_dot_dot() {
+    let dir = order_tree("outside");
+    let mut c = Configuration::new();
+    c.schema("../common/common.xsd").module("common");
+    let g = c
+        .generate(&dir.path().join("schema/main"))
+        .expect("generate");
+    assert_eq!(keys(&g.source), ["../common/common.xsd"]);
+}
+
+#[test]
+fn a_missing_local_import_is_a_warning_watched_by_its_directory() {
+    let dir = TempDir::new("missing");
+    let main = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:import namespace="urn:x" schemaLocation="lib/x.xsd"/>
+      <xs:element name="r" type="xs:string"/>
+    </xs:schema>"#;
+    dir.write("main.xsd", main.as_bytes());
+    dir.write("lib/readme.txt", b"");
+    let mut c = Configuration::new();
+    c.schema("main.xsd").module("m");
+    let g = c.generate(dir.path()).expect("generate");
+    assert_eq!(g.warnings.len(), 1, "{:?}", g.warnings);
+    assert!(g.warnings[0].contains("x.xsd"), "{:?}", g.warnings);
+    let root = std::fs::canonicalize(dir.path()).expect("root");
+    assert!(g.watch.contains(&root.join("lib")), "{:?}", g.watch);
+}
+
+#[test]
+fn roots_limit_the_tables_and_must_be_global_elements() {
+    let dir = order_tree("roots");
+    let mut c = order_config();
+    let all = c.generate(dir.path()).expect("all");
+    c.root("urn:order", "order");
+    let one = c.generate(dir.path()).expect("one");
+    assert_ne!(all.source, one.source);
+    assert!(one.source.contains("static ROOTS: [Root; 1]"));
+    assert!(all.source.contains("static ROOTS: [Root; 2]"));
+    c.root("urn:order", "missing");
+    let err = c.generate(dir.path()).err().expect("refused");
+    assert!(err.contains("{urn:order}missing"), "{err}");
+}
+
+#[test]
+fn module_names_are_identifiers() {
+    let dir = order_tree("names");
+    for bad in ["", "_", "type", "9x", "a-b", "a.b", "r#x", "é"] {
+        let mut c = Configuration::new();
+        c.schema("schema/main/order.xsd").module(bad);
+        assert!(c.generate(dir.path()).is_err(), "{bad:?}");
+    }
+    for good in ["invoice", "_x", "Order2", "a_b"] {
+        let mut c = Configuration::new();
+        c.schema("schema/main/order.xsd").module(good);
+        assert!(c.generate(dir.path()).is_ok(), "{good:?}");
+    }
+    let mut c = Configuration::new();
+    c.schema("schema/main/order.xsd");
+    assert!(c.generate(dir.path()).is_err());
+    assert!(Configuration::new()
+        .module("m")
+        .generate(dir.path())
+        .is_err());
+}
+
+#[test]
+fn a_schema_that_does_not_compile_fails_with_the_error() {
+    let dir = TempDir::new("broken");
+    dir.write(
+        "bad.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="r" type="xs:string"><xs:bogus/></xs:element>
+        </xs:schema>"#,
+    );
+    let mut c = Configuration::new();
+    c.schema("bad.xsd").module("m");
+    let err = c.generate(dir.path()).err().expect("error");
+    assert!(err.contains("does not compile"), "{err}");
+    let mut c = Configuration::new();
+    c.schema("absent.xsd").module("m");
+    assert!(c.generate(dir.path()).is_err());
+}
+
+#[test]
+fn xsd11_tables_need_the_feature_on_the_generator() {
+    let dir = order_tree("v11");
+    let mut c = order_config();
+    c.xsd_version(XsdVersion::V1_1);
+    let out = c.generate(dir.path());
+    if cfg!(feature = "xsd11") {
+        let g = out.expect("1.1");
+        assert!(g.source.contains(" XSD 1.1\");"));
+    } else {
+        assert!(out.err().expect("refused").contains("xsd11"));
+    }
+}
+
+#[test]
+fn raw_bytes_of_a_utf16_document_are_embedded() {
+    let dir = TempDir::new("utf16");
+    let text = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r" type="xs:string" fixed="ĀāĂ é"/>
+    </xs:schema>"#;
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in text.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    dir.write("u.xsd", &bytes);
+    let mut c = Configuration::new();
+    c.schema("u.xsd").module("m");
+    let g = c.generate(dir.path()).expect("generate");
+    assert!(g.source.contains(&byte_string(&bytes)));
+}
+
+#[test]
+fn a_directive_stays_one_line() {
+    assert_eq!(
+        one_line("a\ncargo:rustc-env=X=1\r\tb"),
+        "a cargo:rustc-env=X=1  b"
+    );
+    assert_eq!(one_line("plain é"), "plain é");
+}
+
+#[test]
+fn a_location_with_a_line_break_is_only_a_warning_line() {
+    // An import whose location holds a line break (a character reference
+    // in the attribute) and names no file: a warning, which the build
+    // prints on one line.
+    let dir = TempDir::new("linebreak");
+    let main = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:import namespace="urn:x" schemaLocation="x&#10;cargo:rustc-env=INJECTED=1"/>
+      <xs:element name="r" type="xs:string"/>
+    </xs:schema>"#;
+    dir.write("main.xsd", main.as_bytes());
+    let mut c = Configuration::new();
+    c.schema("main.xsd").module("m");
+    let g = c.generate(dir.path()).expect("generate");
+    assert!(
+        g.warnings.iter().any(|w| w.contains('\n')),
+        "{:?}",
+        g.warnings
+    );
+    assert!(g.warnings.iter().all(|w| !one_line(w).contains('\n')));
+}
