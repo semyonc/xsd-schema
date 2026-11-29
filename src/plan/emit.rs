@@ -422,7 +422,7 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
     // The plan as slices of the statics, every field by name.
     let _ = writeln!(
         out,
-        "#[doc(hidden)]\n#[allow(dead_code)]\npub static PLAN: PlanRef<'static> = PlanRef {{"
+        "#[doc(hidden)]\n#[allow(dead_code, unreachable_pub)]\npub static PLAN: PlanRef<'static> = PlanRef {{"
     );
     for field in [
         "namespaces",

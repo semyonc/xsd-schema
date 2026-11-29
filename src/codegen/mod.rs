@@ -775,7 +775,7 @@ impl Configuration {
         );
         emit_tables(data, "__xsd_plan", &mut out);
         out.push_str(
-            "#[doc(hidden)]\n#[allow(dead_code)]\npub static SCHEMAS: &[(&str, &[u8])] = &[\n",
+            "#[doc(hidden)]\n#[allow(dead_code, unreachable_pub)]\npub static SCHEMAS: &[(&str, &[u8])] = &[\n",
         );
         for (key, bytes) in documents {
             let _ = writeln!(out, "    ({}, {}),", str_literal(key), byte_string(bytes));
@@ -814,47 +814,61 @@ impl Configuration {
 
 /// The module's functions and what they read, after the tables and the
 /// documents. Thin wrappers: everything they do is the crate's code, so that
-/// a fix there reaches a module without generating it again. Paths start at
-/// `::std` (the edition 2015 reads `::std` at the crate root, where the
-/// prelude puts it) or at the module's `__xsd_plan`.
+/// a fix there reaches a module without generating it again. Every path
+/// starts at `::std` (the edition 2015 reads `::std` at the crate root, where
+/// the prelude puts it) or at the module's `__xsd_plan`, so that a crate
+/// without the implicit prelude can include a module too.
 const MODULE_ITEMS: &str = r#"// Every thread reads the tables at once.
 const _: () = __xsd_plan::assert_sync(&PLAN);
 #[doc(hidden)]
-#[allow(dead_code)]
+#[allow(dead_code, unreachable_pub)]
 pub static MODULE: __xsd_plan::Module =
     __xsd_plan::Module::new(&PLAN, SCHEMAS, &[@ENTRIES@], &[@LINKS@], @XSD11@);
 ::std::thread_local! {
     static FALLBACK: __xsd_plan::Fallback = const { __xsd_plan::Fallback::new() };
 }
-/// Checks `input` against this module's tables alone: `Verdict::Valid`
-/// only for a document the dynamic validator accepts, `Verdict::Unknown`
-/// for every other (it means "ask the dynamic validator", not "invalid").
-/// Touches no `SchemaSet`. `scratch` holds buffers for the next call: keep
-/// one per thread or task (any module's will do).
-#[allow(dead_code)]
+/// Checks `input` against this module's tables alone.
+///
+/// `Verdict::Valid` only for a document the dynamic validator accepts,
+/// `Verdict::Unknown` for every other: it means "ask the dynamic validator",
+/// not "invalid". Touches no `SchemaSet`. `scratch` holds buffers for the
+/// next call: keep one per thread or task (any module's will do).
+#[allow(dead_code, unreachable_pub)]
 #[inline]
 pub fn check(input: &[u8], scratch: &mut __xsd_plan::Scratch) -> __xsd_plan::Verdict {
     __xsd_plan::check(PLAN, input, scratch)
 }
-/// Validates `input`: `check`, and for a document it does not answer
-/// `Valid`, the dynamic validator over this thread's `SchemaSet`, compiled
-/// from the embedded schema documents on its first use in the thread. `Ok`
-/// exactly when the dynamic validator accepts the document; otherwise its
-/// errors, or why it could not run. The verdict is validity as the module's
-/// XSD version defines it: the validator's default flags, and for XSD 1.1
-/// also the evaluation of assertions. For other flags, build a validator over
-/// `with_schema_set`.
-#[allow(dead_code)]
+/// Validates `input`: `Ok` exactly when the dynamic validator accepts it.
+///
+/// Runs `check`, and for a document it does not answer `Valid`, the dynamic
+/// validator over this thread's `SchemaSet`, compiled from the embedded
+/// schema documents on its first use in the thread. The verdict is validity
+/// as the module's XSD version defines it: the validator's default flags,
+/// and for XSD 1.1 also the evaluation of assertions. For other flags, build
+/// a validator over `with_schema_set`.
+///
+/// # Errors
+///
+/// `ValidateError::Invalid` with the dynamic validator's errors for a
+/// document it refuses, `ValidateError::Drive` for one it could not read to
+/// the end (not well-formed XML), `ValidateError::Schema` when this build
+/// cannot compile the module's schema.
+#[allow(dead_code, unreachable_pub)]
 pub fn validate(input: &[u8]) -> ::std::result::Result<(), __xsd_plan::ValidateError> {
     __xsd_plan::validate(&FALLBACK, &MODULE, input)
 }
-/// Calls `f` with this thread's `SchemaSet` (the one `validate` falls back
-/// to), compiled from the embedded schema documents on its first use in
-/// the thread, for a caller that wants more than a verdict (typed values,
+/// Calls `f` with this thread's `SchemaSet`, the one `validate` falls back to.
+///
+/// The set is compiled from the embedded schema documents on its first use
+/// in the thread, for a caller that wants more than a verdict (typed values,
 /// other flags or limits).
-#[allow(dead_code)]
+///
+/// # Errors
+///
+/// `SchemaUnavailable` when this build cannot compile the module's schema.
+#[allow(dead_code, unreachable_pub)]
 pub fn with_schema_set<R>(
-    f: impl FnOnce(&__xsd_plan::SchemaSet) -> R,
+    f: impl ::std::ops::FnOnce(&__xsd_plan::SchemaSet) -> R,
 ) -> ::std::result::Result<R, __xsd_plan::SchemaUnavailable> {
     __xsd_plan::with_schema_set(&FALLBACK, &MODULE, f)
 }
