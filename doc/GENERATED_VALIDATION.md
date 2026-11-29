@@ -601,7 +601,10 @@ as `embedded://xml.xsd`.
 The generated file names no path of the machine that built it, unless a schema
 document writes one (an absolute `schemaLocation`, which the module keeps as
 written), and the same project gives the same file in any directory and on any
-host.
+host whose file system reads the schema's locations alike: a schema that
+relies on a file system that ignores case, on a symbolic link, or on `\` as a
+separator leads its directives elsewhere (or nowhere) where those do not
+hold.
 
 ## See also
 

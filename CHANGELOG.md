@@ -96,8 +96,8 @@ corpora give the same results.
   lends that set. A program that calls only `check` links neither the schema
   documents nor the dynamic validator. The tables are `static` and shared by
   every thread. The generated text is the same in any directory and on any
-  host, names no path of the build machine unless a schema document writes
-  one, compiles for any target, and Cargo runs the build script again when a
+  host whose file system reads the schema's locations alike, names no path of
+  the build machine unless a schema document writes one, compiles for any target, and Cargo runs the build script again when a
   document it read changes. A build script reads schemas from the file system
   only: a remote location fails the build unless
   `Configuration::map_location` maps it to a file of the crate. `codegen`

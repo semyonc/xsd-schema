@@ -938,6 +938,14 @@ fn first_difference_of_shapes(ours: &Shape, theirs: &Shape) -> String {
             return format!("the {kind} of {to} in {from} is in it {m} times, not {n}");
         }
     }
+    for ((from, to, kind), m) in &theirs.1 {
+        if !ours
+            .1
+            .contains_key(&(from.clone(), to.clone(), kind.clone()))
+        {
+            return format!("the {kind} of {to} in {from} is in it {m} times, not 0");
+        }
+    }
     "the directives differ".to_string()
 }
 

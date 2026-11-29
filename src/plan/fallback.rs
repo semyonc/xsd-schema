@@ -123,6 +123,10 @@ pub struct Documents {
 /// without the file system.
 const SCHEME: &str = "xsd-schema-module";
 
+/// Where a directive leads that read no document when the module was
+/// generated: no document is there either.
+const UNREAD: &str = "xsd-schema-module:unread";
+
 /// The run-time locations of keys.
 struct Locations {
     /// `_/` repeated: as many directories above every relative key as its
@@ -166,6 +170,12 @@ struct MemoryLoader {
 impl SchemaLoader for MemoryLoader {
     fn load(&self, location: &str) -> SchemaResult<String> {
         let Some((index, bytes)) = self.documents.get(location) else {
+            if location == UNREAD {
+                return Err(SchemaError::resolution(
+                    "no schema document: the generator read none for this directive either"
+                        .to_string(),
+                ));
+            }
             return Err(SchemaError::resolution(format!(
                 "{location} is not one of the schema documents the validation module embeds"
             )));
@@ -358,7 +368,7 @@ pub(crate) fn compile_set_keyed(
         .iter()
         .map(|(source, location, target)| {
             let to = if target.is_empty() {
-                format!("{SCHEME}:unread")
+                UNREAD.to_string()
             } else {
                 at.of(target)
             };
