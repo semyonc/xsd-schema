@@ -250,11 +250,13 @@ pub struct EndElementValues<'a> {
 /// How a text/CDATA event was dispatched into the runtime.
 #[derive(Debug, Clone, Copy)]
 pub enum TextKind {
-    /// `Event::Text` whose unescaped content is all whitespace —
-    /// forwarded to `runtime.validate_whitespace`.
+    /// `Event::Text` whose unescaped content is all XML white space (#x20,
+    /// #x9, #xD, #xA) — forwarded to `runtime.validate_whitespace`.
     Whitespace,
-    /// `Event::Text` with non-whitespace content —
-    /// forwarded to `runtime.validate_text`.
+    /// `Event::Text` with any other character — for example a no-break space,
+    /// or U+0085 or U+2028 in an XML 1.0 document or as a character reference
+    /// (a literal one in an XML 1.1 document has become #xA) — forwarded to
+    /// `runtime.validate_text`.
     Character,
     /// `Event::CData` — always forwarded to `runtime.validate_text`.
     CData,
@@ -910,8 +912,8 @@ fn drive_error<E>(e: WfError) -> DriveWithError<E> {
 
 /// Validate and forward an accumulated run of character data, then reset it.
 ///
-/// Whitespace-only runs go through the whitespace path, which element-only
-/// content models ignore; anything else is character content.
+/// Runs of XML white space only go through the whitespace path, which
+/// element-only content models ignore; anything else is character content.
 // Inlined into each instance of the loop (`drive_events` runs once per
 // source): with two callers LLVM would keep these out of line, which costs the
 // buffered path about 2 % of its instructions on many small elements.
@@ -929,7 +931,7 @@ where
         return Ok(());
     }
 
-    let kind = if pending.chars().all(|c| c.is_whitespace()) {
+    let kind = if crate::validation::is_xml_white_space(pending) {
         runtime.validate_whitespace(pending);
         TextKind::Whitespace
     } else {

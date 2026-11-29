@@ -314,7 +314,7 @@ fn line_ends_in_a_cdata_section_are_normalized() {
             true,
         ),
         // A line end in a CDATA section is white space in element-only content
-        // (controls: element-only content takes any Unicode white space here).
+        // (U+0085 only because XML 1.1 reads it as a line end).
         (
             "element-only: CR LF",
             element_only.clone(),

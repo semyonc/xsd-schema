@@ -4418,7 +4418,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         // Collect errors first to avoid borrow conflicts
         let mut pending_errors: Vec<(&'static str, String)> = Vec::new();
-        let has_non_ws = !text.trim().is_empty();
+        // XML white space, not Unicode's (cvc-complex-type clause 2.3).
+        let has_non_ws = !crate::validation::is_xml_white_space(text);
 
         if let Some(ev_state) = self.validation_stack.last_mut() {
             // 1. Check content type. Empty content takes no character at all,
@@ -4513,9 +4514,18 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     ///
     /// Whitespace is allowed in element-only content (it is insignificant), and
     /// refused under an empty {content type}, as by
-    /// [`validate_text`](Self::validate_text).
+    /// [`validate_text`](Self::validate_text). White space is XML's (#x20, #x9,
+    /// #xD, #xA): text with any other character, a no-break space or U+2028
+    /// among them, is validated as [`validate_text`](Self::validate_text)
+    /// validates it.
     pub fn validate_whitespace(&mut self, text: &str) {
         if self.operational_failure.is_some() {
+            return;
+        }
+        // Characters that are no XML white space (#x20, #x9, #xD, #xA) are
+        // character content, whichever method they arrive through.
+        if !crate::validation::is_xml_white_space(text) {
+            self.validate_text(text);
             return;
         }
         if !self.current_state.can_validate_text() {

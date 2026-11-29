@@ -348,6 +348,49 @@ fn test_white_space_in_empty_content_through_either_method() {
 }
 
 #[test]
+fn test_unicode_white_space_is_character_content_through_either_method() {
+    // cvc-complex-type clause 2.3: element-only content takes XML white space
+    // (#x20, #x9, #xD, #xA) only; a no-break space or U+2028 is character
+    // content, whichever method it arrives through.
+    let schema_set = load_schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="root">
+                <xs:complexType><xs:sequence><xs:element name="c" minOccurs="0"/></xs:sequence></xs:complexType>
+            </xs:element>
+        </xs:schema>"#,
+    );
+    let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+    let ns = empty_ns_context();
+    let run = |text: &str, as_text: bool| {
+        let mut v = validator.start_run(TestSink::new());
+        v.validate_element("root", "", None, None, &ns);
+        v.validate_end_of_attributes();
+        if as_text {
+            v.validate_text(text);
+        } else {
+            v.validate_whitespace(text);
+        }
+        v.validate_end_element();
+        v.end_validation().ok();
+        v.sink
+            .errors
+            .iter()
+            .map(|e| e.constraint.to_string())
+            .collect::<Vec<_>>()
+    };
+    for as_text in [true, false] {
+        for text in ["\u{A0}", " \u{2028}", "\u{85}", "\u{3000}"] {
+            assert_eq!(
+                run(text, as_text),
+                ["cvc-complex-type.2.3"],
+                "{text:?} {as_text}"
+            );
+        }
+        assert!(run(" \t\r\n", as_text).is_empty(), "{as_text}");
+    }
+}
+
+#[test]
 fn test_state_machine_attribute_before_element() {
     let schema_set = load_schema(
         r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">

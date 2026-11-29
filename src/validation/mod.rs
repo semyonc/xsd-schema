@@ -82,3 +82,18 @@ pub use runtime::ValidationRuntime;
 pub use validator::{
     CollectingValidationSink, ErrorOnlySink, SchemaValidator, ValidationSink, ValidationWarning,
 };
+
+/// Whether `text` holds nothing but XML white space: #x20, #x9, #xD and #xA
+/// (XML 1.0 and XML 1.1 production `S`), the white space element-only content
+/// takes (cvc-complex-type clause 2.3; Structures 1.1 §3.4.4.2 clause 1.3).
+/// Not `char::is_whitespace`, which also matches U+00A0, U+0085, U+2028,
+/// U+3000 and the other Unicode separators. The crate's readers normalize line
+/// ends in text and in CDATA sections before this test, so in an XML 1.1
+/// document a literal U+0085 or U+2028 has become #xA; one written as a
+/// character reference stays what it is, and so does a literal one in a tree
+/// roxmltree built (it reads every document as XML 1.0). The empty text counts
+/// as white space.
+pub(crate) fn is_xml_white_space(text: &str) -> bool {
+    text.bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+}

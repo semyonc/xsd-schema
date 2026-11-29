@@ -219,6 +219,26 @@ corpora give the same results.
   `ValidationRuntime::validate_text` now reports `cvc-complex-type.2.1` for
   white space under an empty content type, as `validate_whitespace` does; an
   empty CDATA section adds no character and is no error there.
+- Element-only content takes XML white space only (#x20, #x9, #xD, #xA).
+  Structures 1.1 §3.4.4.2 clause 1.3 allows no character information item
+  "other than those whose [character code] is defined as a white space in
+  [XML 1.1]", and XSD 1.0 cvc-complex-type clause 2.3 says the same with
+  [XML 1.0 (Second Edition)]. Any other white space of Unicode, for example a
+  no-break space, U+3000, U+2028 or U+0085, between child elements (as text,
+  as a character reference or in a CDATA section) makes the document invalid;
+  it was taken for white space, in every reader. In a nilled element such a
+  character is now refused as any other character is (cvc-elt clause 3.2.1);
+  the streaming readers and the typed document builder accepted it in a CDATA
+  section. Documents that were valid become invalid; every earlier release
+  has the defect. In an XML 1.1 document a literal U+0085 or U+2028 is a line
+  end and becomes #xA first (XML 1.1 §2.11), in text and in CDATA sections,
+  so it is still white space there; written as a character reference it is
+  not. The navigator over a roxmltree tree reads an XML 1.1 document as XML
+  1.0, so over it the literal ones are refused too (see
+  [Implementation Limits](doc/IMPLEMENTATION_LIMITS.md)).
+  `ValidationRuntime::validate_whitespace` now validates text that holds any
+  other character as `validate_text` does, and `TextKind::Whitespace` is
+  reported to a `ValidationEventHandler` for text of XML white space only.
 - A `fixed` value of a type whose values can be `xs:QName`s (also a union
   with such a member type, or a list of one) is compared with the instance by
   value, the literal read with the namespace bindings of its declaration

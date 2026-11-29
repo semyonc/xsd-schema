@@ -273,7 +273,7 @@ where
             let text = nav.value_ref();
             // Classify by content, exactly as the streaming driver does,
             // rather than trusting the node-type label.
-            if text.chars().all(|c| c.is_whitespace()) {
+            if crate::validation::is_xml_white_space(&text) {
                 runtime.validate_whitespace(&text);
             } else {
                 runtime.validate_text(&text);
