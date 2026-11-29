@@ -486,10 +486,13 @@ impl Configuration {
         // this same code.)
         let (other, other_key) =
             crate::plan::fallback::compile_set_keyed(&fallback).map_err(|e| {
+                let why = e
+                    .schema_error()
+                    .map_or_else(|| e.to_string(), |s| s.to_string());
                 format!(
-                "xsd-schema codegen: the schema documents, read from memory by their keys, do not \
-                 give this schema: {e}"
-            )
+                    "xsd-schema codegen: the schema documents, read from memory by their keys, do \
+                     not give this schema: {why}"
+                )
             })?;
         let ours = shape(set, |b| key_of_base.get(b).cloned().unwrap_or_default());
         let theirs = shape(&other, |b| other_key.get(b).cloned().unwrap_or_default());

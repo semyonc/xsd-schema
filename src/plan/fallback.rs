@@ -561,12 +561,14 @@ impl std::fmt::Display for ValidateError {
     }
 }
 
+/// Transparent: a `ValidateError` prints the error it holds and has that
+/// error's source, so a chain of sources names each cause once.
 impl std::error::Error for ValidateError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            ValidateError::Invalid(_) => None,
-            ValidateError::Drive(e) => Some(e),
-            ValidateError::Schema(e) => Some(e),
+            ValidateError::Invalid(e) => std::error::Error::source(e),
+            ValidateError::Drive(e) => std::error::Error::source(e),
+            ValidateError::Schema(e) => std::error::Error::source(e),
         }
     }
 }
@@ -658,24 +660,25 @@ impl SchemaUnavailable {
     }
 }
 
+/// The schema error is part of the message (it is also
+/// [`schema_error`](Self::schema_error)), not a source: a chain of sources
+/// names it once.
 impl std::fmt::Display for SchemaUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the validation module's schema does not compile in this build: ")?;
         match &*self.0 {
-            Unavailable::Schema(e) => e.fmt(f),
-            Unavailable::Documents(m) => f.write_str(m),
+            Unavailable::Schema(e) => write!(
+                f,
+                "the validation module's schema does not compile in this build: {e}"
+            ),
+            Unavailable::Documents(m) => write!(
+                f,
+                "the validation module's schema documents give another schema in this build: {m}"
+            ),
         }
     }
 }
 
-impl std::error::Error for SchemaUnavailable {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &*self.0 {
-            Unavailable::Schema(e) => Some(e),
-            Unavailable::Documents(_) => None,
-        }
-    }
-}
+impl std::error::Error for SchemaUnavailable {}
 
 #[cfg(all(test, feature = "plan-build"))]
 mod tests {
@@ -860,6 +863,15 @@ mod tests {
                         e.to_string().contains("does not compile in this build"),
                         "{e}"
                     );
+                    // A chain of sources names each cause once.
+                    let err = ValidateError::Schema(e.clone());
+                    let mut chain = vec![err.to_string()];
+                    let mut next = std::error::Error::source(&err);
+                    while let Some(s) = next {
+                        chain.push(s.to_string());
+                        next = s.source();
+                    }
+                    assert_eq!(chain.len(), 1, "{chain:?}");
                 }
                 other => panic!("{other:?}"),
             }
