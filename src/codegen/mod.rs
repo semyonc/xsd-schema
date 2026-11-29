@@ -143,7 +143,17 @@ impl Configuration {
     /// directory of `Cargo.toml`). Several documents are compiled into one
     /// schema set; the documents they include and import are read too. Each
     /// document is embedded under this path, or under the location the
-    /// documents name it by, resolved from here.
+    /// documents name it by, resolved from here: its key.
+    ///
+    /// A key is relative to the crate root, with `/` between its parts,
+    /// however the files are linked or placed; at run time the module's
+    /// fallback finds the documents by their keys alone. A document outside
+    /// the crate root is keyed with `..` from the crate root
+    /// (`../shared/common.xsd`), so its key spells the directories on the way
+    /// up, as far as the directory the crate root and the document share: a
+    /// crate outside the home directory whose schemas are inside it writes the
+    /// user's name into the module and the binary. Keep the schemas inside the
+    /// crate, or link them in, to avoid that.
     pub fn schema(&mut self, path: impl AsRef<Path>) -> &mut Self {
         self.schemas.push(path.as_ref().to_path_buf());
         self
