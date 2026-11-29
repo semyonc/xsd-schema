@@ -81,6 +81,13 @@ pub(crate) struct Generated {
     pub(crate) warnings: Vec<String>,
     /// The number of uncovered types, declarations and checks.
     pub(crate) uncovered: usize,
+    /// What the module's fallback compiles: its documents, entries,
+    /// absolute locations and version, as the module writes them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fallback: crate::plan::fallback::Documents,
+    /// The tables.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) plan: PlanData,
 }
 
 impl Configuration {
@@ -389,14 +396,37 @@ impl Configuration {
             }
         }
 
-        let source = self.module_source(&data, &documents);
+        let (entries, locations) = self.entries_and_locations(&set, &root, &keys)?;
+        let source = self.module_source(&data, &documents, &entries, &locations);
         let report_text = report_text(module, &report, &documents);
+        let fallback = crate::plan::fallback::Documents {
+            schemas: documents
+                .iter()
+                .map(|(k, b)| (k.clone(), std::borrow::Cow::Owned(b.clone())))
+                .collect(),
+            entries,
+            locations,
+            xsd11: self.version == XsdVersion::V1_1,
+        };
+        // The module's fallback compiles these documents from memory, by
+        // their keys: here first, in the build that compiled the schema, so
+        // that a module whose documents do not find each other that way is
+        // never written. (A build of the program with `xsd11` compiles them
+        // with this same code.)
+        crate::plan::fallback::compile_set(&fallback).map_err(|e| {
+            format!(
+                "xsd-schema codegen: internal: the embedded schema documents, read by their keys, \
+                 do not give the schema: {e}"
+            )
+        })?;
         Ok(Generated {
             source,
             report: report_text,
             watch: watch.into_iter().collect(),
             warnings,
             uncovered: report.uncovered.len(),
+            fallback,
+            plan: data,
         })
     }
 
@@ -463,6 +493,56 @@ impl Configuration {
         out
     }
 
+    /// What the module's fallback needs besides the documents: the keys of
+    /// the documents given to [`schema`](Self::schema), in order (the ones
+    /// it compiles), and every absolute location a directive writes (a path
+    /// or a `file:` URI, which name a file of this machine), each with the
+    /// key of the document it reached, sorted. Relative locations and other
+    /// URIs need no entry: a key resolves against another as the location
+    /// does.
+    fn entries_and_locations(
+        &self,
+        set: &SchemaSet,
+        root: &Path,
+        keys: &BTreeMap<String, String>,
+    ) -> Result<(Vec<String>, Locations), String> {
+        let mut entries = Vec::new();
+        for schema in &self.schemas {
+            let canonical = canonical_or_joined(&root.join(schema));
+            let key = keys.get(&canonical).ok_or_else(|| {
+                format!(
+                    "xsd-schema codegen: internal: {} has no key",
+                    schema.display()
+                )
+            })?;
+            entries.push(key.clone());
+        }
+        let mut locations = BTreeSet::new();
+        for e in &set.composition_edges {
+            // As `edge_key` reads it.
+            let written = e
+                .schema_location
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .replace('\\', "/");
+            let absolute = match crate::parser::uri::scheme(&written) {
+                Some(_) => crate::parser::uri::file_uri_to_path(&written).is_some(),
+                None => Path::new(&written).is_absolute(),
+            };
+            let Some(target) = e.target_doc.and_then(|t| set.documents.get(t as usize)) else {
+                continue;
+            };
+            if !absolute {
+                continue;
+            }
+            if let Some(key) = keys.get(&target.base_uri) {
+                locations.insert((e.schema_location.clone(), key.clone()));
+            }
+        }
+        Ok((entries, locations.into_iter().collect()))
+    }
+
     /// The absolute target of each used mapping, to the first `from` (in
     /// order) that names it.
     fn mapped_targets(&self, root: &Path, used: &BTreeSet<String>) -> BTreeMap<String, String> {
@@ -527,7 +607,13 @@ impl Configuration {
     }
 
     /// The generated module's text.
-    fn module_source(&self, data: &PlanData, documents: &[(String, Vec<u8>)]) -> String {
+    fn module_source(
+        &self,
+        data: &PlanData,
+        documents: &[(String, Vec<u8>)],
+        entries: &[String],
+        locations: &[(String, String)],
+    ) -> String {
         let mut h = Fnv::new();
         for (key, bytes) in documents {
             h.eat(key.as_bytes());
@@ -559,9 +645,78 @@ impl Configuration {
             let _ = writeln!(out, "    ({}, {}),", str_literal(key), byte_string(bytes));
         }
         out.push_str("];\n");
+        let entries: Vec<String> = entries.iter().map(|e| str_literal(e)).collect();
+        let locations: Vec<String> = locations
+            .iter()
+            .map(|(from, key)| format!("({}, {})", str_literal(from), str_literal(key)))
+            .collect();
+        let _ = write!(
+            out,
+            "{}",
+            MODULE_ITEMS
+                .replace("@ENTRIES@", &entries.join(", "))
+                .replace("@LOCATIONS@", &locations.join(", "))
+                .replace(
+                    "@XSD11@",
+                    if self.version == XsdVersion::V1_1 {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                )
+        );
         out
     }
 }
+
+/// Absolute locations as the documents write them, each with the key of the
+/// document it names.
+type Locations = Vec<(String, String)>;
+
+/// The module's functions and what they read, after the tables and the
+/// documents. Thin wrappers: everything they do is the crate's code, so that
+/// a fix there reaches a module without generating it again. Paths start at
+/// `::std` (the edition 2015 reads `::std` at the crate root, where the
+/// prelude puts it) or at the module's `__xsd_plan`.
+const MODULE_ITEMS: &str = r#"// Every thread reads the tables at once.
+const _: () = __xsd_plan::assert_sync(&PLAN);
+#[doc(hidden)]
+#[allow(dead_code)]
+pub static MODULE: __xsd_plan::Module =
+    __xsd_plan::Module::new(&PLAN, SCHEMAS, &[@ENTRIES@], &[@LOCATIONS@], @XSD11@);
+::std::thread_local! {
+    static FALLBACK: __xsd_plan::Fallback = const { __xsd_plan::Fallback::new() };
+}
+/// Checks `input` against this module's tables alone: `Verdict::Valid`
+/// only for a document the dynamic validator accepts, `Verdict::Unknown`
+/// for every other (it means "ask the dynamic validator", not "invalid").
+/// Touches no `SchemaSet`. `scratch` holds buffers for the next call: keep
+/// one per thread or task (any module's will do).
+#[allow(dead_code)]
+#[inline]
+pub fn check(input: &[u8], scratch: &mut __xsd_plan::Scratch) -> __xsd_plan::Verdict {
+    __xsd_plan::check(PLAN, input, scratch)
+}
+/// Validates `input`: `check`, and for a document it does not answer
+/// `Valid`, the dynamic validator over this thread's `SchemaSet`, compiled
+/// from the embedded schema documents on its first use in the thread. `Ok`
+/// exactly when the dynamic validator accepts the document; otherwise its
+/// errors, or why it could not run.
+#[allow(dead_code)]
+pub fn validate(input: &[u8]) -> ::std::result::Result<(), __xsd_plan::ValidateError> {
+    __xsd_plan::validate(&FALLBACK, &MODULE, input)
+}
+/// Calls `f` with this thread's `SchemaSet` (the one `validate` falls back
+/// to), compiled from the embedded schema documents on its first use in
+/// the thread, for a caller that wants more than a verdict (typed values,
+/// other flags or limits).
+#[allow(dead_code)]
+pub fn with_schema_set<R>(
+    f: impl FnOnce(&__xsd_plan::SchemaSet) -> R,
+) -> ::std::result::Result<R, __xsd_plan::SchemaUnavailable> {
+    __xsd_plan::with_schema_set(&FALLBACK, &MODULE, f)
+}
+"#;
 
 /// Rust's keywords, strict and reserved: no module name.
 const KEYWORDS: [&str; 52] = [

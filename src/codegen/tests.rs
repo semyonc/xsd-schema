@@ -102,10 +102,29 @@ fn keys(source: &str) -> Vec<String> {
         .collect()
 }
 
+/// The module's fallback, compiled from what the module embeds (and from
+/// nothing on disk), is the generator's set: its plan is the module's, table
+/// by table, and it read every embedded document.
+#[track_caller]
+fn the_fallback_is_the_generators_set(c: &Configuration, g: &Generated) {
+    let compiled =
+        crate::plan::fallback::Compiled::compile(&g.fallback).expect("the fallback compiles");
+    let (data, _) = plan::build_roots(compiled.schema_set(), &c.roots).expect("plan");
+    assert_eq!(
+        crate::plan::emit::first_difference(&data.as_ref(), &g.plan.as_ref()),
+        None
+    );
+    assert_eq!(
+        compiled.schema_set().loaded_schema_locations().count(),
+        g.fallback.schemas.len()
+    );
+}
+
 #[test]
 fn every_document_read_is_embedded_under_a_relative_key() {
     let dir = order_tree("keys");
-    let g = order_config().generate(dir.path()).expect("generate");
+    let c = order_config();
+    let g = c.generate(dir.path()).expect("generate");
     assert_eq!(
         keys(&g.source),
         [
@@ -134,6 +153,13 @@ fn every_document_read_is_embedded_under_a_relative_key() {
         "// auto-generated: \"xsd-schema {}\"",
         env!("CARGO_PKG_VERSION")
     )));
+    assert_eq!(g.fallback.entries, ["schema/main/order.xsd"]);
+    assert!(g.fallback.locations.is_empty());
+    // The fallback reads no file: the same set once the files are gone.
+    let gone = dir.path().to_path_buf();
+    drop(dir);
+    assert!(!gone.exists());
+    the_fallback_is_the_generators_set(&c, &g);
 }
 
 #[test]
@@ -226,6 +252,75 @@ fn a_document_outside_the_crate_root_is_keyed_with_dot_dot() {
         .generate(&dir.path().join("schema/main"))
         .expect("generate");
     assert_eq!(keys(&g.source), ["../common/common.xsd"]);
+    the_fallback_is_the_generators_set(&c, &g);
+}
+
+#[test]
+fn documents_outside_the_crate_root_find_each_other_in_the_fallback() {
+    // Keys with `..`, from the crate root and from each other, at two depths.
+    let dir = order_tree("outside_fallback");
+    std::fs::create_dir_all(dir.path().join("crate/inner")).expect("crate");
+    let mut c = Configuration::new();
+    c.schema("../../schema/main/order.xsd").module("order");
+    let g = c
+        .generate(&dir.path().join("crate/inner"))
+        .expect("generate");
+    assert_eq!(
+        keys(&g.source),
+        [
+            "../../schema/common/common.xsd",
+            "../../schema/main/order.xsd",
+            "../../schema/main/parts.xsd",
+            "embedded://xml.xsd",
+        ]
+    );
+    drop(dir);
+    the_fallback_is_the_generators_set(&c, &g);
+}
+
+#[test]
+fn an_absolute_location_in_a_document_is_found_by_its_key() {
+    let dir = TempDir::new("absolute");
+    let root = std::fs::canonicalize(dir.path()).expect("root");
+    dir.write(
+        "lib/t.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:simpleType name="T"><xs:restriction base="xs:string"/></xs:simpleType>
+        </xs:schema>"#,
+    );
+    dir.write(
+        "lib/u.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:simpleType name="U"><xs:restriction base="xs:int"/></xs:simpleType>
+        </xs:schema>"#,
+    );
+    let path = root.join("lib/t.xsd").to_string_lossy().into_owned();
+    let file_uri = format!("file://{}#x", root.join("lib/u.xsd").to_string_lossy());
+    dir.write(
+        "main.xsd",
+        format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:include schemaLocation="{path}"/>
+              <xs:include schemaLocation="{file_uri}"/>
+              <xs:element name="r"><xs:complexType><xs:sequence>
+                <xs:element name="t" type="T"/><xs:element name="u" type="U"/>
+              </xs:sequence></xs:complexType></xs:element>
+            </xs:schema>"#
+        )
+        .as_bytes(),
+    );
+    let mut c = Configuration::new();
+    c.schema("main.xsd").module("m");
+    let g = c.generate(dir.path()).expect("generate");
+    assert_eq!(keys(&g.source), ["lib/t.xsd", "lib/u.xsd", "main.xsd"]);
+    let mut expected = vec![
+        (path.clone(), "lib/t.xsd".to_string()),
+        (file_uri.clone(), "lib/u.xsd".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(g.fallback.locations, expected);
+    drop(dir);
+    the_fallback_is_the_generators_set(&c, &g);
 }
 
 #[test]
@@ -469,6 +564,7 @@ fn a_linked_schema_directory_keeps_the_path_the_documents_spell() {
         c.schema("main.xsd").module("m");
         let g = c.generate(&krate).expect("generate");
         assert_eq!(keys(&g.source), ["main.xsd", "schemas/common.xsd"]);
+        the_fallback_is_the_generators_set(&c, &g);
         sources.push(g.source);
     }
     assert_eq!(sources[0], sources[1]);
@@ -510,6 +606,8 @@ fn a_mapped_documents_relative_include_is_keyed_under_its_url() {
             "main.xsd"
         ]
     );
+    drop(dir);
+    the_fallback_is_the_generators_set(&c, &g);
 }
 
 #[test]

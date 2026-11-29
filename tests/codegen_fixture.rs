@@ -162,17 +162,18 @@ fn generated(dir: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 /// The fixture's own tests (emitted tables against the in-process plan,
-/// embedded documents, answers on documents and mutants) and clippy, in
-/// both feature configurations: the generator (`codegen`, so `xsd11`) with a
-/// dependency that has `plan` alone, and with one that has `plan` and
-/// `xsd11`. The build has the dependency as declared; the tests add
-/// `plan-build` for the plans they compare with.
+/// embedded documents, answers on documents and mutants; the module's
+/// functions against the dynamic validator, the tables read by many threads
+/// at once) and clippy, in both feature configurations: the generator
+/// (`codegen`, so `xsd11`) with a dependency that has `plan` alone, and with
+/// one that has `plan` and `xsd11`. The build has the dependency as
+/// declared; the tests add `plan-build` for the plans they compare with.
 #[test]
 #[ignore = "runs Cargo on the fixture (minutes)"]
 fn the_fixture_builds_from_clean_and_matches_the_in_process_plans() {
     let dir = work("t4");
     let fixture = fixture_copy(&dir, |m| m);
-    for features in [&[][..], &["--features", "xsd11"][..]] {
+    for (features, functions) in [(&[][..], 5), (&["--features", "xsd11"][..], 6)] {
         let mut args = vec!["build"];
         args.extend_from_slice(features);
         ok(cargo(&fixture, None, &args));
@@ -180,6 +181,8 @@ fn the_fixture_builds_from_clean_and_matches_the_in_process_plans() {
         args.extend_from_slice(features);
         let out = ok(cargo(&fixture, None, &args));
         assert!(out.contains("test result: ok. 6 passed"), "{out}");
+        let functions = format!("test result: ok. {functions} passed");
+        assert!(out.contains(&functions), "{out}");
         let mut args = vec!["clippy", "--all-targets"];
         args.extend_from_slice(features);
         args.extend_from_slice(&["--", "-D", "warnings"]);

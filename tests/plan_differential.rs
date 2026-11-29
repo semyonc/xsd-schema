@@ -285,7 +285,7 @@ fn mutations(ws: &Path, only: Option<&str>) -> bool {
             // Coverage by check kind: the value checks the document runs.
             let mut counting = Counting(HashMap::new());
             let mut scratch = plan::Scratch::new();
-            plan::check_with(data.as_ref(), &bytes, &mut scratch, &mut counting);
+            let _ = plan::check_with(data.as_ref(), &bytes, &mut scratch, &mut counting);
             let mut by: HashMap<String, usize> = HashMap::new();
             for (id, n) in counting.0 {
                 *by.entry(check_label(&data, id)).or_default() += n;

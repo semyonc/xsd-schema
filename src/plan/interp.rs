@@ -28,6 +28,7 @@ const XSI_NAMESPACE: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
 
 /// The answer of [`check`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "`Unknown` asks the dynamic validator"]
 pub enum Verdict {
     /// The dynamic validator accepts the document (with default flags and
     /// parse limits): no error, and the root is valid.

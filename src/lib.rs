@@ -227,11 +227,16 @@ pub mod codegen;
 #[doc(hidden)]
 pub mod __plan {
     pub use crate::plan::abi::abi_check;
+    pub use crate::plan::fallback::{
+        assert_sync, validate, with_schema_set, Fallback, Module, SchemaUnavailable, ValidateError,
+    };
     pub use crate::plan::model::{
         Alphabet, AttrUse, Bound, Bounds, CheckKind, CheckPlan, ChildPlan, Content, Lex, NameEntry,
         PatternStep, PatternTable, PlanRef, Root, Span, StatePlan, Transition, TypePlan,
         UniquePlan, Ws,
     };
+    pub use crate::plan::{check, Scratch, Verdict};
+    pub use crate::schema::SchemaSet;
 }
 
 /// Declares the validation module a build script generated for a schema:

@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod abi;
+pub mod fallback;
 mod interp;
 pub mod model;
 mod values;
@@ -39,6 +40,8 @@ pub use interp::{
     Verdict,
 };
 pub use model::{PlanData, PlanRef};
+
+pub use fallback::{Invalid, SchemaUnavailable, ValidateError};
 
 #[cfg(feature = "plan-build")]
 pub use builder::{build, build_roots, BuildReport};

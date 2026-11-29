@@ -7,15 +7,18 @@
 use std::path::Path;
 
 use xsd_schema::plan::emit::first_difference;
-use xsd_schema::plan::{self, PlanData, PlanRef, Verdict};
+use xsd_schema::plan::{self, PlanRef, Verdict};
 use xsd_schema::validation::{SchemaValidator, ValidationFlags};
-use xsd_schema::{LocationRequest, SchemaResolver, SchemaSet, SchemaSetBuilder};
 
 #[allow(dead_code)]
 #[path = "../modules.rs"]
 mod modules;
+#[allow(dead_code)]
+#[path = "../support.rs"]
+mod support;
 
-use modules::{Module, MODULES};
+use modules::MODULES;
+use support::{built, in_process, mutants, root};
 
 type Documents = &'static [(&'static str, &'static [u8])];
 
@@ -30,51 +33,6 @@ fn emitted(name: &str) -> Option<(PlanRef<'static>, Documents)> {
         "v11" => Some((fx::v11::PLAN, fx::v11::SCHEMAS)),
         _ => None,
     }
-}
-
-fn root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn built(m: &Module) -> bool {
-    !m.xsd11 || cfg!(feature = "v11-module")
-}
-
-/// The module's plan, built here the ordinary way: the default loaders, a
-/// location rewriter for the mapped locations.
-fn in_process(m: &Module) -> (SchemaSet, PlanData) {
-    let mut b = if m.xsd11 {
-        SchemaSetBuilder::xsd11()
-    } else {
-        SchemaSetBuilder::new()
-    };
-    let maps: Vec<(String, String)> = m
-        .maps
-        .iter()
-        .map(|(from, to)| (from.to_string(), path_string(&root().join(to))))
-        .collect();
-    b.set_location_rewriter(
-        move |r: &LocationRequest<'_>, _: &SchemaResolver| -> Option<String> {
-            maps.iter()
-                .find(|(from, _)| from == r.location)
-                .map(|(_, to)| to.clone())
-        },
-    );
-    for schema in m.schemas {
-        b.try_add(&path_string(&root().join(schema))).expect("add");
-    }
-    let set = b.compile().expect("compile").into_schema_set();
-    let roots: Vec<(String, String)> = m
-        .roots
-        .iter()
-        .map(|(ns, local)| (ns.to_string(), local.to_string()))
-        .collect();
-    let (data, _) = plan::build_roots(&set, &roots).expect("plan");
-    (set, data)
-}
-
-fn path_string(p: &Path) -> String {
-    p.to_string_lossy().into_owned()
 }
 
 #[test]
@@ -137,24 +95,6 @@ fn the_embedded_documents_are_the_files() {
         seen[usize::from(b)] = true;
     }
     assert!(seen.iter().all(|&s| s), "every byte value");
-}
-
-/// Small edits of a document: each character deleted, a digit or letter
-/// changed, a space inserted.
-fn mutants(doc: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, c) in doc.char_indices() {
-        let rest = &doc[i + c.len_utf8()..];
-        out.push(format!("{}{rest}", &doc[..i]));
-        out.push(format!("{} {}", &doc[..i], &doc[i..]));
-        if c.is_ascii_digit() {
-            out.push(format!("{}9{rest}", &doc[..i]));
-            out.push(format!("{}0{rest}", &doc[..i]));
-        } else if c.is_alphabetic() {
-            out.push(format!("{}Q{rest}", &doc[..i]));
-        }
-    }
-    out
 }
 
 #[test]
