@@ -111,16 +111,26 @@ mod t8;
 #[cfg(all(test, feature = "plan-build"))]
 mod tests;
 
-pub use interp::{check, Scratch, UnknownReason, Verdict};
+pub use interp::{Scratch, UnknownReason, Verdict};
 // The harness's value tiers and pattern checks.
 #[doc(hidden)]
 pub use interp::{check_with, in_alphabet, table_accepts, Shipped, ValueTier};
+
+// A plan built and run in a program (a load-time plan) is not part of the
+// public API in this release: these are support for the generator, for
+// generated modules and for this crate's tests, and may change. A program
+// limits a module to chosen roots with `codegen::Configuration::root`.
+#[cfg(feature = "plan-build")]
+#[doc(hidden)]
+pub use builder::{build, build_roots, BuildReport};
+#[doc(hidden)]
+pub use interp::check;
+#[doc(hidden)]
 pub use model::{PlanData, PlanRef};
 
-pub use fallback::{Invalid, SchemaUnavailable, ValidateError};
-
-#[cfg(feature = "plan-build")]
-pub use builder::{build, build_roots, BuildReport};
+// The harness's delegating value tier.
 #[cfg(feature = "plan-build")]
 #[doc(hidden)]
 pub use delegate::{dynamic_valid, Delegating};
+
+pub use fallback::{Invalid, SchemaUnavailable, ValidateError};

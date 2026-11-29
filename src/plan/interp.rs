@@ -26,7 +26,7 @@ use super::values::{check_value, is_xml_space, normalize};
 
 const XSI_NAMESPACE: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
 
-/// The answer of [`check`] and of a generated module's `check`.
+/// The answer of a generated module's `check`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use = "`Unknown` asks the dynamic validator"]
 pub enum Verdict {
@@ -186,8 +186,8 @@ impl<'a> Text<'a> {
     }
 }
 
-/// The buffers [`check`] works in, kept between calls: one per thread or
-/// task. A call starts from nothing (a document leaves no state behind), so
+/// The buffers a generated module's `check` works in, kept between calls:
+/// one per thread or task. A call starts from nothing (a document leaves no state behind), so
 /// one scratch serves every plan and module; only the buffers' capacity is
 /// kept, and the interpreter allocates nothing once they have grown for a
 /// document of a shape it has seen (the XML reader underneath still makes a

@@ -91,7 +91,8 @@ async = ["dep:futures"]
 # modules' fallback to the dynamic validator (no new dependency).
 plan = []
 # Validation plan builder and emitter: plans from a SchemaSet, as data or as
-# Rust source (implies `plan`); with or without `xsd11`.
+# Rust source (implies `plan`); with or without `xsd11`. Support for the
+# generator and this crate's tests, not a public API.
 plan-build = ["plan", "dep:regex-automata"]
 # The generator of validation modules, for a build script
 # (`codegen::Configuration`). It reads a schema as the `xsd11` build does, so

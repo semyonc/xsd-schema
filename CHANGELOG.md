@@ -105,9 +105,10 @@ corpora give the same results.
   `xsd11` only for an XSD 1.1 module, whose `validate` evaluates assertions;
   the build dependency and the dependency must be the same version of this
   crate, and a module written by another version does not compile, with a
-  message that says so. The plan builder alone is the feature `plan-build`
-  (`plan::build`, `plan::build_roots`), with or without `xsd11`. With none of
-  these features the crate is as it was.
+  message that says so. The feature `plan-build` is the generator's plan
+  builder without the generator, with or without `xsd11`, for this crate's
+  tests; a plan built while a program runs is not a public API in this
+  release. With none of these features the crate is as it was.
 - Readers for a document that is in memory as a whole, which read the bytes in
   place: each event borrows the input instead of being copied into a buffer
   first. `validation::drive_quick_xml_bytes` and

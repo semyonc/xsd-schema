@@ -379,9 +379,10 @@ pub struct Root {
 }
 
 /// A plan built in this process from a `SchemaSet` (`build`, `build_roots`,
-/// feature `plan-build`): the same tables a generated module holds, owned.
-/// [`check`](super::check) reads it through [`as_ref`](Self::as_ref). Its
-/// fields are the tables' layout, which follows the crate version.
+/// feature `plan-build`): the same tables a generated module holds, owned,
+/// read through [`as_ref`](Self::as_ref). Support for the generator and the
+/// tests, not a public API; its fields are the tables' layout, which follows
+/// the crate version.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlanData {
     /// Namespace URIs by id (id 0 is the empty URI: no namespace).
