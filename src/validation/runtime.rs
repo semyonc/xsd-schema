@@ -4400,7 +4400,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// 1.1: "E has no character or element information item \[children\]"),
     /// as in [`validate_whitespace`](Self::validate_whitespace): the
     /// content-type check does not depend on which of the two methods the
-    /// characters arrive through.
+    /// characters arrive through. A nilled element (`xsi:nil="true"`) takes no
+    /// character whatever its content type (XSD 1.0 cvc-elt clause 3.2.1;
+    /// Structures 1.1 §3.3.4.3 clause 3.2.3.1): any text that is not empty is
+    /// `cvc-elt.3.2.1` there, and no content-type error.
     pub fn validate_text(&mut self, text: &str) {
         if self.operational_failure.is_some() {
             return;
@@ -4424,8 +4427,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         if let Some(ev_state) = self.validation_stack.last_mut() {
             // 1. Check content type. Empty content takes no character at all,
             // white space included (a CDATA section of white space arrives
-            // here); element-only content takes white space.
-            match ev_state.content_type {
+            // here); element-only content takes white space. A nilled element
+            // is checked by cvc-elt instead (step 2; Structures 1.1 §3.4.4.2
+            // clause 1 is for elements that are not nilled).
+            match ev_state.content_type.filter(|_| !ev_state.is_nil) {
                 Some(ContentType::Empty) if !text.is_empty() => {
                     let elem_name = self
                         .schema_set
@@ -4457,15 +4462,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 _ => {}
             }
 
-            // 2. Check xsi:nil — per cvc-elt.3.2.1 (XSD 1.1 §3.3.4.3),
-            // a nilled element's children must be empty: no element info items
-            // and no character info items. For mixed content this includes
-            // whitespace, which is otherwise significant (only ignorable in
-            // element-only content).
-            if ev_state.is_nil
-                && (has_non_ws || matches!(ev_state.content_type, Some(ContentType::Mixed)))
-                && !text.is_empty()
-            {
+            // 2. Check xsi:nil — per cvc-elt.3.2.1 (XSD 1.1 §3.3.4.3 clause
+            // 3.2.3.1: "E has no character or element information item
+            // [children]"): any character, white space included, in every
+            // content type, as in `validate_whitespace`.
+            if ev_state.is_nil && !text.is_empty() {
                 let elem_name = self
                     .schema_set
                     .name_table
@@ -4514,7 +4515,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     ///
     /// Whitespace is allowed in element-only content (it is insignificant), and
     /// refused under an empty {content type}, as by
-    /// [`validate_text`](Self::validate_text). White space is XML's (#x20, #x9,
+    /// [`validate_text`](Self::validate_text). In a nilled element
+    /// (`xsi:nil="true"`) it is refused whatever the content type, as any
+    /// character is, with `cvc-elt.3.2.1` only. White space is XML's (#x20, #x9,
     /// #xD, #xA): text with any other character, a no-break space or U+2028
     /// among them, is validated as [`validate_text`](Self::validate_text)
     /// validates it.
@@ -4546,7 +4549,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             // information item must have *no* character information items,
             // including whitespace. Element-only content still treats
             // whitespace as insignificant.
-            if !text.is_empty() && matches!(ev_state.content_type, Some(ContentType::Empty)) {
+            if !text.is_empty()
+                && !ev_state.is_nil
+                && matches!(ev_state.content_type, Some(ContentType::Empty))
+            {
                 let elem_name = self
                     .schema_set
                     .name_table
@@ -4558,17 +4564,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 ));
             }
 
-            // cvc-elt.3.2.1: a nilled element must have empty content. For
-            // mixed and text-only content whitespace is significant, so any
-            // text (including whitespace) is invalid. Element-only and empty
-            // content treat whitespace as ignorable, so it stays accepted.
-            if ev_state.is_nil
-                && !text.is_empty()
-                && matches!(
-                    ev_state.content_type,
-                    Some(ContentType::TextOnly) | Some(ContentType::Mixed)
-                )
-            {
+            // cvc-elt.3.2.1: a nilled element has no character [children],
+            // white space included, whatever its content type (Structures
+            // 1.1 §3.3.4.3 clause 3.2.3.1), as in `validate_text`.
+            if ev_state.is_nil && !text.is_empty() {
                 let elem_name = self
                     .schema_set
                     .name_table

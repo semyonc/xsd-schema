@@ -391,6 +391,52 @@ fn test_unicode_white_space_is_character_content_through_either_method() {
 }
 
 #[test]
+fn test_nilled_element_takes_no_character_through_either_method() {
+    // cvc-elt.3.2.1: a nilled element has no character [children], white
+    // space included, in every content type and whichever method the
+    // characters arrive through; one error, cvc-elt's.
+    let schema_set = load_schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="only" nillable="true">
+                <xs:complexType><xs:sequence><xs:element name="c" minOccurs="0"/></xs:sequence></xs:complexType>
+            </xs:element>
+            <xs:element name="text" type="xs:string" nillable="true"/>
+            <xs:element name="empty" nillable="true"><xs:complexType/></xs:element>
+        </xs:schema>"#,
+    );
+    let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+    let ns = empty_ns_context();
+    let run = |root: &str, text: &str, as_text: bool| {
+        let mut v = validator.start_run(TestSink::new());
+        v.validate_element(root, "", None, Some("true"), &ns);
+        v.validate_end_of_attributes();
+        if as_text {
+            v.validate_text(text);
+        } else {
+            v.validate_whitespace(text);
+        }
+        v.validate_end_element();
+        v.end_validation().ok();
+        v.sink
+            .errors
+            .iter()
+            .map(|e| e.constraint.to_string())
+            .collect::<Vec<_>>()
+    };
+    for root in ["only", "text", "empty"] {
+        for as_text in [true, false] {
+            assert_eq!(
+                run(root, " ", as_text),
+                ["cvc-elt.3.2.1"],
+                "{root} {as_text}"
+            );
+            assert!(run(root, "", as_text).is_empty(), "{root} {as_text}");
+        }
+        assert_eq!(run(root, "x", true), ["cvc-elt.3.2.1"], "{root}");
+    }
+}
+
+#[test]
 fn test_state_machine_attribute_before_element() {
     let schema_set = load_schema(
         r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">

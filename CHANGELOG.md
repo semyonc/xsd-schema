@@ -239,6 +239,20 @@ corpora give the same results.
   `ValidationRuntime::validate_whitespace` now validates text that holds any
   other character as `validate_text` does, and `TextKind::Whitespace` is
   reported to a `ValidationEventHandler` for text of XML white space only.
+- A nilled element (`xsi:nil="true"`) has no character children, white space
+  included, whatever its content type (XSD 1.0 cvc-elt clause 3.2.1;
+  Structures 1.1 §3.3.4.3 clause 3.2.3.1: "E has no character or element
+  information item [children]"): `<doc xsi:nil="true"> </doc>` is invalid for
+  an element with element-only content too, and white space in a CDATA section
+  inside a nilled `xs:string` is refused by the streaming readers as by the
+  navigators. Both were accepted. Documents that were valid become invalid;
+  every earlier release has the defect. An empty CDATA section, a comment or a
+  processing instruction is still no character. For a nilled element
+  `validate_text` and `validate_whitespace` report `cvc-elt.3.2.1` for any
+  character, and no content-type error: `cvc-complex-type.2.1` (empty
+  content) and `cvc-complex-type.2.3` (element-only content) were reported
+  for such characters besides `cvc-elt.3.2.1`, or, for white space in empty
+  content, instead of it.
 - A `fixed` value of a type whose values can be `xs:QName`s (also a union
   with such a member type, or a list of one) is compared with the instance by
   value, the literal read with the namespace bindings of its declaration
