@@ -52,18 +52,43 @@
 //! attribute groups; 864 documents each over three attributes, a group
 //! attribute and the content. No `Valid` may contradict the runtime.
 //!
+//! **`--emitted`**, with any of the above: every plan is written as a
+//! generated module's tables and read back first (it must read back as the
+//! same plan), so the differential runs on the plan a generated module holds.
+//!
 //! Exit code 1 on any failure.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use xsd_schema::plan::{self, PlanData, Verdict};
+use xsd_schema::plan::{self, BuildReport, PlanData, Verdict};
 use xsd_schema::validation::{SchemaValidator, ValidationFlags};
 use xsd_schema::{SchemaSet, SchemaSetBuilder};
 
+#[path = "common/emitted_plan.rs"]
+mod emitted_plan;
+
+/// `--emitted`: every plan goes through the generator's text first, so the
+/// differentials run on the plan a generated module holds.
+static EMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The plan of `set`, through the generator's text with `--emitted`.
+fn build_plan(set: &SchemaSet) -> (PlanData, BuildReport) {
+    let (data, report) = plan::build(set);
+    if EMITTED.load(std::sync::atomic::Ordering::Relaxed) {
+        (emitted_plan::through_emitted(&data), report)
+    } else {
+        (data, report)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--emitted") {
+        EMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        println!("(every plan through the generated tables' text)");
+    }
     let mut failed = false;
     if args.iter().any(|a| a == "--derived") {
         let count = args
@@ -215,7 +240,7 @@ fn mutations(ws: &Path, only: Option<&str>) -> bool {
         };
         let compile_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        let (data, report) = plan::build(&set);
+        let (data, report) = build_plan(&set);
         let build_ms = t.elapsed().as_secs_f64() * 1e3;
         let mut uncovered = report.uncovered.clone();
         uncovered.sort();
@@ -1654,7 +1679,7 @@ mod derived {
                     continue;
                 };
                 schemas += 1;
-                let (data, _) = plan::build(&set);
+                let (data, _) = build_plan(&set);
                 let validator = SchemaValidator::new(&set, ValidationFlags::default());
                 let mut scratch = plan::Scratch::new();
                 for a in values {
@@ -2730,7 +2755,7 @@ mod values {
                     continue;
                 };
                 schemas += 1;
-                let (data, _) = plan::build(&set);
+                let (data, _) = build_plan(&set);
                 let validator = SchemaValidator::new(&set, ValidationFlags::default());
                 let mut scratch = plan::Scratch::new();
                 let mut vals: Vec<String> = f.values.iter().map(|v| v.to_string()).collect();
@@ -2862,7 +2887,7 @@ mod fuzz {
                     continue;
                 }
             };
-            let (data, _) = plan::build(&set);
+            let (data, _) = build_plan(&set);
             let validator = SchemaValidator::new(&set, ValidationFlags::default());
             let mut scratch = plan::Scratch::new();
             for doc in case.mutate {

@@ -23,6 +23,10 @@ use xsd_schema::SchemaSet;
 
 /// Whether the mode is on.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether each plan goes through the generator's text first
+/// (`--plan-emitted`): the differential then runs on the plan a generated
+/// module holds.
+pub static EMITTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct Stats {
@@ -83,6 +87,19 @@ pub fn observe(set: &SchemaSet, instance: &Path, name: &str, driver_valid: Optio
     let t = Instant::now();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (data, report) = plan::build(set);
+        let data = if EMITTED.load(Ordering::Relaxed) {
+            if std::env::var_os("PLAN_EMITTED_HASHES").is_some() {
+                // To compare the text between builds (with and without
+                // `xsd11`): one line per instance test.
+                println!(
+                    "PLAN-EMITTED-HASH {name} {:016x}",
+                    crate::emitted_plan::text_hash(&data)
+                );
+            }
+            crate::emitted_plan::through_emitted(&data)
+        } else {
+            data
+        };
         if std::env::var_os("PLAN_DEBUG").is_some() {
             eprintln!(
                 "PLAN-DEBUG {name}: roots {} types {} names {} uncovered {:?} refused {:?}",
@@ -194,7 +211,11 @@ pub fn print_summary() -> bool {
         }
     };
     println!();
-    println!("PLAN differential (T1)");
+    if EMITTED.load(Ordering::Relaxed) {
+        println!("PLAN differential (T1), every plan through the generated tables' text");
+    } else {
+        println!("PLAN differential (T1)");
+    }
     println!(
         "PLAN instances {}, dynamically valid {}, plan panics {}, plan build {:.0} ms in all",
         s.instances, s.dynamic_valid, s.plan_panics, s.build_ms

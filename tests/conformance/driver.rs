@@ -28,6 +28,10 @@ mod report;
 #[path = "plan_diff.rs"]
 mod plan_diff;
 
+#[cfg(feature = "codegen")]
+#[path = "../common/emitted_plan.rs"]
+mod emitted_plan;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -1879,12 +1883,17 @@ fn main() {
             "--versionless-1.1" => {
                 versionless_11 = true;
             }
-            "--plan-differential" => {
+            "--plan-differential" | "--plan-emitted" => {
                 #[cfg(feature = "codegen")]
-                plan_diff::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+                {
+                    plan_diff::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if args[i] == "--plan-emitted" {
+                        plan_diff::EMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 #[cfg(not(feature = "codegen"))]
                 {
-                    eprintln!("Error: --plan-differential needs the `codegen` feature");
+                    eprintln!("Error: {} needs the `codegen` feature", args[i]);
                     std::process::exit(2);
                 }
             }
@@ -1911,6 +1920,11 @@ fn main() {
                     "  --plan-differential     Also run the validation plan on every instance"
                 );
                 println!("                          test and compare (feature `codegen`; T1)");
+                println!(
+                    "  --plan-emitted          The same, with each plan written as a generated"
+                );
+                println!("                          module's tables and read back (they must read");
+                println!("                          back as the same plan)");
                 println!("  -h, --help              Show this help message");
                 return;
             }
