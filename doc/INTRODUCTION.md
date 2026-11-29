@@ -18,7 +18,9 @@ The public surface changes mainly through the `xsd11` and `async` features.
 | XSD 1.1 | `features = ["xsd11"]` | Full XSD 1.1 mode: XSD 1.1 processing, XPath 2.0 engine, `regexml`, Unicode normalization, and `BufferDocument` / typed document support. |
 | XSD 1.1 + async | `features = ["xsd11", "async"]` | Full XSD 1.1 surface plus async schema-loading/directive-resolution APIs. |
 | XSD 1.1 + composition | `features = ["compose"]` | Full XSD 1.1 mode plus the `compose` module: the `xpath!` and `form!` macros, iterator pipelines and the composition layer of section 9. `compose` implies `xsd11`. |
-| Generated validation | `features = ["plan"]`, and as a build dependency `features = ["codegen"]` | For schemas known when the project is built: a build script (`codegen::Configuration`) writes validation tables and embeds the schema documents; `include_validator!` declares the module, whose `check` answers valid documents from the tables and whose `validate` falls back to the dynamic validator. `codegen` implies `xsd11` (on the build dependency only); the dependency needs `xsd11` only for an XSD 1.1 schema. See [Generated Validation](GENERATED_VALIDATION.md). |
+| Generated validation, in the program | `features = ["plan"]` (with `"xsd11"` for an XSD 1.1 schema) | The validation modules a build script wrote: `include_validator!` and the `plan` module (`Verdict`, `Scratch`, `ValidateError`); each module's `check`, `validate` and `with_schema_set`. No new dependency. Section 10. |
+| Generated validation, in the build script | `features = ["codegen"]` on the build dependency | `codegen::Configuration`: compiles a schema when the project is built and writes its module. Implies `xsd11` and `plan-build`, for the build dependency only. |
+| The plan builder alone | `features = ["plan-build"]` | The generator's builder without the generator, with or without `xsd11`: support for this crate's tests, not a public API in this release. |
 
 Notes:
 
@@ -26,6 +28,9 @@ Notes:
 - `async` does not make the whole pipeline async. It only affects schema loading
   and directive resolution I/O.
 - If you just want the smallest build, use XSD 1.0 without default features.
+- `plan` and `codegen` are set on two lines of `Cargo.toml`, `[dependencies]`
+  and `[build-dependencies]`: Cargo builds the build dependency apart, so the
+  `xsd11` that `codegen` brings does not reach the program.
 - If you need XSD 1.0 validation with the XPath engine (or full `regexml`-backed
   XSD regex features like character-class subtraction), enable the `xsd11`
   feature and create your schema set with `SchemaSet::new()` (XSD 1.0 mode).
@@ -53,6 +58,7 @@ Notes:
 | XPath evaluation | `xpath::XPathContext`, `xpath::XPathExpr`, `RoXmlNavigator` | — |
 | External schema resolution | `SchemaResolver`, `SchemaLoader`, `LoaderChain`, `SchemaCatalog` | `AsyncSchemaLoader`, `SchemaResolver::load_schema_async` |
 | Traverse compiled schema model | `SchemaSet`, `schema_set.namespaces`, `schema_set.arenas`, `schema::build_dependency_graph` | — |
+| Validate documents of a schema known when the project is built | `codegen::Configuration` in `build.rs`, `include_validator!`, the module's `validate` and `check` (section 10) | — |
 
 ## 1. Schema Loading
 
@@ -1393,6 +1399,49 @@ the error variants and the v1 limits — is in its own guide:
 1.0 test suite is rewritten query by query in `tests/compose_usecase_r.rs`,
 and `examples/xquery_without_xquery.rs` runs three of them end to end.
 
+## 10. Generated Validation
+
+A usual business application works with a fixed set of schemas that is known
+when the project is created: the documents it accepts are defined by schemas
+that are part of the project and change with a release, not while it runs.
+Such a schema can be compiled when the project is built. A build script writes
+a validation module: tables that answer valid documents without a `SchemaSet`,
+and the schema documents themselves, from which the module's `validate`
+compiles the dynamic validator for every other document. So the schema is
+checked by the build, there is no schema file to deploy, and every error
+message is the dynamic validator's.
+
+`build.rs` names the schema and the module (the build dependency has the
+feature `codegen`):
+
+```rust,no_run
+# #[cfg(feature = "codegen")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    xsd_schema::codegen::Configuration::new()
+        .schema("schemas/invoice.xsd")
+        .module("invoice")
+        .process()
+}
+# #[cfg(not(feature = "codegen"))]
+# fn main() {}
+```
+
+and the crate (feature `plan` on the dependency) declares and uses it:
+
+```rust,ignore
+xsd_schema::include_validator!(pub invoice);
+
+fn accept(document: &[u8]) -> Result<(), xsd_schema::plan::ValidateError> {
+    invoice::validate(document)
+}
+```
+
+`invoice::check` is the tables alone (`Verdict::Valid`, or `Unknown`: ask the
+dynamic validator), and `invoice::with_schema_set` lends the module's set.
+[Generated Validation](GENERATED_VALIDATION.md) has the whole set-up, with
+examples, what the tables cover and what they cost; the [Architecture
+Overview](OVERVIEW.md) has where they sit in the crate.
+
 ## Recommended Reading Order
 
 If you are new to the crate, this sequence usually works well:
@@ -1404,3 +1453,6 @@ If you are new to the crate, this sequence usually works well:
    only when you need custom loading or custom analysis.
 5. Add `Composer`, `xpath!` and `form!` if you need to build XML out of query
    results (section 9).
+6. If your schemas are known when the project is built, generate validation
+   modules from them (section 10 and
+   [Generated Validation](GENERATED_VALIDATION.md)).

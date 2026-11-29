@@ -12,6 +12,10 @@ with Rust 1.88 needs no change. This guide has, in that order:
 3. [Behaviour changes](#3-behaviour-changes): what the new dependencies change
    in matching and what they do not, and the implicit timezone.
 
+0.4 also adds validation generated at build time (features `plan` and
+`codegen`), which changes nothing for code that does not use it:
+[Generated Validation](GENERATED_VALIDATION.md).
+
 The [CHANGELOG](../CHANGELOG.md) lists every change. In the examples below, a
 block marked as 0.3.x code is not compiled (it no longer builds); every other
 block is compiled and run with the crate.

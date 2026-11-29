@@ -581,6 +581,13 @@ base URI an assertion sees.
 The generated file names no path of the machine that built it, and it is the
 same from any directory and any host.
 
+## See also
+
+The [Introduction](INTRODUCTION.md) (section 10) has the shortest form of the
+set-up among the crate's other entry points; the [Architecture
+Overview](OVERVIEW.md) has the two executors over one compiled schema and the
+invariant between them.
+
 ## Where the examples are compiled
 
 - The `build.rs` blocks are compiled as doctests of this crate (with the
