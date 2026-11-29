@@ -467,7 +467,7 @@ For an event whose `low` is above its `high`, against
 Evaluating assertions buffers each asserted element while the dynamic
 validator streams. On a schema whose 1,000 elements of one document are all of
 an asserted type (`low le high`), it took the dynamic validation of that 43 KB
-document from 0.96 ms to 3.05 ms on the machine of the table above.
+document from 0.9 ms to 2.9 ms on the machine of the table above.
 
 ## What the tables cover: the generator's report
 
