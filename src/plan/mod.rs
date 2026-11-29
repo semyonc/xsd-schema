@@ -1,33 +1,104 @@
-//! The validation plan: static tables and pattern DFAs, run by a small
-//! interpreter, that answer "definitely valid" or "don't know" for a document
-//! without touching a `SchemaSet`.
+//! Validation modules generated at build time: what they answer, and the
+//! interpreter they run on (feature `plan`).
 //!
-//! [`check`] answers [`Verdict::Valid`] only when the dynamic validator
-//! (`drive_quick_xml` over the same bytes, with `ValidationFlags::default()`
-//! and default parse limits, against the set the plan was built from)
-//! returns `Ok`, reports no error and finds the root valid. Everything else
-//! answers [`Verdict::Unknown`], which means "ask the dynamic validator", not
-//! "invalid".
+//! A usual business application works with a fixed set of schemas that is
+//! known when the project is created. The invoices, orders, tax messages or
+//! bank files it accepts are defined by schemas that are part of the
+//! project; they change with a release of the application, not while it
+//! runs. Such schemas can be compiled when the project is built: a build
+//! script (`codegen::Configuration`, feature `codegen` of the build
+//! dependency) compiles them and writes a validation module, which the crate
+//! declares with [`include_validator!`](crate::include_validator). The
+//! schema is checked when the project is built, its tables ship inside the
+//! binary, there is no schema file to deploy and no schema to compile at
+//! start-up, and a valid document is answered without a
+//! [`SchemaSet`](crate::SchemaSet).
 //!
-//! Not a public API yet: hidden, and subject to change.
+//! A program that receives its schemas while it runs is not served by this:
+//! it compiles them with [`SchemaSetBuilder`](crate::SchemaSetBuilder) and
+//! validates with [`SchemaValidator`](crate::validation::SchemaValidator),
+//! the dynamic validator, which stays the complete one. A generated module
+//! uses that same validator for every document its tables do not decide.
+//!
+//! # A generated module
+//!
+//! `include_validator!(pub invoice)` declares a module with three functions:
+//!
+//! | Function | What it does |
+//! | --- | --- |
+//! | `invoice::check(&[u8], &mut Scratch) -> Verdict` | The tables alone. [`Verdict::Valid`]: the dynamic validator accepts the document. [`Verdict::Unknown`]: ask it; this does not mean the document is invalid. Touches no `SchemaSet` |
+//! | `invoice::validate(&[u8]) -> Result<(), ValidateError>` | `check`, then, for a document it does not answer `Valid`, the dynamic validator: `Ok` exactly when it accepts the document, otherwise its errors ([`ValidateError`]) |
+//! | `invoice::with_schema_set(\|set\| …) -> Result<R, SchemaUnavailable>` | This thread's [`SchemaSet`](crate::SchemaSet), the one `validate` falls back to, for typed values, other validation flags or other parse limits |
+//!
+//! A [`Scratch`] holds the buffers of `check` between calls: one per thread
+//! or task; any module's calls may share it. Its tables are plain `static`
+//! data, read by every thread at once (the module asserts that they are
+//! `Sync`).
+//!
+//! # What `Valid` means
+//!
+//! `check` answers [`Verdict::Valid`] only for a document that the dynamic
+//! validator of the program's own build accepts: `drive_quick_xml_bytes`
+//! over the same bytes, against the set compiled from the schema documents
+//! the module embeds, with [`ValidationFlags::default`] (and, for an XSD 1.1
+//! module, the evaluation of assertions, which `validate` turns on) and the
+//! default [`ParseLimits`](crate::xml::ParseLimits), returns `Ok`, reports no
+//! error, and finds the root valid. Everything else answers
+//! [`Verdict::Unknown`], with an [`UnknownReason`] that says where the tables
+//! stopped (a construct they do not cover, a value they do not accept, the
+//! structure), not why a document would be invalid. So:
+//!
+//! - `Unknown` is not "invalid": every error message comes from the dynamic
+//!   validator, through `validate`;
+//! - `check` reports no warnings;
+//! - a caller that validates with other flags (`STRICT_MODE`,
+//!   `ALLOW_XML_ATTRIBUTES`) or other parse limits does not take `check`'s
+//!   `Valid` as its verdict.
+//!
+//! [`ValidationFlags::default`]: crate::validation::ValidationFlags
+//!
+//! # The fallback
+//!
+//! The set behind `validate` and `with_schema_set` is compiled from the
+//! embedded documents, through a loader that reads them and nothing else, on
+//! its first use in each thread (`SchemaSet` is not `Sync`), and kept for
+//! the thread's life. A thread whose documents `check` answers never compiles
+//! one; in a program built without the `xsd11` feature, the first `Ok` of
+//! the process waits for one thread to compile the set once, so that `Ok`
+//! always means that this build's validator accepts the document (the build
+//! script compiled the schema as the `xsd11` build does). When the embedded
+//! schema does not compile in this build, both functions say so
+//! ([`SchemaUnavailable`]) on every call; `check` is not affected.
+//!
+//! The guide *Generated Validation* (`doc/GENERATED_VALIDATION.md` in the
+//! repository) has the set-up, the costs and examples.
 
 #![forbid(unsafe_code)]
 
 pub mod abi;
+// What a generated module calls, the harness's owned form of it, and the
+// error types (re-exported below).
+#[doc(hidden)]
 pub mod fallback;
 mod interp;
+// The tables: their layout follows the crate version.
+#[doc(hidden)]
 pub mod model;
 mod values;
 
 #[cfg(feature = "plan-build")]
+#[doc(hidden)]
 pub mod alphabet;
 #[cfg(feature = "plan-build")]
+#[doc(hidden)]
 pub mod builder;
 #[cfg(feature = "plan-build")]
+#[doc(hidden)]
 pub mod delegate;
 #[cfg(feature = "plan-build")]
 pub mod emit;
 #[cfg(feature = "plan-build")]
+#[doc(hidden)]
 pub mod pattern;
 
 #[cfg(all(test, feature = "plan-build", feature = "xsd11"))]
@@ -35,10 +106,10 @@ mod t8;
 #[cfg(all(test, feature = "plan-build"))]
 mod tests;
 
-pub use interp::{
-    check, check_with, in_alphabet, table_accepts, Scratch, Shipped, UnknownReason, ValueTier,
-    Verdict,
-};
+pub use interp::{check, Scratch, UnknownReason, Verdict};
+// The harness's value tiers and pattern checks.
+#[doc(hidden)]
+pub use interp::{check_with, in_alphabet, table_accepts, Shipped, ValueTier};
 pub use model::{PlanData, PlanRef};
 
 pub use fallback::{Invalid, SchemaUnavailable, ValidateError};
@@ -46,4 +117,5 @@ pub use fallback::{Invalid, SchemaUnavailable, ValidateError};
 #[cfg(feature = "plan-build")]
 pub use builder::{build, build_roots, BuildReport};
 #[cfg(feature = "plan-build")]
+#[doc(hidden)]
 pub use delegate::{dynamic_valid, Delegating};

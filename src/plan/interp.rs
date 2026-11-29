@@ -26,7 +26,7 @@ use super::values::{check_value, is_xml_space, normalize};
 
 const XSI_NAMESPACE: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
 
-/// The answer of [`check`].
+/// The answer of [`check`] and of a generated module's `check`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use = "`Unknown` asks the dynamic validator"]
 pub enum Verdict {
@@ -38,8 +38,10 @@ pub enum Verdict {
     Unknown(UnknownReason),
 }
 
-/// Why the fast path stopped (not why a document is invalid).
+/// Where the tables stopped, not why a document would be invalid: counted
+/// over a program's documents, it says what keeps them from the fast path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum UnknownReason {
     /// The reader refused the input, or a limit was reached.
     Reader,
@@ -184,8 +186,13 @@ impl<'a> Text<'a> {
     }
 }
 
-/// Reusable buffers of the interpreter: one per thread or task. A warm
-/// scratch makes no allocation for a document of a shape it has seen.
+/// The buffers [`check`] works in, kept between calls: one per thread or
+/// task. A call starts from nothing (a document leaves no state behind), so
+/// one scratch serves every plan and module; only the buffers' capacity is
+/// kept, and the interpreter allocates nothing once they have grown for a
+/// document of a shape it has seen (the XML reader underneath still makes a
+/// few allocations per document). `Send`: a task that moves to another
+/// thread takes its scratch along.
 #[derive(Debug)]
 pub struct Scratch {
     stack: Vec<Frame>,
@@ -263,12 +270,17 @@ impl Scratch {
     }
 }
 
-/// Check `input` with the shipped tier.
+/// Runs the tables of `plan` over `input`, and nothing else: a generated
+/// module's `check` is this call with the module's own tables. `Valid` holds
+/// for the set the tables were built from, as the [module
+/// documentation](crate::plan) says; any other answer is `Unknown`, with the reason
+/// the tables stopped.
 pub fn check(plan: PlanRef<'_>, input: &[u8], scratch: &mut Scratch) -> Verdict {
     check_with(plan, input, scratch, &mut Shipped)
 }
 
-/// Check `input` with a value tier.
+/// [`check`] with a value tier behind the plan's own value checks (the
+/// harness's).
 pub fn check_with<T: ValueTier>(
     plan: PlanRef<'_>,
     input: &[u8],

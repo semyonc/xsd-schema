@@ -208,10 +208,9 @@ pub mod compiler;
 // Instance validation
 pub mod validation;
 
-// Validation plan: table-driven "definitely valid" checks (no public API
-// yet).
+// Validation modules generated at build time: what they answer, and the
+// interpreter they run on.
 #[cfg(feature = "plan")]
-#[doc(hidden)]
 pub mod plan;
 
 // Generated validation modules: the generator (`codegen`, in a build

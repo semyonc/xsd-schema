@@ -378,103 +378,151 @@ pub struct Root {
     pub child: u32,
 }
 
-/// The owned plan.
+/// A plan built in this process from a `SchemaSet` (`build`, `build_roots`,
+/// feature `plan-build`): the same tables a generated module holds, owned.
+/// [`check`](super::check) reads it through [`as_ref`](Self::as_ref). Its
+/// fields are the tables' layout, which follows the crate version.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlanData {
     /// Namespace URIs by id (id 0 is the empty URI: no namespace).
+    #[doc(hidden)]
     pub namespaces: Vec<Span>,
     /// Names by id.
+    #[doc(hidden)]
     pub names: Vec<NameEntry>,
     /// Open-addressing table over `names` (`NONE` = empty slot).
+    #[doc(hidden)]
     pub name_table: Vec<u32>,
     /// Global elements, sorted by name id.
+    #[doc(hidden)]
     pub roots: Vec<Root>,
     /// Type plans.
+    #[doc(hidden)]
     pub types: Vec<TypePlan>,
     /// Child plans.
+    #[doc(hidden)]
     pub children: Vec<ChildPlan>,
     /// DFA states.
+    #[doc(hidden)]
     pub states: Vec<StatePlan>,
     /// DFA transitions.
+    #[doc(hidden)]
     pub transitions: Vec<Transition>,
     /// Attribute uses.
+    #[doc(hidden)]
     pub attrs: Vec<AttrUse>,
     /// Narrow `xs:unique` constraints.
+    #[doc(hidden)]
     pub uniques: Vec<UniquePlan>,
     /// Value checks.
+    #[doc(hidden)]
     pub checks: Vec<CheckPlan>,
     /// Range and digit facets of the value checks.
+    #[doc(hidden)]
     pub bounds: Vec<Bounds>,
     /// Literal ids of enumerations.
+    #[doc(hidden)]
     pub enum_literals: Vec<u32>,
     /// Literals (enumeration values, `default` and `fixed` values).
+    #[doc(hidden)]
     pub literals: Vec<Span>,
     /// Pattern steps.
+    #[doc(hidden)]
     pub pattern_steps: Vec<PatternStep>,
     /// Pattern tables.
+    #[doc(hidden)]
     pub patterns: Vec<PatternTable>,
     /// Pattern transitions.
+    #[doc(hidden)]
     pub pattern_trans: Vec<u32>,
     /// Trusted alphabets.
+    #[doc(hidden)]
     pub alphabets: Vec<Alphabet>,
     /// Excluded code-point ranges of the alphabets.
+    #[doc(hidden)]
     pub excluded: Vec<(u32, u32)>,
     /// The byte blob: names, URIs, literals, byte-class maps, accept flags.
+    #[doc(hidden)]
     pub bytes: Vec<u8>,
     /// The value check of `xs:anyURI`, for `xsi:schemaLocation` hints
     /// (`NONE` without one).
+    #[doc(hidden)]
     pub hint_check: u32,
     /// For the harness's delegating tier only: the type each delegated
     /// check stands for. Not part of [`PlanRef`]: an emitted plan has no
     /// such tier.
+    #[doc(hidden)]
     #[cfg(feature = "plan-build")]
     pub delegates: Vec<crate::ids::TypeKey>,
 }
 
-/// The plan as slices: what the interpreter reads.
+/// A plan as the interpreter reads it: borrowed tables, from a generated
+/// module (its `PLAN`) or from [`PlanData::as_ref`]. Its fields are the
+/// tables' layout, which follows the crate version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlanRef<'a> {
     /// See [`PlanData::namespaces`].
+    #[doc(hidden)]
     pub namespaces: &'a [Span],
     /// See [`PlanData::names`].
+    #[doc(hidden)]
     pub names: &'a [NameEntry],
     /// See [`PlanData::name_table`].
+    #[doc(hidden)]
     pub name_table: &'a [u32],
     /// See [`PlanData::roots`].
+    #[doc(hidden)]
     pub roots: &'a [Root],
     /// See [`PlanData::types`].
+    #[doc(hidden)]
     pub types: &'a [TypePlan],
     /// See [`PlanData::children`].
+    #[doc(hidden)]
     pub children: &'a [ChildPlan],
     /// See [`PlanData::states`].
+    #[doc(hidden)]
     pub states: &'a [StatePlan],
     /// See [`PlanData::transitions`].
+    #[doc(hidden)]
     pub transitions: &'a [Transition],
     /// See [`PlanData::attrs`].
+    #[doc(hidden)]
     pub attrs: &'a [AttrUse],
     /// See [`PlanData::uniques`].
+    #[doc(hidden)]
     pub uniques: &'a [UniquePlan],
     /// See [`PlanData::checks`].
+    #[doc(hidden)]
     pub checks: &'a [CheckPlan],
     /// See [`PlanData::bounds`].
+    #[doc(hidden)]
     pub bounds: &'a [Bounds],
     /// See [`PlanData::enum_literals`].
+    #[doc(hidden)]
     pub enum_literals: &'a [u32],
     /// See [`PlanData::literals`].
+    #[doc(hidden)]
     pub literals: &'a [Span],
     /// See [`PlanData::pattern_steps`].
+    #[doc(hidden)]
     pub pattern_steps: &'a [PatternStep],
     /// See [`PlanData::patterns`].
+    #[doc(hidden)]
     pub patterns: &'a [PatternTable],
     /// See [`PlanData::pattern_trans`].
+    #[doc(hidden)]
     pub pattern_trans: &'a [u32],
     /// See [`PlanData::alphabets`].
+    #[doc(hidden)]
     pub alphabets: &'a [Alphabet],
     /// See [`PlanData::excluded`].
+    #[doc(hidden)]
     pub excluded: &'a [(u32, u32)],
     /// See [`PlanData::bytes`].
+    #[doc(hidden)]
     pub bytes: &'a [u8],
     /// See [`PlanData::hint_check`].
+    #[doc(hidden)]
     pub hint_check: u32,
 }
 
