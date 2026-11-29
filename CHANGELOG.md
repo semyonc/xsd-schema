@@ -371,6 +371,14 @@ corpora give the same results.
   processContents="lax"/>` and a global `e1` of type `xs:string`, `<e1>x</e1>`
   was refused (`cvc-complex-type.5`); beside a live `e1` of type `xs:string`
   the verdict depended on which of the two declarations came first.
+- With the `xsd11` feature, an XSD 1.0 schema with a wildcard inside `xs:all`
+  is refused for the XSD 1.0 reason (`cos-all-limited`), as without the
+  feature. The XSD 1.1 check of a restriction of an all group that keeps a
+  wildcard admitting a removed element's name (W3C `wild069`) ran for XSD 1.0
+  schema sets too: it named `cos-element-consistent` there, and
+  `load_and_process_schema` without inline types assembled refused such a
+  schema that the build without the feature accepts at that stage. It now runs
+  for XSD 1.1 schema sets only.
 
 ### Performance
 

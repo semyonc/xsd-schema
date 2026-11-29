@@ -1062,6 +1062,11 @@ fn base_content_single_wildcard<'a>(
 /// not subject to this check: the position constraint of sequence keeps the
 /// conflict from arising structurally, leaving runtime dynamic EDC as the
 /// catcher.
+///
+/// An XSD 1.1 rule, for XSD 1.1 schema sets only: the cargo feature makes the
+/// code available, the schema set's version says whether the rule applies.
+/// Under XSD 1.0 a wildcard inside `xs:all` is itself an error (All Group
+/// Limited), reported by the XSD 1.0 checks.
 #[cfg(feature = "xsd11")]
 pub(super) fn validate_all_group_restriction_edc(
     schema_set: &SchemaSet,
@@ -1069,6 +1074,10 @@ pub(super) fn validate_all_group_restriction_edc(
     base: &crate::arenas::ComplexTypeDefData,
 ) -> SchemaResult<()> {
     use crate::parser::frames::ProcessContents;
+
+    if !schema_set.is_xsd11() {
+        return Ok(());
+    }
 
     let derived_particle = complex_content_particle(&derived.content);
     let (effective_base, base_particle) = effective_base_content_particle(schema_set, base);
