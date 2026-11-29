@@ -48,6 +48,20 @@ pub struct BuildReport {
 
 /// Build the plan of every global element of `set`.
 pub fn build(set: &SchemaSet) -> (PlanData, BuildReport) {
+    match build_roots(set, &[]) {
+        Ok(built) => built,
+        Err(_) => unreachable!("no root was asked for"),
+    }
+}
+
+/// Build the plan of the global elements `roots` of `set` (namespace URI,
+/// `""` for none, and local name), or of every global element when `roots`
+/// is empty. A document whose root is another element answers `Unknown`. A
+/// name in `roots` that is no global element of `set` is an error naming it.
+pub fn build_roots(
+    set: &SchemaSet,
+    roots: &[(String, String)],
+) -> Result<(PlanData, BuildReport), String> {
     let validator = SchemaValidator::new(set, ValidationFlags::default());
     let mut b = Builder {
         set,
@@ -83,6 +97,20 @@ pub fn build(set: &SchemaSet) -> (PlanData, BuildReport) {
         }
     }
     globals.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    if !roots.is_empty() {
+        let missing: Vec<String> = roots
+            .iter()
+            .filter(|(uri, name)| !globals.iter().any(|g| (&g.0, &g.1) == (uri, name)))
+            .map(|(uri, name)| format!("{{{uri}}}{name}"))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "no global element declaration for {}",
+                missing.join(", ")
+            ));
+        }
+        globals.retain(|g| roots.iter().any(|(uri, name)| (&g.0, &g.1) == (uri, name)));
+    }
     for (_, _, ns, local, key) in globals {
         // The root's declaration, by the rule a child's is found by.
         let Some(decl) = set.governing_element_declaration(local, ns, None, false) else {
@@ -97,7 +125,7 @@ pub fn build(set: &SchemaSet) -> (PlanData, BuildReport) {
     b.plan.hint_check = b.check(TypeKey::Simple(set.builtin_types().any_uri));
     b.check_uniques();
     b.finish_name_table();
-    (b.plan, b.report)
+    Ok((b.plan, b.report))
 }
 
 /// An alphabet as a map key: ASCII masks, past-ASCII flag, exclusions.

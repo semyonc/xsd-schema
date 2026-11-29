@@ -38,6 +38,6 @@ pub use interp::{
 pub use model::{PlanData, PlanRef};
 
 #[cfg(feature = "codegen")]
-pub use builder::{build, BuildReport};
+pub use builder::{build, build_roots, BuildReport};
 #[cfg(feature = "codegen")]
 pub use delegate::{dynamic_valid, Delegating};

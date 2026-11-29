@@ -27,7 +27,7 @@ pub enum Content {
 }
 
 /// The plan of one type (as reached through one declaration context).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypePlan {
     /// What the content may be.
     pub content: Content,
@@ -44,7 +44,7 @@ pub struct TypePlan {
 }
 
 /// One DFA state of an element-only content model.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatePlan {
     /// Its transitions: `transitions[t_start..t_end]`.
     pub t_start: u32,
@@ -55,7 +55,7 @@ pub struct StatePlan {
 }
 
 /// A transition on a child element name.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transition {
     /// The child's name id.
     pub name: u32,
@@ -79,7 +79,7 @@ pub const CHILD_UNCOVERED: u8 = 8;
 
 /// A child element's plan: its type plan specialized by what its element
 /// declaration adds (`default`, `fixed`, `nillable`, identity constraints).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildPlan {
     /// The type plan.
     pub ty: u32,
@@ -93,14 +93,14 @@ pub struct ChildPlan {
 
 /// The narrow `xs:unique`: selector `./*`, one field `@attr` (unqualified),
 /// over attribute types whose literal equality is value equality.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UniquePlan {
     /// The name id of the field's attribute.
     pub attr: u32,
 }
 
 /// One attribute use of a type.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttrUse {
     /// The attribute's name id.
     pub name: u32,
@@ -206,7 +206,7 @@ pub const CHECK_TZ_REQUIRED: u8 = 8;
 pub const CHECK_TZ_PROHIBITED: u8 = 16;
 
 /// One value check.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckPlan {
     /// What it does.
     pub kind: CheckKind,
@@ -266,7 +266,7 @@ impl Bound {
 
 /// The range and digit facets of a check, with the built-in range of an
 /// integer type.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
     /// `minInclusive`.
     pub min_incl: Bound,
@@ -306,7 +306,7 @@ impl Bounds {
 
 /// One pattern step (a restriction step's patterns, joined): a value must be
 /// accepted by its table and lie inside its trusted alphabet.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PatternStep {
     /// The table (`NONE`: the step has none, the value answers `Unknown`).
     pub table: u32,
@@ -315,7 +315,7 @@ pub struct PatternStep {
 }
 
 /// A pattern DFA over UTF-8 bytes, as the crate's own table.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PatternTable {
     /// The 256-entry byte-class map: `bytes[classes..classes + 256]`.
     pub classes: u32,
@@ -350,7 +350,7 @@ pub struct Alphabet {
 }
 
 /// A name: its namespace id and its local part's bytes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NameEntry {
     /// Namespace id (0 = no namespace).
     pub ns: u32,
@@ -370,7 +370,7 @@ pub struct Span {
 }
 
 /// A global element the document may start with.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Root {
     /// Its name id.
     pub name: u32,
@@ -379,7 +379,7 @@ pub struct Root {
 }
 
 /// The owned plan.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlanData {
     /// Namespace URIs by id (id 0 is the empty URI: no namespace).
     pub namespaces: Vec<Span>,
@@ -432,7 +432,7 @@ pub struct PlanData {
 }
 
 /// The plan as slices: what the interpreter reads.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlanRef<'a> {
     /// See [`PlanData::namespaces`].
     pub namespaces: &'a [Span],
