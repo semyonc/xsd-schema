@@ -308,6 +308,22 @@ corpora give the same results.
   replacement marked `vc:minVersion="1.1"` were both kept, a duplicate
   declaration; now only the second is. Under XSD 1.0 `vc:maxVersion="1.0"`
   now removes the element.
+- Without the `xsd11` feature, under XSD 1.0, a complex type that extends a
+  type whose content is an empty `xs:all` (`<xs:all/>`, also with
+  `minOccurs="0"`) by a reference to a named `xs:all` group made the group's
+  elements optional and let one stand in for another, so instances that leave
+  out a required element were accepted: `<doc/>` for W3C `mgZ003` and
+  `mgO007`, `<doc><e1/><e1/></doc>` for a group of `e1` and `e2`. XSD 1.0
+  §3.4.2 (clause 3.2.2: "If the type definition ·resolved· to by the ·actual
+  value· of the base [attribute] has a {content type} of empty, then a pair
+  as per clause 3.1.2 above"): the content type is the group, each element as
+  often as the group declares it. The build with `xsd11`, and XSD 1.1 in
+  either build, compiled it so; every earlier release has the defect. Such a
+  type now gets the all group's checks in every build: a group in which a
+  particle with `maxOccurs="0"` names an element that another particle also
+  matches (the same name, or a member of its substitution group) is refused
+  without the feature too (Unique Particle Attribution), as it is with the
+  feature and wherever else such a group is used.
 
 ### Performance
 
