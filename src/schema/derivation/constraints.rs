@@ -340,12 +340,13 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
     Ok(())
 }
 
-/// `e-props-correct.2` and `e-props-correct.4`: validate that element
-/// `default`/`fixed` values are type-valid for the declared type.
+/// `e-props-correct.2` and (XSD 1.0) `e-props-correct.5`: validate that
+/// element `default`/`fixed` values are type-valid for the declared type.
 ///
 /// - `e-props-correct.2`: the value must be valid for the element's type.
-/// - `e-props-correct.4`: if the type is (or derives from) xs:ID, no value
-///   constraint is allowed.
+/// - `e-props-correct.5` (XSD 1.0): if the type, or the simple content of a
+///   complex type, is (or derives from) xs:ID, no value constraint is
+///   allowed.
 pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResult<()> {
     use crate::parser::frames::ComplexContentResult;
     use crate::types::XmlTypeCode;
@@ -436,12 +437,16 @@ pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResul
             }
         }
 
-        // e-props-correct.4: xs:ID (or derived) cannot have a value constraint.
+        // e-props-correct clause 5 (XSD 1.0; clause 4 is the substitution
+        // group's): xs:ID (or derived) cannot have a value constraint.
         // XSD 1.1 §3.3.6.1 removes this restriction (it has no analogous clause);
-        // only apply in XSD 1.0 mode. XSD 1.0: "If the {type definition} or
-        // {type definition}'s {content type} is or is derived from ID" — the
-        // simple content of a complex type too, also when an extension
-        // without content of its own has it from its base.
+        // only apply in XSD 1.0 mode. XSD 1.0: "5 If the {type definition} or
+        // {type definition}'s {content type} is or is derived from ID then
+        // there must not be a {value constraint}." — the simple content of a
+        // complex type too: the inline `<simpleType>` of a `<simpleContent>`
+        // restriction where there is one, otherwise the base's, to the end
+        // of the chain, also when an extension without content of its own
+        // has it from its base.
         if !schema_set.is_xsd11() {
             let simple_key = match type_key {
                 TypeKey::Simple(st_key) => Some(st_key),
@@ -465,7 +470,7 @@ pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResul
             if let (Some(id_simple_key), Some(st_key)) = (id_key, simple_key) {
                 if schema_set.derives_from(st_key, id_simple_key) {
                     return Err(SchemaError::structural(
-                        "e-props-correct.4",
+                        "e-props-correct.5",
                         format!(
                             "Element '{}' has type xs:ID (or derived), or simple content of it, and must not have a {} value constraint",
                             elem_name(), constraint

@@ -447,7 +447,7 @@ fn process_loaded_schemas_inner(
     // a-props-correct.3 — validate attribute default/fixed values are type-valid
     validate_attribute_value_constraints(schema_set)?;
 
-    // e-props-correct.2 / e-props-correct.4 — validate element default/fixed values
+    // e-props-correct.2 / e-props-correct.5 (XSD 1.0) — validate element default/fixed values
     validate_element_value_constraints(schema_set)?;
 
     #[cfg(feature = "xsd11")]

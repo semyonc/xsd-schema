@@ -575,7 +575,7 @@ fn an_id_content_type_takes_no_value_constraint_under_xsd_1_0() {
     let through_extension = with_default(&ext("M", "S", false, ""), "M");
     let on_simple_content = with_default("", "S");
     let on_id = with_default("", "xs:ID");
-    let refused = "REFUSED:e-props-correct.4";
+    let refused = "REFUSED:e-props-correct.5";
     let rows_10: Vec<(&str, String, &[&str], &str)> = vec![
         ("through an extension", through_extension, &[], refused),
         (

@@ -561,6 +561,40 @@ corpora give the same results.
   type}"), which was accepted. Schemas that were accepted are now refused,
   some refused ones are accepted, and documents that were invalid become
   valid; every earlier release has the defect.
+- The simple type of a complex type's simple content is read to the end of
+  the type's derivation chain, and through the `<xs:simpleType>` child of a
+  `<xs:simpleContent>` restriction where there is one (Structures 1.1
+  §3.4.2.2 clause 1.1, XSD 1.0 §3.4.2: that type, not the base's, is what the
+  content type restricts). The rules that read it gave up after 50 types and
+  looked at the base only:
+  - XSD 1.0, Element Declaration Properties Correct clause 5 ("If the {type
+    definition} or {type definition}'s {content type} is or is derived from
+    ID then there must not be a {value constraint}"): a `default` or `fixed`
+    value was accepted where a restriction's inline `<xs:simpleType>`
+    derives from `xs:ID` over other content (`xs:string`, a mixed base), and
+    at the end of a chain of more than 50 types over `xs:ID` content. Both
+    are now refused. The error of this rule names the constraint
+    `e-props-correct.5`; it said `e-props-correct.4`, which is the clause on
+    substitution groups and stays the name of that check.
+  - Derivation Valid (Restriction, Complex), XSD 1.0 clause 5.2.2.1,
+    Structures 1.1 clause 2.2.2.1: the inline `<xs:simpleType>` of a
+    restriction must be derived from the simple type of the base's content.
+    Only the varieties were compared, and against the type at the root of
+    the base's chain: a restriction of `xs:int` content by an inline
+    restriction of `xs:string` was accepted (and `<doc>x</doc>` was valid),
+    as was an inline type that is derived from the root of the chain but not
+    from the base's own inline type. Such schemas are now refused under
+    both versions.
+  - The facets of a restriction over a base whose own inline type is, say,
+    a restriction of `xs:string` on top of `xs:anySimpleType` content were
+    refused as not applicable to `xs:anySimpleType`; they are now accepted
+    and applied.
+  - XSD 1.0: a value constraint on an element whose type has the simple
+    content of a restriction with an inline type through a mixed
+    `<xs:complexContent>` extension is checked against that inline type; a
+    value outside it was accepted.
+
+  Every earlier release has these.
 - Without the `xsd11` feature, an XSD 1.1 schema set refuses every extension
   that merges two all groups (Structures 1.1 §3.4.2.3.3 clause 4.2.3.2),
   written inline or through group references, with a

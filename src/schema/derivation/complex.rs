@@ -769,20 +769,33 @@ fn is_valid_simple_content_restriction_base(
     }
 }
 
-/// Walk the complex type extension chain to find the effective simple content
-/// type key. Returns `None` if there is no simple content type in the chain.
+/// The simple type definition that the {content type} of `type_def` is, or
+/// restricts with the facets of its `<simpleContent>` restrictions: the
+/// nearest simple type along the chain of its content. A `<simpleContent>`
+/// restriction with a `<simpleType>` child starts from that type, every other
+/// step from its base (Structures 1.1 §3.4.2.2, the {simple type definition}
+/// of the content type: "let B be 1.1 the simple type definition
+/// corresponding to the <simpleType> among the [children] of <restriction>
+/// if there is one; 1.2 otherwise (<restriction> has no <simpleType> among
+/// its [children]), the simple type definition which is the {simple type
+/// definition} of the {content type} of the {base type definition}"; XSD 1.0
+/// §3.4.2 alike). `None` when the chain reaches no simple type (complex
+/// content all the way, a mixed base restricted without a `<simpleType>`).
 pub(super) fn effective_simple_content_type_key(
     schema_set: &SchemaSet,
     type_def: &crate::arenas::ComplexTypeDefData,
 ) -> Option<TypeKey> {
-    let mut current_base = type_def.resolved_base_type?;
-    for _ in 0..50 {
-        match current_base {
+    let mut current = type_def;
+    // A derivation chain is finite (circular ones are refused) and holds each
+    // complex type once at most, so it ends within that many steps; the bound
+    // only keeps a broken arena from looping.
+    for _ in 0..=schema_set.arenas.complex_types.len() {
+        match current
+            .resolved_simple_content_type
+            .or(current.resolved_base_type)?
+        {
             TypeKey::Simple(sk) => return Some(TypeKey::Simple(sk)),
-            TypeKey::Complex(ck) => {
-                let ct = schema_set.arenas.complex_types.get(ck)?;
-                current_base = ct.resolved_base_type?;
-            }
+            TypeKey::Complex(ck) => current = schema_set.arenas.complex_types.get(ck)?,
         }
     }
     None
@@ -790,9 +803,20 @@ pub(super) fn effective_simple_content_type_key(
 
 /// Validate simpleContent restriction inline simpleType.
 ///
-/// derivation-ok-restriction clause 2.2.2.1 (§3.4.6.3): let S_B = B's content
-/// type simple type definition and S_T = T's content type simple type definition.
-/// S_T must be validly derived from S_B.
+/// Derivation Valid (Restriction, Complex), Structures 1.1 §3.4.6.3 clause
+/// 2.2.2.1: "Let SB be B.{content type}.{simple type definition}, and ST be
+/// T.{content type}.{simple type definition}. Then ST is validly derived from
+/// SB as defined in Type Derivation OK (Simple) (§3.16.6.3)." XSD 1.0 clause
+/// 5.2.2.1: "The {content type} of the {base type definition} must be a simple
+/// type definition from which the {content type} is validly derived given the
+/// empty set as defined in Type Derivation OK (Simple) (§3.14.6)."
+///
+/// ST restricts the inline `<simpleType>`, and SB is, or restricts, the
+/// simple type [`effective_simple_content_type_key`] gives for the base — the
+/// base's own inline `<simpleType>` when it has one. So the inline type must
+/// be derived from that type: a necessary condition of the clause, and the
+/// whole of it where the base's content type is that type itself (the base
+/// reaches it by extensions only).
 fn validate_simple_content_restriction(
     schema_set: &SchemaSet,
     derived: &crate::arenas::ComplexTypeDefData,
@@ -807,16 +831,14 @@ fn validate_simple_content_restriction(
         return Ok(());
     };
 
-    // Find the base type's effective simple content type
+    // The simple type the base's content type is or restricts
     let Some(base_simple_key) = effective_simple_content_type_key(schema_set, base) else {
         return Ok(());
     };
 
-    // anySimpleType is the ur-type of all simple types — any variety
-    // is a valid restriction.  Per §3.14.6 clause 2, inline list/union
-    // types automatically derive from anySimpleType.  This function
-    // only checks variety compatibility, not facets, so the early
-    // return is safe.
+    // anySimpleType is the ur-type of all simple types: every simple type,
+    // of any variety, is validly derived from it (Type Derivation OK
+    // (Simple) clause 2.2.3 for a list or a union).
     if let TypeKey::Simple(sk) = base_simple_key {
         if sk == schema_set.builtin_types().any_simple_type {
             return Ok(());
@@ -833,46 +855,51 @@ fn validate_simple_content_restriction(
         return Ok(());
     };
 
-    // Check variety compatibility:
-    // A list type cannot restrict an atomic type.
-    // A union type cannot restrict an atomic type (unless it's a restriction of
-    // the base union/atomic via resolved_base_type chain).
-    let derived_variety = inline_st.variety;
-
-    if derived_variety != base_variety {
-        // Different varieties — check if the inline type's base chain leads to
-        // the base simple type (which would mean it's a valid restriction despite
-        // variety difference, e.g. restriction of a union member: Type
-        // Derivation OK (Simple) clause 2.2.4, "B.{variety} = union … D is
-        // validly ·derived· from a type definition M in B's transitive
-        // membership", which `is_type_derived_from` applies).
-        // For the common case (list restricting atomic, union restricting atomic),
-        // this chain walk will NOT find the base type.
-        if let Some(inline_resolved_base) = resolve_inline_simple_type_base(schema_set, inline_st) {
-            if is_type_derived_from(schema_set, inline_resolved_base, base_simple_key) {
-                return Ok(());
-            }
+    // The inline type is derived from the base's simple type: by a chain of
+    // restrictions that leads to it, or from a member of it when it is a
+    // union (Type Derivation OK (Simple) clause 2.2.4, "B.{variety} = union …
+    // D is validly ·derived· from a type definition M in B's transitive
+    // membership", which `is_type_derived_from` applies).
+    let derived_from_base = match derived.resolved_simple_content_type {
+        Some(inline_key) => is_type_derived_from(schema_set, inline_key, base_simple_key),
+        // Not resolved to a type of its own: the base it names.
+        None => {
+            inline_st.variety == base_variety
+                || resolve_inline_simple_type_base(schema_set, inline_st).is_some_and(
+                    |inline_base| is_type_derived_from(schema_set, inline_base, base_simple_key),
+                )
         }
-
-        let location = derived
-            .source
-            .as_ref()
-            .and_then(|s| schema_set.source_maps.locate(s));
-        let type_name = format_type_name(schema_set, derived.name, derived.target_namespace);
-        let base_name = format_type_name(schema_set, base.name, base.target_namespace);
-        return Err(SchemaError::structural(
-            "derivation-ok-restriction",
-            format!(
-                "Complex type '{}' restricting '{}': simpleContent inline type \
-                 has variety {:?} which is not a valid restriction of the base \
-                 type's simple content (variety {:?})",
-                type_name, base_name, derived_variety, base_variety,
-            ),
-            location,
-        ));
+    };
+    if derived_from_base {
+        return Ok(());
     }
 
-    Ok(())
+    let location = derived
+        .source
+        .as_ref()
+        .and_then(|s| schema_set.source_maps.locate(s));
+    let type_name = format_type_name(schema_set, derived.name, derived.target_namespace);
+    let base_name = format_type_name(schema_set, base.name, base.target_namespace);
+    let derived_variety = inline_st.variety;
+    let reason = if derived_variety != base_variety {
+        format!(
+            "has variety {:?} which is not a valid restriction of the base type's simple \
+             content (variety {:?})",
+            derived_variety, base_variety,
+        )
+    } else {
+        "is not derived from the simple type of the base type's content (Type Derivation OK \
+         (Simple))"
+            .to_string()
+    };
+    Err(SchemaError::structural(
+        "derivation-ok-restriction",
+        format!(
+            "Complex type '{}' restricting '{}': simpleContent inline type {}",
+            type_name, base_name, reason,
+        ),
+        location,
+    ))
 }
 
 /// Try to resolve the base type key of an inline SimpleTypeResult.
