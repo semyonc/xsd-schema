@@ -21,9 +21,10 @@
 //! empty, then a pair of mixed or elementOnly … and the ·explicit content·
 //! itself") gives the same results.
 //!
-//! The all-group content models of extensions are compiled by code of the
-//! `xsd11` feature; without it an all group under an extension is compiled
-//! more loosely (see the batch (k) report, "Noticed, not done").
+//! The all-group content models of XSD 1.1 extensions (§3.4.2.3.3 clause
+//! 4.2.3) are compiled by code of the `xsd11` feature, so this file runs with
+//! it; the XSD 1.0 extension of an empty all by a reference to an all group
+//! is checked in every build by `tests/xsd10_empty_all_base_extension.rs`.
 #![cfg(feature = "xsd11")]
 
 use xsd_schema::validation::{
@@ -53,7 +54,7 @@ struct Case {
     /// Whether the schema is valid, per version (1.0, 1.1); `None`: not
     /// checked in XSD 1.0 (this crate's 1.0 reading of an empty `<xs:all/>`
     /// base and of an all-group reference after an all base differs from
-    /// XSD 1.0 §3.4.2; see the batch (k) report, "Noticed, not done").
+    /// XSD 1.0 §3.4.2).
     valid: (Option<bool>, bool),
 }
 

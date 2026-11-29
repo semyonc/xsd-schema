@@ -1309,7 +1309,6 @@ impl<'a> LazyBase<'a> {
     }
 
     /// The base type's content model (compiled on first use).
-    #[cfg_attr(not(feature = "xsd11"), allow(dead_code))]
     fn get(&mut self) -> NfaCompileResult<&ContentModelMatcher> {
         self.compile();
         match self.compiled.as_ref().expect("compiled") {
@@ -1329,7 +1328,11 @@ impl<'a> LazyBase<'a> {
 /// Recognize the XSD 1.0 empty-base xs:all + group-ref-to-all extension
 /// shape (mgO007, mgZ003) and produce its AllGroup matcher. Returns `None`
 /// when the shape doesn't apply, leaving the caller to fall through.
-#[cfg(feature = "xsd11")]
+///
+/// An XSD 1.0 rule, compiled with and without the `xsd11` feature: without
+/// it the type would reach [`compile_nfa_matcher`], which concatenates the
+/// base's (empty) all group with the group reference compiled as an NFA,
+/// and an all group compiled as an NFA makes its elements optional.
 fn try_xsd10_empty_base_all_extension(
     ctx: &mut CompileContext<'_>,
     schema_set: &SchemaSet,
@@ -1934,11 +1937,10 @@ fn compile_content_model_matcher_impl(
     }
 
     // XSD 1.0: empty-base xs:all extended via a top-level group reference to
-    // an xs:all. Without this branch the xsd11-feature path below would
-    // reject the schema even when the SchemaSet runs in XSD 1.0 mode
-    // (mgO007, mgZ003). Per §3.4.2.2 / §3.8 cos-all-limited, the empty base
-    // contributes nothing so the result is the extension's own all-group.
-    #[cfg(feature = "xsd11")]
+    // an xs:all (mgO007, mgZ003). Per §3.4.2.2 / §3.8 cos-all-limited, the
+    // empty base contributes nothing so the result is the extension's own
+    // all-group. Without this branch the standard NFA path below would make
+    // the all group's elements optional, so it is compiled in every build.
     if let Some(matcher) =
         try_xsd10_empty_base_all_extension(&mut ctx, schema_set, type_def, is_extension, &mut base)?
     {
