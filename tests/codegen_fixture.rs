@@ -183,8 +183,12 @@ fn the_fixture_builds_from_clean_and_matches_the_in_process_plans() {
         assert!(out.contains("test result: ok. 6 passed"), "{out}");
         let functions = format!("test result: ok. {functions} passed");
         assert!(out.contains(&functions), "{out}");
-        // The guide's examples (`tests/guide.rs`).
-        assert!(out.contains("test result: ok. 1 passed"), "{out}");
+        // The guide's examples (`tests/guide.rs`; `tests/guide_v11.rs` with
+        // the XSD 1.1 module).
+        assert!(out.contains("test result: ok. 7 passed"), "{out}");
+        if !features.is_empty() {
+            assert!(out.contains("test result: ok. 1 passed"), "{out}");
+        }
         let mut args = vec!["clippy", "--all-targets"];
         args.extend_from_slice(features);
         args.extend_from_slice(&["--", "-D", "warnings"]);
@@ -391,6 +395,59 @@ fn fails_with(o: Output, message: &str) {
     let t = text(&o);
     assert!(!o.status.success(), "the build passed:\n{t}");
     assert!(t.contains(message), "expected {message:?} in:\n{t}");
+}
+
+/// The guide's first build script (`doc/GENERATED_VALIDATION.md`, "A project
+/// from start to end"), as a crate's own `build.rs`: its first `rust,no_run`
+/// block without the lines rustdoc hides.
+fn the_guides_build_script(guide: &str) -> String {
+    let start = guide.find("```rust,no_run\n").expect("a build script") + "```rust,no_run\n".len();
+    let end = start + guide[start..].find("```\n").expect("its end");
+    guide[start..end]
+        .lines()
+        .filter(|l| !l.starts_with("# "))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// The guide's build script, run as the build script of a copy of the fixture
+/// whose schema has a pattern that is not an XSD regular expression, fails
+/// with the message the guide shows ("When the build fails"); the same script
+/// on the fixture as it is builds.
+#[test]
+#[ignore = "runs Cargo on the fixture (minutes)"]
+fn the_guides_build_script_fails_as_the_guide_shows() {
+    let guide =
+        std::fs::read_to_string(crate_root().join("doc/GENERATED_VALIDATION.md")).expect("guide");
+    let dir = work("guide-build");
+    let fixture = fixture_copy(&dir, |m| m);
+    std::fs::write(fixture.join("build.rs"), the_guides_build_script(&guide)).expect("build.rs");
+    std::fs::write(
+        fixture.join("src/lib.rs"),
+        "xsd_schema::include_validator!(pub order);\n",
+    )
+    .expect("lib.rs");
+    ok(cargo(&fixture, None, &["build"]));
+    let common = fixture.join("schemas/order/common/common.xsd");
+    let schema = std::fs::read_to_string(&common).expect("common.xsd");
+    assert!(schema.contains("[A-Z]{2}\\d{3}\""));
+    std::fs::write(
+        &common,
+        schema.replace("[A-Z]{2}\\d{3}\"", "[A-Z]{2}\\d{3}+?\""),
+    )
+    .expect("write");
+    // The line the guide shows, with the crate's directory for `…/orders`.
+    let mark = "<!-- shown; the test the_guides_build_script_fails_as_the_guide_shows";
+    let shown = &guide[guide.find(mark).expect("the shown failure")..];
+    let line = shown
+        .lines()
+        .find(|l| l.starts_with("  Error: "))
+        .expect("the error line")
+        .trim_start();
+    let root = std::fs::canonicalize(&fixture).expect("canonical");
+    let expected = line.replace("…/orders", &root.to_string_lossy());
+    let out = cargo(&fixture, None, &["build"]);
+    fails_with(out, &expected);
 }
 
 const ANOTHER_VERSION: &str = "written by another version of xsd-schema";
