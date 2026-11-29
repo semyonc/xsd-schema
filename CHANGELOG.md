@@ -318,12 +318,25 @@ corpora give the same results.
   value· of the base [attribute] has a {content type} of empty, then a pair
   as per clause 3.1.2 above"): the content type is the group, each element as
   often as the group declares it. The build with `xsd11`, and XSD 1.1 in
-  either build, compiled it so; every earlier release has the defect. Such a
-  type now gets the all group's checks in every build: a group in which a
-  particle with `maxOccurs="0"` names an element that another particle also
-  matches (the same name, or a member of its substitution group) is refused
-  without the feature too (Unique Particle Attribution), as it is with the
-  feature and wherever else such a group is used.
+  either build, compiled it so; every earlier release has the defect.
+- A particle with `minOccurs="0" maxOccurs="0"` takes part in neither Unique
+  Particle Attribution nor Element Declarations Consistent: such an
+  `<element>`, `<group ref>`, `<all>`, `<choice>`, `<sequence>` or `<any>`
+  "corresponds to no component at all" (Structures §3.3.2, §3.7.2, §3.8.2,
+  §3.10.2). Schemas that were refused are now accepted, in every build and
+  under both versions: an `xs:all` with such an `e1` beside a live `e1`, or
+  beside a live element whose substitution group it belongs to ("UPA
+  violation"); a content model of any compositor, also through a group
+  reference, a nested compositor or an extension, with such a declaration of
+  `e1` whose type differs from a live `e1`'s (`cos-element-consistent`); under
+  XSD 1.1, an `xs:all` with such a wildcard beside a wildcard it overlaps.
+  With the `xsd11` feature the type-table rules of Element Declarations
+  Consistent (`xs:alternative`, §3.8.6.3) leave such elements and wildcards
+  out too, so a restriction that forbids by `maxOccurs="0"` an `e1` that has a
+  type table in the base is accepted. A model group definition that is
+  referenced only with `minOccurs="0" maxOccurs="0"` is still checked for
+  Element Declarations Consistent on its own. `maxOccurs="0"` with the default
+  `minOccurs` is still an error (`p-props-correct`).
 
 ### Performance
 

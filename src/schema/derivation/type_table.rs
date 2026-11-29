@@ -12,7 +12,8 @@ use crate::error::{SchemaError, SchemaResult};
 use crate::ids::{ElementKey, NameId, TypeKey};
 #[cfg(feature = "xsd11")]
 use crate::parser::frames::{
-    ComplexContentResult, ParticleResult, ParticleTerm, ProcessContents, WildcardResult,
+    particle_element_slots, particle_is_no_component, ComplexContentResult, ParticleResult,
+    ParticleTerm, ProcessContents, WildcardResult,
 };
 #[cfg(feature = "xsd11")]
 use crate::parser::location::SourceRef;
@@ -220,6 +221,8 @@ pub fn validate_wildcard_element_type_table_consistency(
         return Ok(());
     }
 
+    type Local = (Option<NameId>, NameId, ElementKey, Option<SourceRef>);
+
     /// Walk a particle tree using the parallel `local_keys`/`flat_idx` scheme
     /// from `allocate_content_particle_elements`. For each local element
     /// particle, look up its allocated arena key (where post-resolution
@@ -231,11 +234,48 @@ pub fn validate_wildcard_element_type_table_consistency(
         schema_set: &'a SchemaSet,
         local_keys: &[Option<ElementKey>],
         flat_idx: &mut usize,
-        local_elems: &mut Vec<(Option<NameId>, NameId, ElementKey, Option<SourceRef>)>,
+        local_elems: &mut Vec<Local>,
         wildcards: &mut Vec<&'a WildcardResult>,
+        alone: &mut Vec<(Vec<Local>, Vec<&'a WildcardResult>)>,
         depth: usize,
     ) {
         if depth > schema_set.recursion_bound(100) {
+            return;
+        }
+        // A particle with minOccurs = maxOccurs = 0 is no component (§3.3.2,
+        // §3.7.2, §3.8.2, §3.10.2): it holds no declaration and no wildcard
+        // of {particles}. Its elements keep their slots of `local_keys`.
+        if particle_is_no_component(particle) {
+            *flat_idx += particle_element_slots(particle);
+            // A referenced group's {model group} is a component of its own:
+            // its declarations and wildcards are checked together, apart from
+            // this content model's.
+            if let ParticleTerm::Group(group) = &particle.term {
+                if let Some(ref_qn) = &group.ref_name {
+                    if let Some(group_key) =
+                        schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
+                    {
+                        let mg = &schema_set.arenas.model_groups[group_key];
+                        let mg_ns = mg.target_namespace.or(target_ns);
+                        let (mut own_elems, mut own_wildcards) = (Vec::new(), Vec::new());
+                        let mut group_flat_idx = 0usize;
+                        for child in &mg.particles {
+                            walk_collect(
+                                child,
+                                mg_ns,
+                                schema_set,
+                                &mg.resolved_particle_elements,
+                                &mut group_flat_idx,
+                                &mut own_elems,
+                                &mut own_wildcards,
+                                alone,
+                                depth + 1,
+                            );
+                        }
+                        alone.push((own_elems, own_wildcards));
+                    }
+                }
+            }
             return;
         }
         match &particle.term {
@@ -273,6 +313,7 @@ pub fn validate_wildcard_element_type_table_consistency(
                                 &mut group_flat_idx,
                                 local_elems,
                                 wildcards,
+                                alone,
                                 depth + 1,
                             );
                         }
@@ -289,6 +330,7 @@ pub fn validate_wildcard_element_type_table_consistency(
                             flat_idx,
                             local_elems,
                             wildcards,
+                            alone,
                             depth + 1,
                         );
                     }
@@ -344,9 +386,9 @@ pub fn validate_wildcard_element_type_table_consistency(
             continue;
         };
 
-        let mut local_elems: Vec<(Option<NameId>, NameId, ElementKey, Option<SourceRef>)> =
-            Vec::new();
+        let mut local_elems: Vec<Local> = Vec::new();
         let mut wildcards: Vec<&WildcardResult> = Vec::new();
+        let mut alone: Vec<(Vec<Local>, Vec<&WildcardResult>)> = Vec::new();
         let mut flat_idx = 0usize;
         walk_collect(
             particle,
@@ -356,6 +398,7 @@ pub fn validate_wildcard_element_type_table_consistency(
             &mut flat_idx,
             &mut local_elems,
             &mut wildcards,
+            &mut alone,
             0,
         );
 
@@ -366,63 +409,67 @@ pub fn validate_wildcard_element_type_table_consistency(
             }
         }
 
-        if wildcards.is_empty() {
-            continue;
-        }
-
-        for (l_ns, l_name, l_key, l_source) in &local_elems {
-            let global_key = schema_set.lookup_element(*l_ns, *l_name);
-            let Some(g_key) = global_key else {
-                continue;
-            };
-            // If the local declaration is the global itself (e.g., a ref'd
-            // element resolving back to the same arena key), skip — there's
-            // only one declaration so no inconsistency is possible.
-            if *l_key == g_key {
+        for (local_elems, wildcards) in
+            std::iter::once((&local_elems, &wildcards)).chain(alone.iter().map(|(l, w)| (l, w)))
+        {
+            if wildcards.is_empty() {
                 continue;
             }
-            let l_decl = &schema_set.arenas.elements[*l_key];
-            let g_decl = &schema_set.arenas.elements[g_key];
-
-            // The wildcard must be lax/strict (skip wildcards bypass the EDC
-            // per wild080) AND admit (l_ns, l_name).
-            let admitted = wildcards.iter().any(|wc| {
-                if matches!(wc.process_contents, ProcessContents::Skip) {
-                    return false;
-                }
-                // A wildcard reached through a model group of another
-                // namespace keeps the meaning of `##other` /
-                // `##targetNamespace` of its own schema document (§3.10.2.2).
-                let wc_ns = schema_set.wildcard_target_namespace(wc.source.as_ref(), target_ns);
-                wildcard_result_admits_qname(wc, wc_ns, *l_ns, *l_name)
-            });
-            if !admitted {
-                continue;
-            }
-
-            if !alternatives_equivalent(&l_decl.alternatives, &g_decl.alternatives, schema_set) {
-                let location = schema_set
-                    .locate(l_source.as_ref())
-                    .or_else(|| schema_set.locate(ct.source.as_ref()));
-                let qname = match l_ns {
-                    Some(ns) => format!(
-                        "{{{}}}:{}",
-                        schema_set.name_table.resolve_ref(*ns),
-                        schema_set.name_table.resolve_ref(*l_name),
-                    ),
-                    None => schema_set.name_table.resolve_ref(*l_name).to_string(),
+            for (l_ns, l_name, l_key, l_source) in local_elems {
+                let global_key = schema_set.lookup_element(*l_ns, *l_name);
+                let Some(g_key) = global_key else {
+                    continue;
                 };
-                return Err(SchemaError::structural(
-                    "cos-element-consistent",
-                    format!(
-                        "Local element '{}' is in the same content model as a strict/lax \
-                         wildcard that admits its expanded name; the local element's type \
-                         table is not equivalent to that of the top-level declaration of \
-                         the same name (§3.8.6.3 / cos-element-consistent)",
-                        qname
-                    ),
-                    location,
-                ));
+                // If the local declaration is the global itself (e.g., a ref'd
+                // element resolving back to the same arena key), skip — there's
+                // only one declaration so no inconsistency is possible.
+                if *l_key == g_key {
+                    continue;
+                }
+                let l_decl = &schema_set.arenas.elements[*l_key];
+                let g_decl = &schema_set.arenas.elements[g_key];
+
+                // The wildcard must be lax/strict (skip wildcards bypass the EDC
+                // per wild080) AND admit (l_ns, l_name).
+                let admitted = wildcards.iter().any(|wc| {
+                    if matches!(wc.process_contents, ProcessContents::Skip) {
+                        return false;
+                    }
+                    // A wildcard reached through a model group of another
+                    // namespace keeps the meaning of `##other` /
+                    // `##targetNamespace` of its own schema document (§3.10.2.2).
+                    let wc_ns = schema_set.wildcard_target_namespace(wc.source.as_ref(), target_ns);
+                    wildcard_result_admits_qname(wc, wc_ns, *l_ns, *l_name)
+                });
+                if !admitted {
+                    continue;
+                }
+
+                if !alternatives_equivalent(&l_decl.alternatives, &g_decl.alternatives, schema_set)
+                {
+                    let location = schema_set
+                        .locate(l_source.as_ref())
+                        .or_else(|| schema_set.locate(ct.source.as_ref()));
+                    let qname = match l_ns {
+                        Some(ns) => format!(
+                            "{{{}}}:{}",
+                            schema_set.name_table.resolve_ref(*ns),
+                            schema_set.name_table.resolve_ref(*l_name),
+                        ),
+                        None => schema_set.name_table.resolve_ref(*l_name).to_string(),
+                    };
+                    return Err(SchemaError::structural(
+                        "cos-element-consistent",
+                        format!(
+                            "Local element '{}' is in the same content model as a strict/lax \
+                             wildcard that admits its expanded name; the local element's type \
+                             table is not equivalent to that of the top-level declaration of \
+                             the same name (§3.8.6.3 / cos-element-consistent)",
+                            qname
+                        ),
+                        location,
+                    ));
+                }
             }
         }
     }
@@ -452,6 +499,9 @@ fn walk_collect_local_elements(
     flat_idx: &mut usize,
     out: &mut Vec<LocalElementEntry>,
 ) {
+    if particle_is_no_component(particle) {
+        return;
+    }
     if let ParticleTerm::Group(group) = &particle.term {
         walk_group_local_elements(&group.particles, target_ns, local_keys, flat_idx, out);
     }
@@ -466,6 +516,13 @@ fn walk_group_local_elements(
     out: &mut Vec<LocalElementEntry>,
 ) {
     for p in particles {
+        // No component (minOccurs = maxOccurs = 0): no declaration of the
+        // content model, so neither a duplicate nor the restriction of a
+        // base's declaration; its elements keep their slots.
+        if particle_is_no_component(p) {
+            *flat_idx += particle_element_slots(p);
+            continue;
+        }
         match &p.term {
             ParticleTerm::Element(elem) if elem.ref_name.is_none() => {
                 if let Some(Some(elem_key)) = local_keys.get(*flat_idx) {

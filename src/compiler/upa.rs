@@ -27,6 +27,7 @@ use crate::types::complex::{not_qnames_exclude, other_matches_namespace, Namespa
 
 use super::all_group::AllGroupModel;
 use super::nfa::{NfaTable, NfaTerm, StateId, TransitionKind};
+use super::particle::MaxOccurs;
 use super::substitution::{
     build_substitution_group_map, build_substitution_group_map_with_abstract, SubstitutableNameSet,
     SubstitutionGroupMap,
@@ -780,6 +781,12 @@ pub(crate) fn check_all_group_upa_with_substitutions(
     let mut elements: Vec<ReachableTerm> = Vec::new();
     let mut wildcards: Vec<ReachableTerm> = Vec::new();
     for particle in &model.particles {
+        // An `<element>` or `<any>` with minOccurs = maxOccurs = 0 "corresponds
+        // to no component at all" (Structures §3.3.2, §3.10.2; XSD 1.0 alike):
+        // it is no particle of the group, so it competes with none.
+        if particle.min_occurs == 0 && particle.max_occurs == MaxOccurs::Bounded(0) {
+            continue;
+        }
         let reachable = ReachableTerm {
             term: particle.term.clone(),
             origin: particle.source.clone(),
