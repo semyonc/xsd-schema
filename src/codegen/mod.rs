@@ -292,12 +292,21 @@ impl Configuration {
                 .or(f.schema_location())
                 .unwrap_or_default()
                 .to_string();
-            if is_remote(&location) && f.schema_location().is_none() {
+            // A remote location the schema does not write is the catalog's:
+            // for an import that names none, or after the one it names could
+            // not be read.
+            let written_remote = f.schema_location().is_some_and(is_remote);
+            if is_remote(&location) && !written_remote {
+                let written = match f.schema_location() {
+                    Some(w) if !w.is_empty() => format!("could not read {w}, and "),
+                    _ => format!(
+                        "the import of {} names no schemaLocation, and ",
+                        f.namespace().unwrap_or("no namespace")
+                    ),
+                };
                 warnings.push(format!(
-                    "the import of {} names no schemaLocation, and the catalog's location for \
-                     it, {location}, is remote: not read (`Configuration::map_location` from \
-                     that location reads it from a file)",
-                    f.namespace().unwrap_or("no namespace")
+                    "{written}the catalog's location for it, {location}, is remote: not read \
+                     (`Configuration::map_location` from that location reads it from a file)"
                 ));
             } else if is_remote(&location) {
                 remote.insert(location);
@@ -365,8 +374,9 @@ impl Configuration {
         for pair in documents.windows(2) {
             if pair[0].0 == pair[1].0 {
                 return Err(format!(
-                    "xsd-schema codegen: two schema documents are named {}: give them locations \
-                     of their own",
+                    "xsd-schema codegen: two schema documents are named {}: a link to a directory \
+                     on the way, and `..` after it, lead the locations the documents write to two \
+                     files; give them locations of their own",
                     pair[0].0
                 ));
             }

@@ -88,7 +88,10 @@ fn plan_source_fingerprint() {
         }
     };
     for (key, path) in &keyed {
-        let content = std::fs::read(path).expect("read a source file");
+        // A file the compiler cannot read either is no source of this build.
+        let Ok(content) = std::fs::read(path) else {
+            continue;
+        };
         eat(key.as_bytes());
         eat(&[0]);
         eat(&(content.len() as u64).to_le_bytes());

@@ -551,3 +551,75 @@ fn a_mapping_to_a_missing_file_is_an_error() {
     let err = c.generate(dir.path()).err().expect("refused");
     assert!(err.contains("no such file"), "{err}");
 }
+
+#[test]
+fn the_catalogs_remote_location_after_a_missing_local_one_is_a_warning() {
+    // The import names a local file that is not there; the resolver then
+    // tries the catalog's location, which is remote. The schema writes no
+    // remote location: a warning, as in process.
+    let dir = TempDir::new("xsi_local");
+    dir.write(
+        "schema.xsd",
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:import namespace="http://www.w3.org/2001/XMLSchema-instance"
+              schemaLocation="lib/XMLSchema-instance.xsd"/>
+          <xs:element name="r" type="xs:string"/>
+        </xs:schema>"#,
+    );
+    let mut c = Configuration::new();
+    c.schema("schema.xsd").module("m");
+    let g = c.generate(dir.path()).expect("generated");
+    assert!(
+        g.warnings
+            .iter()
+            .any(|w| w.contains("lib/XMLSchema-instance.xsd") && w.contains("catalog")),
+        "{:?}",
+        g.warnings
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn two_documents_one_key_through_a_link_is_an_error_naming_it() {
+    // `schemas` links to `../vendor/schemas`; `schemas/inner.xsd` includes
+    // `../common.xsd`, which on disk is `vendor/common.xsd`, while the crate
+    // has a `common.xsd` of its own: one key, two documents.
+    let base = TempDir::new("symdotdot");
+    let krate = base.path().join("crate");
+    let vendor = base.path().join("vendor");
+    std::fs::create_dir_all(vendor.join("schemas")).expect("vendor");
+    std::fs::create_dir_all(&krate).expect("crate");
+    let st = |name: &str| {
+        format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:simpleType name="{name}"><xs:restriction base="xs:string"/></xs:simpleType>
+            </xs:schema>"#
+        )
+    };
+    std::fs::write(krate.join("common.xsd"), st("A")).expect("a");
+    std::fs::write(vendor.join("common.xsd"), st("B")).expect("b");
+    std::fs::write(
+        vendor.join("schemas/inner.xsd"),
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:include schemaLocation="../common.xsd"/>
+        </xs:schema>"#,
+    )
+    .expect("inner");
+    std::fs::write(
+        krate.join("main.xsd"),
+        br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:include schemaLocation="common.xsd"/>
+          <xs:include schemaLocation="schemas/inner.xsd"/>
+          <xs:element name="a" type="A"/>
+        </xs:schema>"#,
+    )
+    .expect("main");
+    std::os::unix::fs::symlink(vendor.join("schemas"), krate.join("schemas")).expect("link");
+    let mut c = Configuration::new();
+    c.schema("main.xsd").module("m");
+    let err = c.generate(&krate).err().expect("refused");
+    assert!(
+        err.contains("two schema documents are named common.xsd"),
+        "{err}"
+    );
+}
