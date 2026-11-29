@@ -4392,7 +4392,15 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         });
     }
 
-    /// Validate a text content event
+    /// Validate a text content event: character data that is not (only) white
+    /// space, or a CDATA section, whatever its characters.
+    ///
+    /// Under an empty {content type} any character is an error, white space
+    /// included (cvc-complex-type clause 2.1; Structures 1.1 §3.4.4.2 clause
+    /// 1.1: "E has no character or element information item \[children\]"),
+    /// as in [`validate_whitespace`](Self::validate_whitespace): the
+    /// content-type check does not depend on which of the two methods the
+    /// characters arrive through.
     pub fn validate_text(&mut self, text: &str) {
         if self.operational_failure.is_some() {
             return;
@@ -4413,39 +4421,39 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let has_non_ws = !text.trim().is_empty();
 
         if let Some(ev_state) = self.validation_stack.last_mut() {
-            // 1. Check content type
-            if has_non_ws {
-                match ev_state.content_type {
-                    Some(ContentType::Empty) => {
-                        let elem_name = self
-                            .schema_set
-                            .name_table
-                            .resolve(ev_state.local_name)
-                            .to_string();
-                        pending_errors.push((
-                            "cvc-complex-type.2.1",
-                            format!(
-                                "Element '{}' has empty content type but text was found",
-                                elem_name,
-                            ),
-                        ));
-                    }
-                    Some(ContentType::ElementOnly) => {
-                        let elem_name = self
-                            .schema_set
-                            .name_table
-                            .resolve(ev_state.local_name)
-                            .to_string();
-                        pending_errors.push((
-                            "cvc-complex-type.2.3",
-                            format!(
-                                "Element '{}' has element-only content but non-whitespace text was found",
-                                elem_name,
-                            ),
-                        ));
-                    }
-                    _ => {}
+            // 1. Check content type. Empty content takes no character at all,
+            // white space included (a CDATA section of white space arrives
+            // here); element-only content takes white space.
+            match ev_state.content_type {
+                Some(ContentType::Empty) if !text.is_empty() => {
+                    let elem_name = self
+                        .schema_set
+                        .name_table
+                        .resolve(ev_state.local_name)
+                        .to_string();
+                    pending_errors.push((
+                        "cvc-complex-type.2.1",
+                        format!(
+                            "Element '{}' has empty content type but text was found",
+                            elem_name,
+                        ),
+                    ));
                 }
+                Some(ContentType::ElementOnly) if has_non_ws => {
+                    let elem_name = self
+                        .schema_set
+                        .name_table
+                        .resolve(ev_state.local_name)
+                        .to_string();
+                    pending_errors.push((
+                        "cvc-complex-type.2.3",
+                        format!(
+                            "Element '{}' has element-only content but non-whitespace text was found",
+                            elem_name,
+                        ),
+                    ));
+                }
+                _ => {}
             }
 
             // 2. Check xsi:nil — per cvc-elt.3.2.1 (XSD 1.1 §3.3.4.3),
@@ -4503,7 +4511,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
     /// Validate a whitespace-only text event
     ///
-    /// Whitespace is always allowed in element-only content (it is insignificant).
+    /// Whitespace is allowed in element-only content (it is insignificant), and
+    /// refused under an empty {content type}, as by
+    /// [`validate_text`](Self::validate_text).
     pub fn validate_whitespace(&mut self, text: &str) {
         if self.operational_failure.is_some() {
             return;

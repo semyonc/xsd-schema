@@ -190,6 +190,19 @@ corpora give the same results.
   before the end, a last character with unused bits set, any other character.
   The octets, and so `length`, `enumeration`, `fixed` and identity
   constraints, do not depend on the spaces; a `pattern` sees them.
+- White space in a CDATA section is character content, and an element whose
+  content type is empty (for example a complex type without content, with
+  attributes only, or whose particle has `minOccurs="0" maxOccurs="0"`)
+  takes none:
+  `<doc><![CDATA[ ]]></doc>` is invalid there, as `<doc> </doc>` already was
+  (XSD 1.0 cvc-complex-type clause 2.1; Structures 1.1 §3.4.4.2 clause 1.1:
+  "E has no character or element information item [children]"). The
+  streaming reader (`drive_quick_xml` and its variants, and the typed
+  document builder) accepted it; the navigator drivers refused it. Documents
+  that were valid become invalid; every earlier release has the defect.
+  `ValidationRuntime::validate_text` now reports `cvc-complex-type.2.1` for
+  white space under an empty content type, as `validate_whitespace` does; an
+  empty CDATA section adds no character and is no error there.
 - A `fixed` value of a type whose values can be `xs:QName`s (also a union
   with such a member type, or a list of one) is compared with the instance by
   value, the literal read with the namespace bindings of its declaration

@@ -291,6 +291,63 @@ fn test_text_in_empty_content() {
 }
 
 #[test]
+fn test_white_space_in_empty_content_through_either_method() {
+    // cvc-complex-type clause 2.1: empty content has no character [children],
+    // white space included, whichever method the characters arrive through
+    // (a CDATA section of white space comes through `validate_text`). An
+    // empty run is no character; element-only content takes white space.
+    let schema_set = load_schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="root">
+                <xs:complexType>
+                    <xs:sequence>
+                        <xs:element name="empty" minOccurs="0"><xs:complexType/></xs:element>
+                        <xs:element name="only" minOccurs="0">
+                            <xs:complexType><xs:sequence><xs:element name="c" minOccurs="0"/></xs:sequence></xs:complexType>
+                        </xs:element>
+                    </xs:sequence>
+                </xs:complexType>
+            </xs:element>
+        </xs:schema>"#,
+    );
+    let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+    let ns = empty_ns_context();
+    let run = |child: &str, text: &str, as_text: bool| {
+        let mut v = validator.start_run(TestSink::new());
+        v.validate_element("root", "", None, None, &ns);
+        v.validate_end_of_attributes();
+        v.validate_element(child, "", None, None, &ns);
+        v.validate_end_of_attributes();
+        if as_text {
+            v.validate_text(text);
+        } else {
+            v.validate_whitespace(text);
+        }
+        v.validate_end_element();
+        v.validate_end_element();
+        v.end_validation().ok();
+        v.sink
+            .errors
+            .iter()
+            .map(|e| e.constraint.to_string())
+            .collect::<Vec<_>>()
+    };
+    for as_text in [true, false] {
+        for text in [" ", "\t", "\n", " \r\n "] {
+            assert_eq!(
+                run("empty", text, as_text),
+                ["cvc-complex-type.2.1"],
+                "{text:?} {as_text}"
+            );
+            assert!(run("only", text, as_text).is_empty(), "{text:?} {as_text}");
+        }
+        assert!(run("empty", "", as_text).is_empty(), "{as_text}");
+    }
+    assert_eq!(run("empty", "x", true), ["cvc-complex-type.2.1"]);
+    assert_eq!(run("only", "x", true), ["cvc-complex-type.2.3"]);
+}
+
+#[test]
 fn test_state_machine_attribute_before_element() {
     let schema_set = load_schema(
         r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
