@@ -640,6 +640,43 @@ fn a_mapped_documents_relative_include_is_keyed_under_its_url() {
     the_fallback_is_the_generators_set(&c, &g);
 }
 
+/// A mapped location written with a fragment: mapped with or without it,
+/// the document is embedded under the location without it, and the fallback
+/// finds it.
+#[test]
+fn a_mapped_location_written_with_a_fragment() {
+    for from in [
+        "https://example.com/v/1.0/v.xsd",
+        "https://example.com/v/1.0/v.xsd#v1",
+    ] {
+        let dir = TempDir::new("mapfrag");
+        dir.write(
+            "main.xsd",
+            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:v="urn:v">
+              <xs:import namespace="urn:v" schemaLocation="https://example.com/v/1.0/v.xsd#v1"/>
+              <xs:element name="r" type="v:T"/>
+            </xs:schema>"#,
+        );
+        dir.write(
+            "vendor/v.xsd",
+            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:v">
+              <xs:simpleType name="T"><xs:restriction base="xs:string"/></xs:simpleType>
+            </xs:schema>"#,
+        );
+        let mut c = Configuration::new();
+        c.schema("main.xsd")
+            .module("m")
+            .map_location(from, "vendor/v.xsd");
+        let g = c.generate(dir.path()).expect(from);
+        assert_eq!(
+            keys(&g.source),
+            ["https://example.com/v/1.0/v.xsd", "main.xsd"]
+        );
+        drop(dir);
+        the_fallback_is_the_generators_set(&c, &g);
+    }
+}
+
 #[test]
 fn a_location_to_map_is_an_absolute_uri() {
     let dir = order_tree("relfrom");

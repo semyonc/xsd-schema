@@ -604,7 +604,7 @@ impl Configuration {
         for (from, to) in froms {
             let target = canonical_or_joined(&root.join(to));
             out.entry(target)
-                .or_insert_with(|| crate::parser::uri::normalize(from));
+                .or_insert_with(|| crate::parser::uri::normalize(without_fragment(from)));
         }
         out
     }
@@ -618,7 +618,7 @@ impl Configuration {
                 .map(|(from, to)| {
                     (
                         from.clone(),
-                        crate::parser::uri::normalize(from),
+                        crate::parser::uri::normalize(without_fragment(from)),
                         canonical_or_joined(&root.join(to)),
                     )
                 })
@@ -1112,6 +1112,11 @@ fn lexical_key(path: &Path, manifest: &Path, root: &Path) -> String {
     relative_key(&path, manifest)
 }
 
+/// `location` without its `#fragment`.
+fn without_fragment(location: &str) -> &str {
+    location.split('#').next().unwrap_or(location)
+}
+
 /// The modules this process (a build script) generated.
 static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -1157,12 +1162,15 @@ struct MapRewriter {
 }
 
 impl MapRewriter {
-    /// The file a mapped location is read from.
+    /// The file a mapped location is read from. A fragment names a part of
+    /// a document, not another one: it takes no part in the comparison (nor
+    /// in the key the document is embedded under).
     fn rewrite(&self, request: &LocationRequest<'_>) -> Option<String> {
-        let normalized = crate::parser::uri::scheme(request.location)
-            .map(|_| crate::parser::uri::normalize(request.location));
+        let location = without_fragment(request.location);
+        let normalized =
+            crate::parser::uri::scheme(location).map(|_| crate::parser::uri::normalize(location));
         let (from, _, to) = self.maps.iter().find(|(from, norm, _)| {
-            request.location == from || normalized.as_deref() == Some(norm.as_str())
+            location == without_fragment(from) || normalized.as_deref() == Some(norm.as_str())
         })?;
         lock(&self.used).insert(from.clone());
         Some(to.clone())
