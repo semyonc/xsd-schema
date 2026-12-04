@@ -826,6 +826,8 @@ impl<'a> Builder<'a> {
                             continue;
                         }
                         let ch = self.plan.checks[u.check as usize];
+                        // An `Any` check's value is its literal (never a
+                        // list's or a union's: see `CheckKind::Any`).
                         let literal_is_value =
                             ch.kind == CheckKind::Any || self.literal_valued.contains(&u.check);
                         if !literal_is_value || self.valued_attrs.contains(&(ty, attr)) {
@@ -1684,7 +1686,7 @@ impl<'a> Builder<'a> {
         let id = self.push_check(plan);
         if !matches!(
             plan.kind,
-            CheckKind::Value | CheckKind::Any | CheckKind::List
+            CheckKind::Value | CheckKind::Any | CheckKind::List | CheckKind::Union
         ) {
             let label = self.type_label(tk);
             let why = self.value_reason(tk, plan.kind);
@@ -1757,10 +1759,10 @@ impl<'a> Builder<'a> {
             return Self::simple_check(CheckKind::Uncovered, delegate);
         };
         let mut head = self.simple_type_check(sk, Some(outer_ws), delegate);
-        if head.kind == CheckKind::List {
-            // A list's own check, with no restriction of simple content on
-            // top: those facets would read the list value, which a chain of
-            // checks does not carry.
+        if matches!(head.kind, CheckKind::List | CheckKind::Union) {
+            // A list's or a union's own check, with no restriction of simple
+            // content on top: those facets would read the list or union
+            // value, which a chain of checks does not carry.
             return if layers.is_empty() {
                 head
             } else {
@@ -1824,6 +1826,14 @@ impl<'a> Builder<'a> {
             .is_some_and(|d| d.variety == SimpleTypeVariety::List)
         {
             return self.list_check(sk, delegate);
+        }
+        if set
+            .arenas
+            .simple_types
+            .get(sk)
+            .is_some_and(|d| d.variety == SimpleTypeVariety::Union)
+        {
+            return self.union_check(sk, delegate);
         }
         let Some(builtin) = self.builtin_of(sk) else {
             return Self::simple_check(CheckKind::Uncovered, delegate);
@@ -1900,6 +1910,9 @@ impl<'a> Builder<'a> {
         let ic = self.plan.checks[item as usize];
         match ic.kind {
             CheckKind::Value | CheckKind::Any if ic.flags & CHECK_ID == 0 && ic.next == NONE => {}
+            // A union of atomic types (Datatypes §2.4.1.2: its basic members
+            // are atomic), no list among them.
+            CheckKind::Union if !self.union_has_list(&ic) => {}
             CheckKind::Delegate => return Self::simple_check(CheckKind::Delegate, delegate),
             _ => return uncovered,
         }
@@ -1937,15 +1950,109 @@ impl<'a> Builder<'a> {
             CheckKind::Value | CheckKind::Any => {}
             _ => return c,
         }
-        if c.kind == CheckKind::Any && ic.kind == CheckKind::Any && min == 0 && max == u64::MAX {
-            // Every list of any items: every value.
-            return c;
-        }
         c.kind = CheckKind::List;
         c.min_len = min as u32;
         c.max_len = if max == u64::MAX { NONE } else { max as u32 };
         c.next = item;
         c
+    }
+
+    /// The check of a union type's value, as `validate_union_type` validates
+    /// it (Datatypes §2.4.1.3): the member types are tried in order, the
+    /// first that takes the value decides, and the union's own facets are
+    /// checked on that member's value (`check_union_facets`). Its patterns
+    /// read the collapsed lexical value, whichever member took it; without an
+    /// enumeration or an assertion on the union, a value is therefore valid
+    /// when some member takes it and the collapsed value matches the
+    /// patterns. A member the plan does not check (an `xs:ID`, whose value
+    /// would count at document level; a reference, a QName, a NOTATION)
+    /// leaves the union uncovered, since the first member that takes a value
+    /// decides what it is. A member only the delegating tier checks decides
+    /// nothing; a member union with no patterns stands for its members.
+    fn union_check(&mut self, sk: SimpleTypeKey, delegate: u32) -> CheckPlan {
+        let set = self.set;
+        let uncovered = Self::simple_check(CheckKind::Uncovered, delegate);
+        let to_delegate = Self::simple_check(CheckKind::Delegate, delegate);
+        let Some(d) = set.arenas.simple_types.get(sk) else {
+            return uncovered;
+        };
+        if d.resolved_member_types.is_empty() {
+            return uncovered;
+        }
+        let mut members = Vec::new();
+        let mut decided = false;
+        for &m in &d.resolved_member_types {
+            if !matches!(m, TypeKey::Simple(_)) {
+                return uncovered;
+            }
+            let id = self.check(m);
+            let mc = self.plan.checks[id as usize];
+            match mc.kind {
+                CheckKind::Value | CheckKind::Any
+                    if mc.flags & CHECK_ID == 0 && mc.next == NONE =>
+                {
+                    decided = true;
+                    members.push(id);
+                }
+                CheckKind::List => {
+                    decided = true;
+                    members.push(id);
+                }
+                CheckKind::Union if mc.pat_start == mc.pat_end => {
+                    decided = true;
+                    let inner = &self.plan.members[mc.min_len as usize..mc.max_len as usize];
+                    members.extend_from_slice(inner);
+                }
+                CheckKind::Union | CheckKind::Delegate => members.push(id),
+                _ => return uncovered,
+            }
+        }
+        if !decided {
+            return to_delegate;
+        }
+        // The union's own facets: patterns only. An enumeration compares
+        // values of the member that took the value.
+        let facets = set.effective_facets(sk);
+        let mut own = crate::types::facets::FacetSet {
+            patterns: facets.patterns.clone(),
+            ..Default::default()
+        };
+        let mut rest = (*facets).clone();
+        rest.patterns.clear();
+        if !rest.is_empty() {
+            return to_delegate;
+        }
+        own.patterns.retain(|s| !s.is_empty());
+        let mut c = self.value_check(
+            XmlTypeCode::String,
+            &own,
+            Ws::Collapse,
+            self.version,
+            false,
+            delegate,
+        );
+        match c.kind {
+            CheckKind::Value | CheckKind::Any => {}
+            _ => return c,
+        }
+        // Even where a member takes every value, the check stays a union's:
+        // an `Any` check says that the value is the literal (an `xs:unique`
+        // compares such values as bytes), and a union's value is the value
+        // of the member that takes the literal first.
+        let start = self.plan.members.len() as u32;
+        self.plan.members.extend(members);
+        c.kind = CheckKind::Union;
+        c.min_len = start;
+        c.max_len = self.plan.members.len() as u32;
+        c.next = NONE;
+        c
+    }
+
+    /// Whether one of the union check `c`'s members is a list.
+    fn union_has_list(&self, c: &CheckPlan) -> bool {
+        self.plan.members[c.min_len as usize..c.max_len as usize]
+            .iter()
+            .any(|&m| self.plan.checks[m as usize].kind == CheckKind::List)
     }
 
     /// A `Value` check of a value of the built-in datatype `code` against
@@ -2261,7 +2368,7 @@ impl<'a> Builder<'a> {
                         .get(&item)
                         .and_then(|&c| self.plan.checks.get(c as usize))
                         .is_some_and(|c| {
-                            matches!(c.kind, CheckKind::Value | CheckKind::Any)
+                            matches!(c.kind, CheckKind::Value | CheckKind::Any | CheckKind::Union)
                                 && c.flags & CHECK_ID == 0
                         });
                     // The item type keeps the list out, or else the list's
@@ -2276,7 +2383,39 @@ impl<'a> Builder<'a> {
                         "a facet or datatype the plan does not check".into()
                     };
                 }
-                SimpleTypeVariety::Union => return "union".into(),
+                SimpleTypeVariety::Union => {
+                    // The first member the plan does not check, or else the
+                    // union's own facets, or a restriction of simple content
+                    // over it.
+                    let mut decided = false;
+                    for &m in &d.resolved_member_types {
+                        let mc = self
+                            .check_memo
+                            .get(&m)
+                            .and_then(|&c| self.plan.checks.get(c as usize));
+                        match mc {
+                            Some(c)
+                                if c.flags & CHECK_ID == 0 && c.kind != CheckKind::Uncovered =>
+                            {
+                                decided |= c.kind != CheckKind::Delegate;
+                            }
+                            Some(c) => return format!("union of {}", self.value_reason(m, c.kind)),
+                            None => return "union".into(),
+                        }
+                    }
+                    let facets = set.effective_facets(sk);
+                    return if !decided {
+                        "union of values the plan does not check".into()
+                    } else if facets.enumeration.is_some() {
+                        "union with an enumeration".into()
+                    } else if !facets.assertions.is_empty() {
+                        "assertion facet".into()
+                    } else if matches!(tk, TypeKey::Complex(_)) {
+                        "a restriction of union content".into()
+                    } else {
+                        "a facet or datatype the plan does not check".into()
+                    };
+                }
                 _ => {}
             }
         }

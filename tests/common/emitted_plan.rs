@@ -347,6 +347,7 @@ fn check_kind(w: &str) -> Result<CheckKind, String> {
             ("Value", Value),
             ("Delegate", Delegate),
             ("List", List),
+            ("Union", Union),
         ],
     )
 }
@@ -625,6 +626,7 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         Ok(b)
     })?;
     let enum_literals = all(take("ENUM_LITERALS")?, u32_of)?;
+    let members = all(take("MEMBERS")?, u32_of)?;
     let literals = all(take("LITERALS")?, span)?;
     let pattern_steps = all(take("PATTERN_STEPS")?, |v| {
         let mut f = Fields::of(v, "PatternStep")?;
@@ -696,6 +698,7 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         checks,
         bounds,
         enum_literals,
+        members,
         literals,
         pattern_steps,
         patterns,

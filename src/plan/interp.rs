@@ -22,6 +22,7 @@ use crate::xml::ParseLimits;
 use crate::xml_entity::resolve_general_ref_in;
 
 use super::model::*;
+use super::unions::check_union;
 use super::values::{check_list, check_value, is_xml_space, normalize};
 
 const XSI_NAMESPACE: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
@@ -1228,6 +1229,17 @@ fn run_check<T: ValueTier>(
             // A list is a head with no further check (`next` is its items').
             CheckKind::List => {
                 return match check_list(plan, c, value, &mut s.norm) {
+                    Ok(()) => Ok(()),
+                    Err(e) if !tier.delegating() => {
+                        tier.stopped(Stop::Check(id));
+                        Err(e)
+                    }
+                    Err(_) => fallback(tier),
+                };
+            }
+            // A union is a head with no further check either.
+            CheckKind::Union => {
+                return match check_union(plan, c, value, clean, true, &mut s.norm) {
                     Ok(()) => Ok(()),
                     Err(e) if !tier.delegating() => {
                         tier.stopped(Stop::Check(id));

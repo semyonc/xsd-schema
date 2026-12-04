@@ -2162,7 +2162,8 @@ fn list_values_take_what_the_runtime_takes() {
         ("<l:e>2 1</l:e>", false, false),
         ("<l:a>a b a</l:a>", true, true),
         ("<l:a>a c</l:a>", false, false),
-        ("<l:u>1 2024-01-01</l:u>", true, false),
+        ("<l:u>1 2024-01-01</l:u>", true, true),
+        ("<l:u>1 x</l:u>", false, false),
         ("<l:id>x1 x2</l:id>", true, false),
         ("<l:n>a b:c d.e</l:n>", true, true),
         ("<l:n>a ,</l:n>", false, false),
@@ -2187,7 +2188,6 @@ fn list_values_take_what_the_runtime_takes() {
         // restriction over list content.
         for why in [
             "(list of ID)",
-            "(list of union)",
             "(list of IDREF)",
             "(a restriction of list content)",
         ] {
@@ -2204,6 +2204,212 @@ fn list_values_take_what_the_runtime_takes() {
             assert_eq!(
                 (dynamic_valid(&validator, doc.as_bytes()), shipped),
                 (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, &doc)
+            );
+        }
+    }
+}
+
+const UNIONS: &str = r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:u="urn:u" targetNamespace="urn:u" elementFormDefault="qualified">
+  <xs:simpleType name="IntOrDate"><xs:union memberTypes="xs:int xs:date"/></xs:simpleType>
+  <xs:simpleType name="Lang">
+    <xs:union memberTypes="xs:language">
+      <xs:simpleType><xs:restriction base="xs:string"><xs:enumeration value=""/></xs:restriction></xs:simpleType>
+    </xs:union>
+  </xs:simpleType>
+  <xs:simpleType name="Pat">
+    <xs:restriction base="u:IntOrDate"><xs:pattern value="\d+"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="Enum">
+    <xs:restriction base="u:IntOrDate"><xs:enumeration value="1"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="WithId"><xs:union memberTypes="xs:ID xs:int"/></xs:simpleType>
+  <xs:simpleType name="WithQName"><xs:union memberTypes="xs:QName xs:int"/></xs:simpleType>
+  <xs:simpleType name="WithIdref"><xs:union memberTypes="xs:IDREF xs:int"/></xs:simpleType>
+  <xs:simpleType name="Nested"><xs:union memberTypes="u:IntOrDate xs:boolean"/></xs:simpleType>
+  <xs:simpleType name="NestedPat"><xs:union memberTypes="u:Pat xs:boolean"/></xs:simpleType>
+  <xs:simpleType name="Digit">
+    <xs:restriction base="xs:string"><xs:pattern value="\d"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="StrFirst"><xs:union memberTypes="u:Digit xs:int"/></xs:simpleType>
+  <xs:simpleType name="Small">
+    <xs:restriction base="xs:int"><xs:maxInclusive value="9"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="Ints"><xs:list itemType="xs:int"/></xs:simpleType>
+  <xs:simpleType name="ListMember"><xs:union memberTypes="u:Ints xs:boolean"/></xs:simpleType>
+  <xs:simpleType name="ListOfUnion"><xs:list itemType="u:IntOrDate"/></xs:simpleType>
+  <xs:simpleType name="AnyMember"><xs:union memberTypes="u:Small xs:string"/></xs:simpleType>
+  <xs:complexType name="SC">
+    <xs:simpleContent><xs:extension base="u:IntOrDate">
+      <xs:attribute name="a" type="u:Lang"/>
+    </xs:extension></xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="SCR">
+    <xs:simpleContent><xs:restriction base="u:SC"><xs:pattern value="\d+"/></xs:restriction></xs:simpleContent>
+  </xs:complexType>
+  <xs:element name="r"><xs:complexType><xs:choice minOccurs="0" maxOccurs="unbounded">
+    <xs:element name="i" type="u:IntOrDate"/>
+    <xs:element name="l" type="u:Lang"/>
+    <xs:element name="p" type="u:Pat"/>
+    <xs:element name="e" type="u:Enum"/>
+    <xs:element name="id" type="u:WithId"/>
+    <xs:element name="q" type="u:WithQName"/>
+    <xs:element name="ir" type="u:WithIdref"/>
+    <xs:element name="n" type="u:Nested"/>
+    <xs:element name="np" type="u:NestedPat"/>
+    <xs:element name="sf" type="u:StrFirst"/>
+    <xs:element name="lm" type="u:ListMember"/>
+    <xs:element name="lu" type="u:ListOfUnion"/>
+    <xs:element name="am" type="u:AnyMember"/>
+    <xs:element name="sc" type="u:SC"/>
+    <xs:element name="scr" type="u:SCR"/>
+    <xs:element name="f" type="u:IntOrDate" fixed="1"/>
+    <xs:element name="df" type="u:IntOrDate" default="2024-01-01"/>
+    <xs:element name="at"><xs:complexType>
+      <xs:attribute name="v" type="u:Lang"/>
+    </xs:complexType></xs:element>
+  </xs:choice></xs:complexType></xs:element>
+</xs:schema>"###;
+
+/// Union values: (body, the dynamic validator accepts, the plan answers
+/// `Valid`), under XSD 1.0 and 1.1.
+#[test]
+fn union_values_take_what_the_runtime_takes() {
+    let cases: &[(&str, bool, bool)] = &[
+        ("<u:i>1</u:i>", true, true),
+        ("<u:i> 2024-01-31 </u:i>", true, true),
+        ("<u:i>2023-02-29</u:i>", false, false),
+        ("<u:i>x</u:i>", false, false),
+        ("<u:i>99999999999</u:i>", false, false),
+        ("<u:i></u:i>", false, false),
+        ("<u:l>en-GB</u:l>", true, true),
+        ("<u:l></u:l><u:l/>", true, true),
+        ("<u:l> </u:l>", false, false),
+        ("<u:l>en_GB</u:l>", false, false),
+        ("<u:p>12</u:p>", true, true),
+        ("<u:p> 12 </u:p>", true, true),
+        ("<u:p>-1</u:p>", false, false),
+        ("<u:p>2024-01-01</u:p>", false, false),
+        ("<u:e>1</u:e>", true, false),
+        ("<u:e>2</u:e>", false, false),
+        ("<u:id>x1</u:id>", true, false),
+        ("<u:q>1</u:q>", true, false),
+        ("<u:ir>1</u:ir>", true, false),
+        (
+            "<u:n>true</u:n><u:n>2024-01-01</u:n><u:n>3</u:n>",
+            true,
+            true,
+        ),
+        ("<u:n>yes</u:n>", false, false),
+        ("<u:np>true</u:np>", true, true),
+        ("<u:np>12</u:np>", true, false),
+        ("<u:sf>1</u:sf>", true, true),
+        ("<u:sf> 1 </u:sf>", true, true),
+        ("<u:sf>12</u:sf>", true, true),
+        ("<u:sf>x</u:sf>", false, false),
+        ("<u:lm>1 2 3</u:lm>", true, true),
+        ("<u:lm>true</u:lm>", true, true),
+        ("<u:lm>1 true</u:lm>", false, false),
+        ("<u:lu>1 2024-01-01 3</u:lu>", true, true),
+        ("<u:lu>1 x</u:lu>", false, false),
+        ("<u:am>anything at all</u:am>", true, true),
+        (r#"<u:sc a="fr">1</u:sc>"#, true, true),
+        (r#"<u:sc a="f r">1</u:sc>"#, false, false),
+        ("<u:scr>1</u:scr>", true, false),
+        ("<u:f>1</u:f><u:f/>", true, true),
+        ("<u:f>01</u:f>", true, false),
+        ("<u:f>2</u:f>", false, false),
+        ("<u:df/><u:df>4</u:df>", true, true),
+        (r#"<u:at v=""/><u:at v="de"/>"#, true, true),
+        (r#"<u:at v="d e"/>"#, false, false),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(UNIONS) } else { load(UNIONS) };
+        let (plan, report) = build(&set);
+        for why in [
+            "(union of ID)",
+            "(union of QName)",
+            "(union of IDREF)",
+            "(union with an enumeration)",
+            "(a restriction of union content)",
+        ] {
+            assert!(
+                report.uncovered.iter().any(|u| u.ends_with(why)),
+                "v11 {v11}: {why}: {:?}",
+                report.uncovered
+            );
+        }
+        for &(body, dynamic, valid) in cases {
+            let doc = format!(r#"<u:r xmlns:u="urn:u">{body}</u:r>"#);
+            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            let (shipped, _) = verdicts(&set, &plan, &doc);
+            assert_eq!(
+                (dynamic_valid(&validator, doc.as_bytes()), shipped),
+                (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, &doc)
+            );
+        }
+    }
+}
+
+/// An `xs:unique` over attributes of union types whose member takes every
+/// value: the union's value is the value of the member that takes the
+/// literal first (`1` and `01` are the int 1), so the tables do not compare
+/// such fields as bytes: the constraint stays with the dynamic validator.
+/// (Review of step 15: these unions were `Any` checks, read as literals.)
+#[test]
+fn unique_over_a_union_compares_member_values() {
+    const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:simpleType name="U"><xs:union memberTypes="xs:int xs:string"/></xs:simpleType>
+  <xs:simpleType name="S"><xs:union memberTypes="xs:int xs:anySimpleType"/></xs:simpleType>
+  <xs:simpleType name="ID"><xs:union memberTypes="xs:int xs:date"/></xs:simpleType>
+  <xs:simpleType name="N"><xs:union memberTypes="ID xs:string"/></xs:simpleType>
+  <xs:simpleType name="Ints"><xs:list itemType="xs:int"/></xs:simpleType>
+  <xs:simpleType name="L"><xs:union memberTypes="Ints xs:string"/></xs:simpleType>
+  <xs:simpleType name="R"><xs:restriction base="U"/></xs:simpleType>
+  <xs:element name="r"><xs:complexType><xs:choice maxOccurs="unbounded">
+    <xs:element name="u"><xs:complexType><xs:attribute name="n" type="U"/></xs:complexType></xs:element>
+    <xs:element name="s"><xs:complexType><xs:attribute name="n" type="S"/></xs:complexType></xs:element>
+    <xs:element name="d"><xs:complexType><xs:attribute name="n" type="N"/></xs:complexType></xs:element>
+    <xs:element name="l"><xs:complexType><xs:attribute name="n" type="L"/></xs:complexType></xs:element>
+    <xs:element name="e"><xs:complexType><xs:attribute name="n" type="R"/></xs:complexType></xs:element>
+  </xs:choice></xs:complexType>
+  <xs:unique name="k"><xs:selector xpath="./*"/><xs:field xpath="@n"/></xs:unique>
+  </xs:element></xs:schema>"#;
+    let cases: &[(&str, bool)] = &[
+        (r#"<u n="1"/><u n="01"/>"#, false),
+        (r#"<u n="1"/><u n=" 1"/>"#, false),
+        (r#"<u n="1"/><u n="+1"/>"#, false),
+        (r#"<s n="1"/><s n="01"/>"#, false),
+        (r#"<d n="2024-01-01Z"/><d n="2024-01-01+00:00"/>"#, false),
+        (r#"<l n="1 2"/><l n="01 2"/>"#, false),
+        (r#"<e n="7"/><e n="07"/>"#, false),
+        (r#"<u n="1"/><u n="2"/><u n="x"/>"#, true),
+        (r#"<u n="a"/><u n="a "/>"#, true),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(SCHEMA) } else { load(SCHEMA) };
+        let (plan, report) = build(&set);
+        assert!(
+            report.uncovered.iter().any(|u| u.contains("unique")),
+            "v11 {v11}: the unique is reported: {:?}",
+            report.uncovered
+        );
+        for &(body, dynamic) in cases {
+            let doc = format!("<r>{body}</r>");
+            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            let (shipped, delegating) = verdicts(&set, &plan, &doc);
+            assert_eq!(
+                dynamic_valid(&validator, doc.as_bytes()),
+                dynamic,
+                "v11 {v11}: {body}"
+            );
+            // Never `Valid` while the constraint is the dynamic validator's.
+            assert!(
+                !shipped && !delegating,
                 "v11 {v11}: {body}: {}",
                 why(&plan, &doc)
             );

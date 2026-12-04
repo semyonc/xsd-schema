@@ -62,6 +62,14 @@
 //! white space, and the enumeration literals spaced otherwise. No `Valid`
 //! may contradict the runtime.
 //!
+//! **Union values (`--unions [--count N]`, no corpus).** The same over
+//! union types: one to three member types from random families (each as
+//! above, named or anonymous), now and then a list or a union of two among
+//! them, and a restriction of the union with a pattern, an enumeration or
+//! (XSD 1.1) an assertion; simple content over it. Values of every member's
+//! family, with white space around them, and lists where a member is a
+//! list. No `Valid` may contradict the runtime.
+//!
 //! **Derived types and attribute uses (`--derived [--count N]`, no corpus).**
 //! Random schemas, `N` per XSD version: a base complex type and up to two
 //! levels of extension and restriction, with their own attribute uses (every
@@ -141,6 +149,15 @@ fn main() {
             .and_then(|n| n.parse().ok())
             .unwrap_or(1500);
         failed |= values::run_lists(count);
+    }
+    if args.iter().any(|a| a == "--unions") {
+        let count = args
+            .iter()
+            .position(|a| a == "--count")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1500);
+        failed |= values::run_unions(count);
     }
     let workspace = args
         .iter()
@@ -3303,6 +3320,244 @@ mod values {
                     f.bases[0]
                 );
             }
+            failed |= unsound > 0;
+        }
+        failed
+    }
+
+    /// Patterns over a union's collapsed lexical value.
+    const UNION_PATTERNS: &[&str] = &[
+        "\\S+",
+        "[0-9].*",
+        ".{0,8}",
+        "[^:]*",
+        "(true|false|[0-9\\-+.]+)",
+        "\\d+( \\d+)*",
+    ];
+
+    /// A schema whose type `U` is a union of one to three member types,
+    /// each one or two restriction steps over a base of a random family
+    /// (named or anonymous), now and then a list of one of them or a union
+    /// of two; now and then a restriction of the union with patterns or an
+    /// enumeration; `U` in every position of [`schema`], and simple content
+    /// over it (an extension, and a restriction with a pattern). Returns the
+    /// schema, the members' families' values with their bounds' neighbours,
+    /// and whether a member is a list.
+    fn union_schema(r: &mut Rng, constraints: bool, v11: bool) -> (String, Vec<String>, bool) {
+        let mut s = String::from("<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">");
+        let mut pool: Vec<String> = Vec::new();
+        let mut bounds = Vec::new();
+        let mut named = Vec::new();
+        let mut anonymous = String::new();
+        let mut has_list = false;
+        let n = 1 + r.below(3);
+        for i in 0..n {
+            let f = &FAMILIES[r.below(FAMILIES.len())];
+            pool.extend(f.values.iter().map(|v| v.to_string()));
+            let base = *r.pick(f.bases);
+            let fs = facets(r, f, base, &mut bounds);
+            match r.below(10) {
+                0..=1 => anonymous.push_str(&format!(
+                    "<xs:simpleType><xs:restriction base=\"{base}\">{fs}</xs:restriction></xs:simpleType>"
+                )),
+                2 => {
+                    s.push_str(&format!(
+                        "<xs:simpleType name=\"I{i}\"><xs:restriction base=\"{base}\">{fs}</xs:restriction></xs:simpleType>\
+                         <xs:simpleType name=\"M{i}\"><xs:list itemType=\"I{i}\"/></xs:simpleType>"
+                    ));
+                    has_list = true;
+                    named.push(format!("M{i}"));
+                }
+                3 => {
+                    let g = &FAMILIES[r.below(FAMILIES.len())];
+                    pool.extend(g.values.iter().map(|v| v.to_string()));
+                    let gb = *r.pick(g.bases);
+                    let gs = facets(r, g, gb, &mut bounds);
+                    s.push_str(&format!(
+                        "<xs:simpleType name=\"M{i}\"><xs:union>\
+                         <xs:simpleType><xs:restriction base=\"{base}\">{fs}</xs:restriction></xs:simpleType>\
+                         <xs:simpleType><xs:restriction base=\"{gb}\">{gs}</xs:restriction></xs:simpleType>\
+                         </xs:union></xs:simpleType>"
+                    ));
+                    named.push(format!("M{i}"));
+                }
+                _ => {
+                    s.push_str(&format!(
+                        "<xs:simpleType name=\"M{i}\"><xs:restriction base=\"{base}\">{fs}</xs:restriction></xs:simpleType>"
+                    ));
+                    named.push(format!("M{i}"));
+                }
+            }
+        }
+        for b in &bounds {
+            pool.extend(neighbours(b));
+        }
+        let member_types = if named.is_empty() {
+            String::new()
+        } else {
+            format!(" memberTypes=\"{}\"", named.join(" "))
+        };
+        s.push_str(&format!(
+            "<xs:simpleType name=\"U1\"><xs:union{member_types}>{anonymous}</xs:union></xs:simpleType>"
+        ));
+        let own = |r: &mut Rng, pool: &[String]| {
+            let mut f = String::new();
+            if r.chance(30) {
+                f.push_str(&format!(
+                    "<xs:pattern value=\"{}\"/>",
+                    esc(r.pick::<&str>(UNION_PATTERNS))
+                ));
+            }
+            if constraints && r.chance(25) {
+                for _ in 0..1 + r.below(3) {
+                    f.push_str(&format!(
+                        "<xs:enumeration value=\"{}\"/>",
+                        esc(r.pick(pool).trim())
+                    ));
+                }
+            }
+            if v11 && r.chance(5) {
+                f.push_str("<xs:assertion test=\"true()\"/>");
+            }
+            f
+        };
+        let t = if r.chance(50) {
+            let f = own(r, &pool);
+            s.push_str(&format!(
+                "<xs:simpleType name=\"U2\"><xs:restriction base=\"U1\">{f}</xs:restriction></xs:simpleType>"
+            ));
+            "U2"
+        } else {
+            "U1"
+        };
+        let vc = |kind: &str, r: &mut Rng| {
+            if !constraints || !r.chance(60) {
+                String::new()
+            } else {
+                format!(" {kind}=\"{}\"", esc(r.pick(&pool).trim()))
+            }
+        };
+        let (fixed_e, default_e) = (vc("fixed", r), vc("default", r));
+        let (fixed_a, default_a) = (vc("fixed", r), vc("default", r));
+        let restriction = if r.chance(70) {
+            format!(
+                "<xs:pattern value=\"{}\"/>",
+                esc(r.pick::<&str>(UNION_PATTERNS))
+            )
+        } else {
+            String::new()
+        };
+        s.push_str(&format!(
+            "<xs:complexType name=\"C\"><xs:simpleContent><xs:extension base=\"{t}\">\
+             <xs:attribute name=\"a\" type=\"{t}\"/></xs:extension></xs:simpleContent></xs:complexType>\
+             <xs:complexType name=\"R\"><xs:simpleContent><xs:restriction base=\"C\">{restriction}</xs:restriction>\
+             </xs:simpleContent></xs:complexType>"
+        ));
+        // Now and then an `xs:unique` over the attribute `a` of the
+        // children: the union's values compared as the member that takes
+        // each literal reads it (`1` and `01` as ints are one value).
+        let unique = if r.chance(30) {
+            "<xs:unique name=\"k\"><xs:selector xpath=\"./*\"/><xs:field xpath=\"@a\"/></xs:unique>"
+        } else {
+            ""
+        };
+        s.push_str(&format!(
+            "<xs:element name=\"r\"><xs:complexType><xs:choice>\
+             <xs:element name=\"v\" type=\"{t}\"/>\
+             <xs:element name=\"w\" maxOccurs=\"2\"><xs:complexType><xs:attribute name=\"a\" type=\"{t}\"/>\
+             <xs:attribute name=\"af\" type=\"{t}\"{fixed_a}/><xs:attribute name=\"ad\" type=\"{t}\"{default_a}/>\
+             </xs:complexType></xs:element>\
+             <xs:element name=\"f\" type=\"{t}\"{fixed_e}/>\
+             <xs:element name=\"d\" type=\"{t}\"{default_e}/>\
+             <xs:element name=\"c\" type=\"C\"/>\
+             <xs:element name=\"s\" type=\"R\"/>\
+             <xs:element name=\"l\" maxOccurs=\"3\" type=\"{t}\"/>\
+             </xs:choice></xs:complexType>{unique}</xs:element></xs:schema>"
+        ));
+        (s, pool, has_list)
+    }
+
+    /// `--unions`: as [`run`], over union types. The values are the
+    /// members' families' values and their bounds' neighbours, with white
+    /// space around them now and then, and lists of them where a member is a
+    /// list.
+    pub fn run_unions(count: usize) -> bool {
+        let mut failed = false;
+        for (v11, seed) in [
+            (false, 0xA076_1D64_78BD_642Fu64),
+            (true, 0xA076_1D64_78BD_64F2),
+        ] {
+            let t = Instant::now();
+            let mut r = Rng(seed);
+            let (mut schemas, mut refused, mut docs, mut dynamic_valid) = (0usize, 0, 0, 0);
+            let (mut shipped_valid, mut delegating_valid, mut unsound) = (0usize, 0, 0);
+            while schemas < count {
+                let saved = r.0;
+                let (mut xsd, mut pool, mut has_list) = union_schema(&mut r, true, v11);
+                let mut set = load(&xsd, v11);
+                if set.is_none() {
+                    refused += 1;
+                    r.0 = saved;
+                    (xsd, pool, has_list) = union_schema(&mut r, false, v11);
+                    set = load(&xsd, v11);
+                }
+                let Some(set) = set else {
+                    refused += 1;
+                    continue;
+                };
+                schemas += 1;
+                let (data, _) = build_plan(&set);
+                let validator =
+                    SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
+                let mut scratch = plan::Scratch::new();
+                let mut vals: Vec<String> = Vec::new();
+                for _ in 0..30 {
+                    let v = r.pick(&pool).trim().to_string();
+                    let v = match r.below(6) {
+                        0 => format!(" {v} "),
+                        1 => format!("\t{v}\n"),
+                        _ => v,
+                    };
+                    vals.push(v);
+                }
+                if has_list {
+                    for _ in 0..10 {
+                        let n = r.below(4);
+                        vals.push(list_value(&mut r, &pool, n));
+                    }
+                }
+                vals.push(String::new());
+                vals.sort();
+                vals.dedup();
+                for v in &vals {
+                    let other = r.pick(&pool).trim().to_string();
+                    for d in documents(v, &other) {
+                        docs += 1;
+                        let bytes = d.as_bytes();
+                        let dynamic = plan::dynamic_valid(&validator, bytes);
+                        let shipped = plan::check(data.as_ref(), bytes, &mut scratch);
+                        let mut tier = plan::Delegating::new(&set, &data);
+                        let delegating =
+                            plan::check_with(data.as_ref(), bytes, &mut scratch, &mut tier);
+                        dynamic_valid += usize::from(dynamic);
+                        shipped_valid += usize::from(shipped == Verdict::Valid);
+                        delegating_valid += usize::from(delegating == Verdict::Valid);
+                        for (run, verdict) in [("shipped", shipped), ("delegating", delegating)] {
+                            if verdict == Verdict::Valid && !dynamic {
+                                unsound += 1;
+                                if unsound <= 25 {
+                                    println!("  UNSOUND [{run}] {d:?}\n    schema: {xsd}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "union values, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
+                if v11 { "1.1" } else { "1.0" },
+                t.elapsed().as_secs_f64()
+            );
             failed |= unsound > 0;
         }
         failed

@@ -232,7 +232,9 @@ pub enum Ws {
 pub enum CheckKind {
     /// Not covered: the value answers `Unknown`.
     Uncovered,
-    /// Every value is valid (`xs:string` with no facets).
+    /// Every value is valid, and the value is the literal as written
+    /// (`xs:string` with no facets, `xs:anySimpleType`); never the check of
+    /// a list or a union type, whose values are not their literals.
     Any,
     /// The plan's own check: white space, the lexical form of [`CheckPlan::lex`]
     /// and the facets the check carries.
@@ -247,6 +249,13 @@ pub enum CheckKind {
     /// [`CheckPlan::next`]. (Last, so that the other variants keep their
     /// values.)
     List,
+    /// A union type's value (Datatypes §2.4.1.3): valid when one of its
+    /// member types' checks, `members[min_len..max_len]` in order, takes
+    /// it, and the collapsed value matches the union's own patterns. A
+    /// member check that is [`CheckKind::Delegate`] decides nothing; the
+    /// others are `Value`, `Any` and `List` checks. (After `List`, for the
+    /// same reason.)
+    Union,
 }
 
 /// The lexical space a [`CheckKind::Value`] check reads its value in.
@@ -326,9 +335,11 @@ pub struct CheckPlan {
     /// `CHECK_*` bits.
     pub flags: u8,
     /// Minimum length, in characters or (binary) octets (`Value`), in items
-    /// (`List`).
+    /// (`List`); for a [`CheckKind::Union`] check, where its member checks
+    /// start in `members`.
     pub min_len: u32,
-    /// Maximum length (`Value`, `List`; `NONE` for no bound).
+    /// Maximum length (`Value`, `List`; `NONE` for no bound); for a
+    /// [`CheckKind::Union`] check, where its member checks end.
     pub max_len: u32,
     /// The enumeration: `enum_literals[enum_start..enum_end]`, literal ids
     /// sorted by their bytes; `enum_start == NONE` for no enumeration. A
@@ -559,6 +570,9 @@ pub struct PlanData {
     /// Literal ids of enumerations.
     #[doc(hidden)]
     pub enum_literals: Vec<u32>,
+    /// The member checks of union checks.
+    #[doc(hidden)]
+    pub members: Vec<u32>,
     /// Literals (enumeration values, `default` and `fixed` values).
     #[doc(hidden)]
     pub literals: Vec<Span>,
@@ -665,6 +679,9 @@ pub struct PlanRef<'a> {
     /// See [`PlanData::enum_literals`].
     #[doc(hidden)]
     pub enum_literals: &'a [u32],
+    /// See [`PlanData::members`].
+    #[doc(hidden)]
+    pub members: &'a [u32],
     /// See [`PlanData::literals`].
     #[doc(hidden)]
     pub literals: &'a [Span],
@@ -721,6 +738,7 @@ impl PlanData {
             checks: &self.checks,
             bounds: &self.bounds,
             enum_literals: &self.enum_literals,
+            members: &self.members,
             literals: &self.literals,
             pattern_steps: &self.pattern_steps,
             patterns: &self.patterns,

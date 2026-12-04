@@ -96,6 +96,7 @@ mod interp;
 // The tables: their layout follows the crate version.
 #[doc(hidden)]
 pub mod model;
+mod unions;
 mod values;
 
 #[cfg(feature = "plan-build")]

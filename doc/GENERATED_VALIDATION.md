@@ -563,16 +563,17 @@ schema documents (5):
   schemas/order/main/order.xsd (2745 bytes)
   schemas/order/main/parts.xsd (1806 bytes)
 
-not covered (1): a document that needs one of these is left to the dynamic validator
-  value type (anonymous): Uncovered (union)
+not covered (0): a document that needs one of these is left to the dynamic validator
 
 pattern facets: 2 with a table, 0 without:
 ```
 
-Here one anonymous simple type is not covered (the `xml:lang` attribute's,
-a union): a document that uses it takes the fallback. The XML namespace's
-schema document (`embedded://xml.xsd`) comes with this crate, for the
-`xml:lang` attribute the order schema imports.
+Here the tables cover everything the order schema uses. For a schema that
+uses what they do not cover, the report has a line for each such type or
+declaration, such as `value type Code: Uncovered (union of QName)`: a
+document that needs it takes the fallback. The XML namespace's schema
+document (`embedded://xml.xsd`) comes with this crate, for the `xml:lang`
+attribute the order schema imports.
 
 ## When the build fails
 
@@ -654,19 +655,23 @@ Besides content models, attribute uses and simple types, the tables cover:
 - list types (`xs:list`, and `xs:NMTOKENS`) whose item type the tables check:
   the value collapsed and split at spaces, `length`, `minLength` and
   `maxLength` counting the items, `pattern` and `enumeration` on the whole
-  collapsed value, and each item checked against the item type.
+  collapsed value, and each item checked against the item type;
+- union types whose member types the tables check: a value is valid when a
+  member type takes it, each member reading it with its own white space, and
+  its collapsed form matches the union's own `pattern`.
 
 In this release the tables leave a document to the dynamic validator when it
 meets, among others: `xsi:type` or `xsi:nil` on an element a wildcard takes
 without a global declaration (and in skipped content), `xsi:type` on an
 element with a `default` or `fixed` value or inside an `xs:unique`, a
 `default` or `fixed` value on an element of mixed content, substitution
-groups, `xs:all`, union types and lists of them, lists of `xs:ID` values,
-`xs:ID` references (`xs:IDREF`, `xs:IDREFS`), `xs:QName` values (as list
-items too), a restriction of a complex type whose simple content is a list,
-identity constraints other than an `xs:unique` over one attribute of the
-selected children (and such an `xs:unique` where a wildcard may take a child,
-or on an element of type `xs:anyType`), an attribute wildcard with `notQName`,
+groups, `xs:all`, `xs:ID` values in lists and unions, `xs:ID` references
+(`xs:IDREF`, `xs:IDREFS`) and `xs:QName` values, also as list items and
+union members, union types with an `enumeration` of their own, a restriction
+of a complex type whose simple content is a list or a union, identity
+constraints other than an `xs:unique` over one attribute of the selected
+children (and such an `xs:unique` where a wildcard may take a child, or on an
+element of type `xs:anyType`), an attribute wildcard with `notQName`,
 abstract element declarations, in XSD 1.1 an element a wildcard takes whose
 name the type also declares locally (with no global declaration of it, or with
 `xsi:type`), and the XSD 1.1 assertions and type alternatives.

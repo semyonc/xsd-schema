@@ -126,6 +126,7 @@ fn check_kind(k: CheckKind) -> &'static str {
         CheckKind::Value => "CheckKind::Value",
         CheckKind::Delegate => "CheckKind::Delegate",
         CheckKind::List => "CheckKind::List",
+        CheckKind::Union => "CheckKind::Union",
     }
 }
 
@@ -241,6 +242,7 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
         checks,
         bounds,
         enum_literals,
+        members,
         literals,
         pattern_steps,
         patterns,
@@ -445,6 +447,7 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
         )
     });
     words(out, "ENUM_LITERALS", enum_literals);
+    words(out, "MEMBERS", members);
     table(out, "LITERALS", "Span", literals, span);
     table(out, "PATTERN_STEPS", "PatternStep", pattern_steps, |p| {
         let PatternStep { table, alphabet } = p;
@@ -513,6 +516,7 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
         "checks",
         "bounds",
         "enum_literals",
+        "members",
         "literals",
         "pattern_steps",
         "patterns",
@@ -562,6 +566,7 @@ pub fn first_difference(a: &PlanRef<'_>, b: &PlanRef<'_>) -> Option<String> {
         checks,
         bounds,
         enum_literals,
+        members,
         literals,
         pattern_steps,
         patterns,
@@ -593,6 +598,7 @@ pub fn first_difference(a: &PlanRef<'_>, b: &PlanRef<'_>) -> Option<String> {
         .or_else(|| slices("checks", checks, b.checks))
         .or_else(|| slices("bounds", bounds, b.bounds))
         .or_else(|| slices("enum_literals", enum_literals, b.enum_literals))
+        .or_else(|| slices("members", members, b.members))
         .or_else(|| slices("literals", literals, b.literals))
         .or_else(|| slices("pattern_steps", pattern_steps, b.pattern_steps))
         .or_else(|| slices("patterns", patterns, b.patterns))

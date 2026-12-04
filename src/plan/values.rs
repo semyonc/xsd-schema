@@ -161,7 +161,13 @@ pub(crate) fn check_list(
             }
             Ok(())
         }
-        CheckKind::Value => Ok(()),
+        CheckKind::Union if n > 0 => {
+            for it in v.split(' ') {
+                super::unions::check_union(plan, item, it, true, false, buf)?;
+            }
+            Ok(())
+        }
+        CheckKind::Value | CheckKind::Union => Ok(()),
         _ => Err(UnknownReason::Construct),
     }
 }
