@@ -3052,3 +3052,50 @@ fn qname_values_the_runtime_reads_otherwise() {
         }
     }
 }
+
+/// A union of unions lists each member check once, at its first place: the
+/// first member that takes a value decides, so a check met again can never
+/// take it first. `Ui = union(Ui-1, Ui-1)` over `U0 = union(xs:int,
+/// xs:boolean)` has two distinct member checks at every depth (it doubled
+/// before: 65,534 entries at depth 14), and the verdicts are those of the
+/// dynamic validator.
+#[test]
+fn nested_unions_list_each_member_check_once() {
+    let mut xsd = String::from(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="U0"><xs:union memberTypes="xs:int xs:boolean"/></xs:simpleType>"#,
+    );
+    for i in 1..=14 {
+        xsd += &format!(
+            r#"<xs:simpleType name="U{i}"><xs:union memberTypes="U{p} U{p}"/></xs:simpleType>"#,
+            p = i - 1
+        );
+    }
+    xsd += r#"<xs:element name="r" type="U14"/></xs:schema>"#;
+    for set in [load(&xsd), load11(&xsd)] {
+        let (plan, _) = build(&set);
+        let unions: Vec<_> = plan
+            .checks
+            .iter()
+            .filter(|c| c.kind == model::CheckKind::Union)
+            .collect();
+        assert!(!unions.is_empty());
+        for c in &unions {
+            assert_eq!(c.max_len - c.min_len, 2, "{c:?}");
+        }
+        assert!(
+            plan.members.len() <= 2 * unions.len(),
+            "{}",
+            plan.members.len()
+        );
+        for (doc, valid) in [
+            ("<r>12</r>", true),
+            ("<r>true</r>", true),
+            ("<r> 0 </r>", true),
+            ("<r>x</r>", false),
+            ("<r>1.5</r>", false),
+        ] {
+            assert_eq!(verdicts(&set, &plan, doc), (valid, valid), "{doc}");
+        }
+    }
+}

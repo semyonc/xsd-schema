@@ -2142,7 +2142,19 @@ impl<'a> Builder<'a> {
         if d.resolved_member_types.is_empty() {
             return uncovered;
         }
-        let mut members = Vec::new();
+        // Each check once, at its first place: the members are tried in
+        // order and the first that takes a value decides, so a check met
+        // again later can never be the first to take it (nor change how the
+        // members before the one taken normalize a value for the union's
+        // patterns). Without this, a union of unions copies every entry of
+        // each inner one: `Ui = union(Ui-1, Ui-1)` doubles at each level.
+        let mut members: Vec<u32> = Vec::new();
+        let mut listed: HashSet<u32> = HashSet::new();
+        let mut push = |members: &mut Vec<u32>, id: u32| {
+            if listed.insert(id) {
+                members.push(id);
+            }
+        };
         let mut decided = false;
         for &m in &d.resolved_member_types {
             if !matches!(m, TypeKey::Simple(_)) {
@@ -2155,18 +2167,19 @@ impl<'a> Builder<'a> {
                     if mc.flags & (CHECK_ID | CHECK_QNAME) == 0 && mc.next == NONE =>
                 {
                     decided = true;
-                    members.push(id);
+                    push(&mut members, id);
                 }
                 CheckKind::List => {
                     decided = true;
-                    members.push(id);
+                    push(&mut members, id);
                 }
                 CheckKind::Union if mc.pat_start == mc.pat_end => {
                     decided = true;
-                    let inner = &self.plan.members[mc.min_len as usize..mc.max_len as usize];
-                    members.extend_from_slice(inner);
+                    for &inner in &self.plan.members[mc.min_len as usize..mc.max_len as usize] {
+                        push(&mut members, inner);
+                    }
                 }
-                CheckKind::Union | CheckKind::Delegate => members.push(id),
+                CheckKind::Union | CheckKind::Delegate => push(&mut members, id),
                 _ => return uncovered,
             }
         }
