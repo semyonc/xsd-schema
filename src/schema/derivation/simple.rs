@@ -655,6 +655,47 @@ fn validate_simple_union(
     Ok(())
 }
 
+/// Whether the enumeration literal `literal` of `enumeration`, on a type whose
+/// values hold QNames (a list of them, a union with such a member, simple
+/// content of one), is in the value space of `base`: validated there with the
+/// bindings of each element it was written on (`qname_contexts`; Datatypes
+/// §3.3.18), and no QName in its value left with a prefix bound nowhere.
+fn qname_literal_in_base(
+    schema_set: &SchemaSet,
+    enumeration: &crate::types::facets::EnumerationFacet,
+    literal: &str,
+    base: TypeKey,
+) -> bool {
+    use crate::validation::simple::{
+        holds_lexical_qname, snapshot_prefixes, validate_schema_literal,
+    };
+    let mut contexts = enumeration
+        .qname_contexts
+        .iter()
+        .filter(|(value, _)| value == literal)
+        .peekable();
+    if contexts.peek().is_none() {
+        return validate_schema_literal(literal, base, schema_set, None).is_ok();
+    }
+    contexts.all(|(_, snapshot)| {
+        let resolve = snapshot_prefixes(snapshot, &schema_set.name_table);
+        matches!(
+            validate_schema_literal(literal, base, schema_set, Some(&resolve)),
+            Ok(result) if !holds_lexical_qname(&result.typed_value)
+        )
+    })
+}
+
+/// Whether `s` is a lexical QName: `(NCName ':')? NCName` (Namespaces in XML
+/// 1.0 §4, Datatypes §3.3.18).
+fn is_lexical_qname(s: &str) -> bool {
+    use crate::namespace::qname::is_ncname;
+    match s.split_once(':') {
+        Some((prefix, local)) => is_ncname(prefix) && is_ncname(local),
+        None => is_ncname(s),
+    }
+}
+
 /// Check if a type derives from NOTATION or QName.
 fn is_notation_or_qname_base(schema_set: &SchemaSet, key: TypeKey) -> bool {
     let TypeKey::Simple(sk) = key else {
@@ -692,19 +733,53 @@ fn validate_facet_values_against_base_type(
 ) -> SchemaResult<()> {
     let (location, type_name) = type_error_context(schema_set, type_def);
 
-    // QName/NOTATION need a runtime namespace context for full value-space
-    // validation, so most lexical checks are deferred. We *can* still reject
-    // the always-invalid empty literal in enumeration / bound facets — an
-    // empty string is not a valid QName or NOTATION lexically (xsd:QName ≡
-    // Prefix? ':'? LocalPart, where LocalPart is an NCName, never empty).
+    // Datatypes §4.3.5.5 (enumeration valid restriction): "It is an ·error·
+    // if any member of {value} is not in the ·value space· of {base type
+    // definition}." A QName or NOTATION literal is in it when it is a lexical
+    // QName — `(NCName ':')? NCName` after collapsing XML white space
+    // (§3.3.18, §4.3.6) — whose prefix is bound where the literal was written:
+    // "The mapping from lexical space to value space for a particular QName
+    // ·literal· depends on the namespace bindings in scope where the literal
+    // occurs" (§3.3.18). A NOTATION literal must moreover name a declared
+    // notation, with its prefix bound (`validate_notation_enumerations`).
     if is_notation_or_qname_base(schema_set, base_key) {
         if let Some(ref enum_facet) = type_def.facets.enumeration {
-            for value in &enum_facet.values {
-                if value.trim().is_empty() {
+            for value in sorted_values(enum_facet) {
+                let lexical = crate::types::facets::trim_xml_whitespace(value);
+                if !is_lexical_qname(lexical) {
                     return Err(SchemaError::structural(
                         "enumeration-valid-restriction",
                         format!(
-                            "Enumeration value '' in type '{}' is not in the value space of the base type",
+                            "Enumeration value '{}' in type '{}' is not in the value space of the base type",
+                            lexical, type_name
+                        ),
+                        location.clone(),
+                    ));
+                }
+            }
+            let notation = matches!(base_key, TypeKey::Simple(base_sk)
+                if schema_set.derives_from(base_sk, schema_set.builtin_types().notation));
+            if !notation {
+                let bound = |literal: &str, snapshot| {
+                    let lexical = crate::types::facets::trim_xml_whitespace(literal);
+                    lexical.split_once(':').is_none_or(|(prefix, _)| {
+                        crate::validation::simple::snapshot_prefixes(
+                            snapshot,
+                            &schema_set.name_table,
+                        )(Some(prefix))
+                        .is_some()
+                    })
+                };
+                if let Some((literal, _)) = enum_facet
+                    .qname_contexts
+                    .iter()
+                    .find(|(literal, snapshot)| !bound(literal, snapshot))
+                {
+                    return Err(SchemaError::structural(
+                        "enumeration-valid-restriction",
+                        format!(
+                            "Enumeration value '{}' in type '{}' uses an unbound namespace prefix",
+                            crate::types::facets::trim_xml_whitespace(literal),
                             type_name
                         ),
                         location.clone(),
@@ -779,10 +854,17 @@ fn validate_facet_values_against_base_type(
     // {base type definition}" — the base's facets, its enumeration included
     // (compared by value, also for a list or a union base).
     if let Some(ref enum_facet) = type_def.facets.enumeration {
+        let qnames = crate::validation::simple::type_has_qname_values(base_key, schema_set);
         for value in sorted_values(enum_facet) {
-            if crate::validation::simple::validate_schema_literal(value, base_key, schema_set, None)
-                .is_err()
-            {
+            let in_base = if qnames {
+                qname_literal_in_base(schema_set, enum_facet, value, base_key)
+            } else {
+                crate::validation::simple::validate_schema_literal(
+                    value, base_key, schema_set, None,
+                )
+                .is_ok()
+            };
+            if !in_base {
                 return Err(SchemaError::structural(
                     "enumeration-valid-restriction",
                     format!(
@@ -1118,9 +1200,27 @@ pub(super) fn validate_simple_content_restriction_facets(
             location,
         ));
     }
-    // QName / NOTATION values need the schema's namespace bindings; they keep
+    // QName / NOTATION values need the schema's namespace bindings: each
+    // enumeration literal is read with those of the element it was written on
+    // (§3.3.18) in the base's value space (§4.3.5.5); the other facets keep
     // the check they had (the instance comparison).
     if crate::validation::simple::type_has_qname_values(facet_base, schema_set) {
+        if let Some(enumeration) = &sc.facets.enumeration {
+            if let Some(value) = sorted_values(enumeration)
+                .into_iter()
+                .find(|value| !qname_literal_in_base(schema_set, enumeration, value, facet_base))
+            {
+                let (location, type_name) = type_error_context(schema_set, type_def);
+                return Err(SchemaError::structural(
+                    "enumeration-valid-restriction",
+                    format!(
+                        "Enumeration value '{}' in type '{}' is not in the value space of the base content type",
+                        value, type_name
+                    ),
+                    location,
+                ));
+            }
+        }
         return Ok(());
     }
     let (location, type_name) = type_error_context(schema_set, type_def);

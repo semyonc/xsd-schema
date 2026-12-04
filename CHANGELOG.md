@@ -236,6 +236,19 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- The literals of an `xs:enumeration` on a type derived from `xs:QName` were
+  not checked when the schema was compiled, except for the empty literal: a
+  schema with `<xs:enumeration value="1abc"/>`, `"a:b:c"`, `":b"` or `"zz:b"`
+  with `zz` bound nowhere compiled, and a literal of U+1680 alone (a name
+  character, so a QName) was refused as empty. The same held for the
+  enumerations of a simple content restriction of QName or NOTATION
+  content, and for the QNames inside the literals of a list of QName and of
+  a union with a QName member. Datatypes §4.3.5.5
+  (enumeration valid restriction): "It is an ·error· if any member of
+  {value} is not in the ·value space· of {base type definition}", and a
+  QName literal maps to a value only as a QName whose prefix is bound where
+  it is written (§3.3.18). Such schemas are now refused with
+  `enumeration-valid-restriction`. Every earlier release has the defect.
 - Schema documents were read as if any Unicode white space were XML white
   space: text such as `&#xA0;` or a literal U+3000 between the children of
   element-only content (`<xs:sequence>`, `<xs:complexType>`, …) and in a
