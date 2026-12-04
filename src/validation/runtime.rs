@@ -5085,7 +5085,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             return;
         };
         if declared.type_code == XmlTypeCode::UntypedAtomic
-            || super::simple::typed_values_equal(declared, value)
+            || super::simple::typed_values_equal(self.schema_set.is_xsd10(), declared, value)
         {
             return;
         }
@@ -5421,6 +5421,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             )
                         } else {
                             super::simple::typed_literals_equal(
+                                schema_set.is_xsd10(),
                                 typed,
                                 &ev_state.text_content,
                                 value,
@@ -7085,6 +7086,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         let compiled = self.compiled_constraints[&ic_key].as_ref().unwrap();
                         let mut cs = ConstraintStruct::new(compiled);
                         cs.owner_depth = owner_depth;
+                        cs.xsd10 = self.schema_set.is_xsd10();
                         cs.activate();
                         self.active_constraints.push(cs);
                     }

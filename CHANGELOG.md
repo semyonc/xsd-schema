@@ -236,6 +236,30 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Under XSD 1.0, `0000-12-31T24:00:00` was accepted as an `xs:dateTime`:
+  the year was checked on the value, which `24:00:00` had already moved to
+  0001; and `-0001-12-31T24:00:00` was refused as being in the year 0000.
+  XML Schema 1.0 Part 2 §3.2.7: "There is no year 0, and '0000' is not a
+  valid lexical representation. '-0001' is the lexical representation of
+  the year 1 Before Common Era"; §3.2.7.1: `24:00:00` is "the first instant
+  of the following day". The year `0000` is now refused as written, and the
+  end of 1 BCE is the first instant of 0001-01-01 (equal to
+  `0001-01-01T00:00:00`). XSD 1.1, where `0000` is 1 BCE, is unchanged.
+  Every earlier release has the defect.
+- Under XSD 1.0, identity-constraint keys and key references, `fixed` values
+  and the `enumeration` of a list or a union compared date/time values in the
+  XSD 1.1 year count, where `-0001` is 2 BCE: `-0001-12-31T23:00:00-01:00`
+  and `0001-01-01T00:00:00Z`, one instant in XSD 1.0 (§3.2.7, above), were
+  two keys, and the one did not meet a `fixed` value of the other. A
+  schema's own checks compared them so too, and refused a schema for it: a
+  simple type's restriction whose `enumeration` keeps the one of a base
+  `enumeration` that has the other, or that restates a fixed bounding facet
+  (`minInclusive`, …) in the other form, and a `fixed` value of an attribute
+  or an element in a restriction, or of an attribute use, written in the
+  other form than the one it must equal. They are now compared in the 1.0
+  count, as the bounding facets and the `enumeration` of an atomic type
+  already compared an instance's values. XSD 1.1 is unchanged. Every
+  earlier release has the defect.
 - In the compiled model of a named model group, a local element declaration
   without a type had `xs:anyType` in `resolved_particle_types` and on the
   declaration but no type (`None`) in `resolved_particles`; it is

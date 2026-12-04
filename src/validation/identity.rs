@@ -95,6 +95,51 @@ pub(crate) fn values_equal_or_identical(a: &XmlValue, b: &XmlValue) -> bool {
     atomic_ic_eq(a, b).unwrap_or_else(|| a.to_string_value() == b.to_string_value())
 }
 
+/// [`values_equal_or_identical`] in the year count of the schema's XSD
+/// version: under 1.0 (`xsd10`) the date/time members are read in the 1.0
+/// count ([`xsd10_value_numbering`](crate::types::value_order::xsd10_value_numbering)),
+/// as the facets order them.
+pub(crate) fn values_equal_or_identical_in(xsd10: bool, a: &XmlValue, b: &XmlValue) -> bool {
+    if xsd10 {
+        use crate::types::value_order::xsd10_value_numbering as numbered;
+        return values_equal_or_identical(&numbered(a), &numbered(b));
+    }
+    values_equal_or_identical(a, b)
+}
+
+/// [`literal_values_equal_or_identical`] in the year count of the schema's
+/// XSD version, as [`values_equal_or_identical_in`].
+pub(crate) fn literal_values_equal_or_identical_in(
+    xsd10: bool,
+    a: &XmlValue,
+    a_lexical: &str,
+    b: &XmlValue,
+    b_lexical: &str,
+) -> bool {
+    if xsd10 {
+        use crate::types::value_order::xsd10_value_numbering as numbered;
+        return literal_values_equal_or_identical(&numbered(a), a_lexical, &numbered(b), b_lexical);
+    }
+    literal_values_equal_or_identical(a, a_lexical, b, b_lexical)
+}
+
+/// An identity-constraint field's typed value as the key tables hold it: under
+/// XSD 1.0 (`xsd10`) with each date/time member in the 1.0 year count
+/// ([`xsd10_value_numbering`](crate::types::value_order::xsd10_value_numbering)),
+/// so that key equality and the keys' hashing decide two 1.0 values as the
+/// 1.0 order does (`-0001-12-31T23:00:00-01:00` is `0001-01-01T00:00:00Z`).
+/// Applied where a field takes a value, not to every value the runtime meets.
+fn key_field_value(xsd10: bool, value: XmlValue) -> XmlValue {
+    if !xsd10 {
+        return value;
+    }
+    let moved = match crate::types::value_order::xsd10_value_numbering(&value) {
+        std::borrow::Cow::Owned(moved) => Some(moved),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    moved.unwrap_or(value)
+}
+
 /// [`values_equal_or_identical`] of two values read from the literals
 /// `a_lexical` and `b_lexical`: a date/time or duration literal whose seconds
 /// have more fraction digits than its typed value holds (truncated) is
@@ -1142,6 +1187,10 @@ pub(crate) struct ConstraintStruct {
     /// (§3.11.4)" — whichever descendant the violation was detected at.
     /// Set by the runtime when it activates the constraint.
     pub owner_depth: usize,
+    /// The schema set is XSD 1.0: the key table holds each date/time member
+    /// of a field's typed value in the 1.0 year count (`key_field_value`).
+    /// Set by the runtime when it activates the constraint.
+    pub(crate) xsd10: bool,
 }
 
 impl ConstraintStruct {
@@ -1160,6 +1209,7 @@ impl ConstraintStruct {
             collection_stack: Vec::new(),
             key_table: IndexedKeyTable::new(compiled.key, compiled.name, compiled.kind),
             owner_depth: 0,
+            xsd10: false,
         }
     }
 
@@ -1255,7 +1305,7 @@ impl ConstraintStruct {
                     frame.field_match_count[field_idx].saturating_add(1);
                 frame.current_key_sequence[field_idx] = Some(KeyFieldValue {
                     string_value,
-                    typed_value,
+                    typed_value: typed_value.map(|v| key_field_value(self.xsd10, v)),
                 });
                 return already_matched;
             }
@@ -1357,7 +1407,8 @@ impl ConstraintStruct {
                             // Normal case: element has a simple typed value.
                             frame.current_key_sequence[field_idx] = Some(KeyFieldValue {
                                 string_value: text_content.to_string(),
-                                typed_value: typed_value.cloned(),
+                                typed_value: typed_value
+                                    .map(|v| key_field_value(self.xsd10, v.clone())),
                             });
                         } else if is_nil {
                             // Nilled element (xsi:nil="true"): the typed value is absent

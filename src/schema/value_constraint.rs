@@ -250,7 +250,11 @@ impl SchemaSet {
                 let maps_to_value = match (&value, &record.value) {
                     (Some(value), Some(declared)) => {
                         declared.type_code == XmlTypeCode::UntypedAtomic
-                            || crate::validation::simple::typed_values_equal(declared, value)
+                            || crate::validation::simple::typed_values_equal(
+                                self.is_xsd10(),
+                                declared,
+                                value,
+                            )
                     }
                     _ => false,
                 };

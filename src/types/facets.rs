@@ -1127,6 +1127,20 @@ impl FacetSet {
     /// differently. Whether each facet value is itself in the base type's
     /// value space is not checked here.
     pub fn merge_with_base(&self, base: &FacetSet, datatype: XmlTypeCode) -> FacetResult<FacetSet> {
+        self.merge_with_base_in(base, datatype, false)
+    }
+
+    /// [`merge_with_base`](Self::merge_with_base) in the year count of the
+    /// schema's XSD version: under 1.0 (`xsd10`) two date/time literals are
+    /// equal as the 1.0 count makes them
+    /// ([`literal_values_equal_in`]): the enumeration subset and the fixed
+    /// facets.
+    pub(crate) fn merge_with_base_in(
+        &self,
+        base: &FacetSet,
+        datatype: XmlTypeCode,
+        xsd10: bool,
+    ) -> FacetResult<FacetSet> {
         // Datatypes 1.1 §4.3.8.4 / §4.3.9.4 (XSD 1.0 alike): "It is an
         // ·error· for both ·maxInclusive· and ·maxExclusive· to be specified
         // in the same derivation step" — this step's own facets; a base may
@@ -1281,10 +1295,9 @@ impl FacetSet {
                     // Check that derived values are subset of base values
                     for value in &derived_enum.values {
                         if !base_enum.values.contains(value)
-                            && !base_enum
-                                .values
-                                .iter()
-                                .any(|member| literal_values_equal(datatype, value, member))
+                            && !base_enum.values.iter().any(|member| {
+                                literal_values_equal_in(xsd10, datatype, value, member)
+                            })
                         {
                             return Err(FacetError::derivation(format!(
                                 "enumeration value '{}' is not in base enumeration",
@@ -1337,7 +1350,7 @@ impl FacetSet {
         if let Some(ref base_facet) = base.min_inclusive {
             if let Some(ref derived) = result.min_inclusive {
                 if base_facet.fixed == FacetFixed::Fixed
-                    && !literal_values_equal(datatype, &derived.value, &base_facet.value)
+                    && !literal_values_equal_in(xsd10, datatype, &derived.value, &base_facet.value)
                 {
                     return Err(FacetError::fixed_violation(
                         "minInclusive",
@@ -1354,7 +1367,7 @@ impl FacetSet {
         if let Some(ref base_facet) = base.max_inclusive {
             if let Some(ref derived) = result.max_inclusive {
                 if base_facet.fixed == FacetFixed::Fixed
-                    && !literal_values_equal(datatype, &derived.value, &base_facet.value)
+                    && !literal_values_equal_in(xsd10, datatype, &derived.value, &base_facet.value)
                 {
                     return Err(FacetError::fixed_violation(
                         "maxInclusive",
@@ -1371,7 +1384,7 @@ impl FacetSet {
         if let Some(ref base_facet) = base.min_exclusive {
             if let Some(ref derived) = result.min_exclusive {
                 if base_facet.fixed == FacetFixed::Fixed
-                    && !literal_values_equal(datatype, &derived.value, &base_facet.value)
+                    && !literal_values_equal_in(xsd10, datatype, &derived.value, &base_facet.value)
                 {
                     return Err(FacetError::fixed_violation(
                         "minExclusive",
@@ -1388,7 +1401,7 @@ impl FacetSet {
         if let Some(ref base_facet) = base.max_exclusive {
             if let Some(ref derived) = result.max_exclusive {
                 if base_facet.fixed == FacetFixed::Fixed
-                    && !literal_values_equal(datatype, &derived.value, &base_facet.value)
+                    && !literal_values_equal_in(xsd10, datatype, &derived.value, &base_facet.value)
                 {
                     return Err(FacetError::fixed_violation(
                         "maxExclusive",
@@ -2218,13 +2231,21 @@ pub(crate) fn literal_order(datatype: XmlTypeCode, a: &str, b: &str) -> Option<s
 /// seconds, strings by their characters, lists member for member. Literals
 /// the datatype does not read (or every literal, without a validator) are
 /// equal only when they are written alike.
-pub(crate) fn literal_values_equal(datatype: XmlTypeCode, a: &str, b: &str) -> bool {
+/// Under XSD 1.0 (`xsd10`) date/time values are read in the 1.0 year count
+/// ([`xsd10_value_numbering`](crate::types::value_order::xsd10_value_numbering)),
+/// as the 1.0 order reads them.
+pub(crate) fn literal_values_equal_in(
+    xsd10: bool,
+    datatype: XmlTypeCode,
+    a: &str,
+    b: &str,
+) -> bool {
     if a == b {
         return true;
     }
     match (literal_value(datatype, a), literal_value(datatype, b)) {
         (Some(x), Some(y)) => {
-            crate::validation::identity::literal_values_equal_or_identical(&x, a, &y, b)
+            crate::validation::identity::literal_values_equal_or_identical_in(xsd10, &x, a, &y, b)
         }
         _ => false,
     }

@@ -70,7 +70,11 @@ fn validate_facets_against_resolved_base(
         base_facets.enumeration = None;
         type_def
             .facets
-            .merge_with_base(&base_facets, crate::types::XmlTypeCode::AnySimpleType)
+            .merge_with_base_in(
+                &base_facets,
+                crate::types::XmlTypeCode::AnySimpleType,
+                schema_set.is_xsd10(),
+            )
             .map_err(|e| {
                 let (location, type_name) = type_error_context(schema_set, type_def);
                 SchemaError::structural(
@@ -438,7 +442,7 @@ fn validate_simple_restriction(
             .unwrap_or(crate::types::XmlTypeCode::AnySimpleType);
         type_def
             .facets
-            .merge_with_base(base_facets, datatype)
+            .merge_with_base_in(base_facets, datatype, schema_set.is_xsd10())
             .map_err(|e| {
                 let (location, type_name) = type_error_context(schema_set, type_def);
                 SchemaError::structural(
@@ -1207,7 +1211,12 @@ fn is_bound_self_violation(
         _ => return false,
     };
     base_bound.is_some_and(|bound| {
-        crate::types::facets::literal_values_equal(content.datatype, value, bound)
+        crate::types::facets::literal_values_equal_in(
+            schema_set.is_xsd10(),
+            content.datatype,
+            value,
+            bound,
+        )
     })
 }
 
@@ -1377,7 +1386,12 @@ pub(super) fn validate_simple_content_restriction_facets(
         // whatever else the base's facets say (§4.3.8.1, §4.3.9.1: "or be
         // equal to {value} in {base type definition}").
         let at_base_bound = base_bound.is_some_and(|bound| {
-            crate::types::facets::literal_values_equal(datatype, value, bound)
+            crate::types::facets::literal_values_equal_in(
+                schema_set.is_xsd10(),
+                datatype,
+                value,
+                bound,
+            )
         });
         if !at_base_bound {
             return Err(SchemaError::structural(

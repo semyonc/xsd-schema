@@ -310,7 +310,9 @@ pub(crate) fn fixed_values_equal_in(
     schema_set: &SchemaSet,
 ) -> bool {
     match resolved_pair(a, a_ns, b, b_ns, type_key, schema_set) {
-        Some((a_value, b_value)) => typed_literals_equal(&a_value, a, &b_value, b),
+        Some((a_value, b_value)) => {
+            typed_literals_equal(schema_set.is_xsd10(), &a_value, a, &b_value, b)
+        }
         None => {
             let schema = Some(schema_set.schema_clock());
             fixed_values_equal_with(a, schema, b, schema, type_key, schema_set)
@@ -330,7 +332,7 @@ pub(crate) fn fixed_values_identical_in(
 ) -> Option<bool> {
     match resolved_pair(a, a_ns, b, b_ns, Some(type_key), schema_set) {
         Some((a_value, b_value)) => Some(if schema_set.is_xsd10() {
-            typed_literals_equal(&a_value, a, &b_value, b)
+            typed_literals_equal(schema_set.is_xsd10(), &a_value, a, &b_value, b)
         } else {
             super::identity::literal_values_identical(&a_value, a, &b_value, b)
         }),
@@ -419,7 +421,11 @@ pub(crate) fn fixed_matches_typed_in(
             let resolver = snapshot_prefixes(fixed_ns, &schema_set.name_table);
             if let Ok(fixed) = validate_schema_literal(fixed, tk, schema_set, Some(&resolver)) {
                 if holds_qname_value(&fixed.typed_value) {
-                    return typed_values_equal(instance_typed, &fixed.typed_value);
+                    return typed_values_equal(
+                        schema_set.is_xsd10(),
+                        instance_typed,
+                        &fixed.typed_value,
+                    );
                 }
             }
         }
@@ -471,6 +477,7 @@ fn fixed_matches_by_value(
     // have more fraction digits than its value holds is compared as written,
     // in a list with QNames as anywhere else.
     Some(typed_literals_equal(
+        schema_set.is_xsd10(),
         instance_typed,
         instance_raw,
         &literal.typed_value,
@@ -708,7 +715,13 @@ fn fixed_values_equal_with(
     let Ok(b_result) = validate_simple_type_inner(b, tk, schema_set, None, b_clock) else {
         return false;
     };
-    typed_literals_equal(&a_result.typed_value, a, &b_result.typed_value, b)
+    typed_literals_equal(
+        schema_set.is_xsd10(),
+        &a_result.typed_value,
+        a,
+        &b_result.typed_value,
+        b,
+    )
 }
 
 /// Whether two lexical forms of `type_key` denote **identical** values — the
@@ -731,7 +744,13 @@ pub(crate) fn fixed_values_identical(
     let a_result = validate_schema_literal(a, type_key, schema_set, None).ok()?;
     let b_result = validate_schema_literal(b, type_key, schema_set, None).ok()?;
     Some(if schema_set.is_xsd10() {
-        typed_literals_equal(&a_result.typed_value, a, &b_result.typed_value, b)
+        typed_literals_equal(
+            schema_set.is_xsd10(),
+            &a_result.typed_value,
+            a,
+            &b_result.typed_value,
+            b,
+        )
     } else {
         super::identity::literal_values_identical(
             &a_result.typed_value,
@@ -757,8 +776,8 @@ pub(crate) fn fixed_values_identical(
 /// member for member, and which restriction or union member type validated a
 /// value never matters (Datatypes §2.2.1: restrictions "do not create new
 /// values"). A structurally equal pair is decided without that walk.
-pub(crate) fn typed_values_equal(a: &XmlValue, b: &XmlValue) -> bool {
-    a == b || super::identity::values_equal_or_identical(a, b)
+pub(crate) fn typed_values_equal(xsd10: bool, a: &XmlValue, b: &XmlValue) -> bool {
+    a == b || super::identity::values_equal_or_identical_in(xsd10, a, b)
 }
 
 /// XSD 1.0's Element Locally Valid (Element) clause 5.2.2.2.2 under a
@@ -914,7 +933,13 @@ fn atomic_matches_10(
             && primitive == value.primitive_type()
             && primitive != Some(crate::types::PrimitiveTypeCode::String))
     {
-        return typed_literals_equal(actual, actual_text, value, value_lexical);
+        return typed_literals_equal(
+            schema_set.is_xsd10(),
+            actual,
+            actual_text,
+            value,
+            value_lexical,
+        );
     }
     let canonical = normalize(&xsd10_canonical_form(value, value_lexical));
     read_and_compare_10(actual, actual_text, &canonical, value_ns, schema_set)
@@ -947,7 +972,13 @@ fn read_and_compare_10(
         schema_set,
         resolver.as_ref().map(|r| r as PrefixResolver<'_>),
     ) {
-        Ok(read) => typed_literals_equal(actual, actual_text, &read.typed_value, form),
+        Ok(read) => typed_literals_equal(
+            schema_set.is_xsd10(),
+            actual,
+            actual_text,
+            &read.typed_value,
+            form,
+        ),
         Err(_) => false,
     }
 }
@@ -1213,6 +1244,7 @@ fn xsd10_duration_form(d: &crate::types::value::DurationValue, lexical: &str) ->
 /// as written
 /// ([`literal_values_equal_or_identical`](super::identity::literal_values_equal_or_identical)).
 pub(crate) fn typed_literals_equal(
+    xsd10: bool,
     a: &XmlValue,
     a_lexical: &str,
     b: &XmlValue,
@@ -1220,9 +1252,9 @@ pub(crate) fn typed_literals_equal(
 ) -> bool {
     use crate::types::validators::seconds_beyond_capacity;
     if seconds_beyond_capacity(a_lexical) || seconds_beyond_capacity(b_lexical) {
-        super::identity::literal_values_equal_or_identical(a, a_lexical, b, b_lexical)
+        super::identity::literal_values_equal_or_identical_in(xsd10, a, a_lexical, b, b_lexical)
     } else {
-        typed_values_equal(a, b)
+        typed_values_equal(xsd10, a, b)
     }
 }
 
@@ -1311,6 +1343,7 @@ fn fixed_matches_typed_at(
         return false;
     };
     typed_literals_equal(
+        schema_set.is_xsd10(),
         instance_typed,
         instance_raw,
         &fixed_result.typed_value,
@@ -2279,6 +2312,7 @@ fn validate_atomic_type_with(
             // float / double lexicals enumerated by XSD 1.1 §3.3.16/17.
             if schema_set.is_xsd10() {
                 check_xsd10_year_zero(&val, value)?;
+                xsd10_end_of_day_into_year_one(&mut val);
                 check_xsd10_plus_inf(&val, value)?;
                 if year_facets.is_some() {
                     check_xsd10_year_facets(&val, &facets, type_code, value)?;
@@ -2398,15 +2432,44 @@ fn check_xsd10_plus_inf(val: &XmlValue, raw: &str) -> Result<(), ValidationError
     }
 }
 
-/// XSD 1.0 §3.2.7.2: reject year 0000 in dateTime / date / gYear / gYearMonth.
+/// XSD 1.0 has no year 0: "'-0001' is the lexical representation of the
+/// year 1 Before Common Era" (§3.2.7), and "'24' is permitted if the minutes
+/// and seconds represented are zero, and the dateTime value so represented
+/// is the first instant of the following day" (§3.2.7.1). The validators
+/// count years as XSD 1.1 does when they move `24:00:00` into the next day,
+/// so `-0001-12-31T24:00:00` reaches the year 0; in the 1.0 numbering the
+/// day after 1 BCE's last is 0001-01-01. (A lexical `0000` is refused
+/// before this: [`check_xsd10_year_zero`].)
+fn xsd10_end_of_day_into_year_one(val: &mut XmlValue) {
+    use crate::types::value::XmlAtomicValue;
+    if let XmlValueKind::Atomic(XmlAtomicValue::DateTime(v)) = &mut val.value {
+        if v.year == 0 {
+            v.year = 1;
+        }
+    }
+}
+
+/// XSD 1.0 §3.2.7.1: "'-'? yyyy is a four-or-more digit optionally
+/// negative-signed numeral that represents the year; … '0000' is prohibited"
+/// — in dateTime, date, gYear and gYearMonth. Read from the lexical form, so
+/// before `24:00:00` moves `0000-12-31T24:00:00` into the next year.
 fn check_xsd10_year_zero(val: &XmlValue, raw: &str) -> Result<(), ValidationError> {
     use crate::types::value::XmlAtomicValue;
-    let year_zero = match &val.value {
-        XmlValueKind::Atomic(XmlAtomicValue::DateTime(v)) => v.year == 0,
-        XmlValueKind::Atomic(XmlAtomicValue::Date(v)) => v.year == 0,
-        XmlValueKind::Atomic(XmlAtomicValue::GYear(v)) => v.year == 0,
-        XmlValueKind::Atomic(XmlAtomicValue::GYearMonth(v)) => v.year == 0,
-        _ => false,
+    let year = match &val.value {
+        XmlValueKind::Atomic(XmlAtomicValue::DateTime(v)) => Some(v.year),
+        XmlValueKind::Atomic(XmlAtomicValue::Date(v)) => Some(v.year),
+        XmlValueKind::Atomic(XmlAtomicValue::GYear(v)) => Some(v.year),
+        XmlValueKind::Atomic(XmlAtomicValue::GYearMonth(v)) => Some(v.year),
+        _ => None,
+    };
+    // The values keep the year as written, except that `24:00:00` on the
+    // last day of a year moves into the next: a written `0000` is the year
+    // 0 or 1 there, so the lexical form is read only for those.
+    let year_zero = matches!(year, Some(0 | 1)) && {
+        let lexical = crate::types::facets::trim_xml_whitespace(raw);
+        let unsigned = lexical.strip_prefix('-').unwrap_or(lexical);
+        let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && unsigned.as_bytes()[..digits].iter().all(|&b| b == b'0')
     };
     if year_zero {
         Err(errors::error(
@@ -2615,7 +2678,8 @@ fn list_literal_matches(
             .all(|(token, (member, member_lexical))| {
                 validate_simple_type_inner(token, item_type_key, schema_set, resolver, clock)
                     .is_ok_and(|item| {
-                        super::identity::literal_values_equal_or_identical(
+                        super::identity::literal_values_equal_or_identical_in(
+                            schema_set.is_xsd10(),
                             &list_member(item.typed_value),
                             token,
                             member,
@@ -2702,7 +2766,13 @@ fn check_union_facets(
             index.admits(&check_value, true, name.namespace_uri, name.local_name)
         }
         _ => index.values().iter().any(|(literal, literal_value)| {
-            union_literal_equals(literal_value, literal, member, &lex_value)
+            union_literal_equals(
+                schema_set.is_xsd10(),
+                literal_value,
+                literal,
+                member,
+                &lex_value,
+            )
         }),
     };
     if admitted {
@@ -2780,12 +2850,14 @@ pub(crate) fn union_enumeration_index(
 /// by months and seconds, QName / NOTATION values by expanded name — as an
 /// atomic type's own `enumeration` compares them.
 fn union_literal_equals(
+    xsd10: bool,
     literal: &XmlValue,
     literal_lexical: &str,
     value: &XmlValue,
     value_lexical: &str,
 ) -> bool {
-    super::identity::literal_values_equal_or_identical(
+    super::identity::literal_values_equal_or_identical_in(
+        xsd10,
         literal,
         literal_lexical,
         value,

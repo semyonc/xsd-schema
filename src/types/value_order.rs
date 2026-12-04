@@ -145,13 +145,14 @@ pub(crate) fn date_time_or_duration_cmp(
 /// year 1 Before Common Era (1 BCE …)", and '0000' is disallowed, so a 1.0
 /// year −n is the 1.1 (astronomical) year 1 − n; Datatypes 1.1 §3.3.7:
 /// "'0000' … 1 BCE", '-0001' 2 BCE. In 1.0 mode the negative years are moved
-/// up by one before the 1.1 order compares them.
+/// up by one before the 1.1 order compares them ([`xsd10_year_numbering`],
+/// which also reads a 1.0 dateTime the end of day moved into the year 0).
 pub(crate) fn date_time_or_duration_cmp_in(
     xsd10: bool,
     a: &XmlAtomicValue,
     b: &XmlAtomicValue,
 ) -> Option<Ordering> {
-    if xsd10 && (negative_year(a) || negative_year(b)) {
+    if xsd10 {
         date_time_or_duration_cmp(&xsd10_year_numbering(a), &xsd10_year_numbering(b))
     } else {
         date_time_or_duration_cmp(a, b)
@@ -293,9 +294,20 @@ pub(crate) fn negative_year(atom: &XmlAtomicValue) -> bool {
 }
 
 /// `atom` with an XSD 1.0 negative year read in the 1.1 numbering (one up).
+/// A 1.0 `xs:dateTime` in the year 0 can only be `-0001-12-31T24:00:00`
+/// moved into the next day by the 1.1 count (a lexical `0000` is refused):
+/// in the 1.0 numbering that day is 0001-01-01 (§3.2.7: no year 0).
 fn xsd10_year_numbering(atom: &XmlAtomicValue) -> std::borrow::Cow<'_, XmlAtomicValue> {
     use std::borrow::Cow;
     use XmlAtomicValue as V;
+    if let V::DateTime(v) = atom {
+        if v.year == 0 {
+            return Cow::Owned(V::DateTime(DateTimeValue {
+                year: 1,
+                ..v.clone()
+            }));
+        }
+    }
     if !negative_year(atom) {
         return Cow::Borrowed(atom);
     }
@@ -317,6 +329,54 @@ fn xsd10_year_numbering(atom: &XmlAtomicValue) -> std::borrow::Cow<'_, XmlAtomic
             ..v.clone()
         }),
         other => other.clone(),
+    })
+}
+
+/// Whether [`xsd10_year_numbering`] moves `atom`: a date/time value with a
+/// negative year, or an `xs:dateTime` in the year 0.
+fn xsd10_numbering_moves(atom: &XmlAtomicValue) -> bool {
+    negative_year(atom) || matches!(atom, XmlAtomicValue::DateTime(v) if v.year == 0)
+}
+
+/// `value` with each date/time member of an XSD 1.0 value read in the 1.1
+/// (astronomical) year count, as [`xsd10_year_numbering`] reads it for the
+/// order, so that the equality of that count — and the hashing of
+/// identity-constraint keys — decides two 1.0 values as the 1.0 order does.
+/// XSD 1.0 §3.2.7: "'-0001' is the lexical representation of the year 1
+/// Before Common Era", so under 1.0 `-0001-12-31T23:00:00-01:00` is the
+/// instant `0001-01-01T00:00:00Z`. Borrowed when nothing moves.
+pub(crate) fn xsd10_value_numbering(
+    value: &super::value::XmlValue,
+) -> std::borrow::Cow<'_, super::value::XmlValue> {
+    use super::value::{XmlValue, XmlValueKind as K};
+    use std::borrow::Cow;
+    fn moves(value: &XmlValue) -> bool {
+        match &value.value {
+            K::Atomic(atom) => xsd10_numbering_moves(atom),
+            K::List { items, .. } => items.iter().any(moves),
+            K::Union(inner) => moves(inner),
+            K::UntypedAtomic(_) => false,
+        }
+    }
+    if !moves(value) {
+        return Cow::Borrowed(value);
+    }
+    let kind = match &value.value {
+        K::Atomic(atom) => K::Atomic(xsd10_year_numbering(atom).into_owned()),
+        K::List { item_type, items } => K::List {
+            item_type: *item_type,
+            items: items
+                .iter()
+                .map(|item| xsd10_value_numbering(item).into_owned())
+                .collect(),
+        },
+        K::Union(inner) => K::Union(Box::new(xsd10_value_numbering(inner).into_owned())),
+        K::UntypedAtomic(_) => return Cow::Borrowed(value),
+    };
+    Cow::Owned(XmlValue {
+        type_code: value.type_code,
+        schema_type: value.schema_type,
+        value: kind,
     })
 }
 
