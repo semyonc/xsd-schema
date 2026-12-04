@@ -236,6 +236,14 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- The `xsi:` attributes of an element a `processContents="skip"` wildcard
+  took, or of one inside it, were checked: `xsi:nil="maybe"` was refused
+  (both versions), under XSD 1.1 an `xsi:type` naming no type was too, and
+  an `xsi:schemaLocation` there had to hold pairs. Structures §3.10.1,
+  skip: "No constraints at all: the item must simply be well-formed XML."
+  They are now left alone, as the element's other attributes are, and
+  schema location hints there are not read. Every earlier release has the
+  defect.
 - Under XSD 1.0, `0000-12-31T24:00:00` was accepted as an `xs:dateTime`:
   the year was checked on the value, which `24:00:00` had already moved to
   0001; and `-0001-12-31T24:00:00` was refused as being in the year 0000.

@@ -3526,8 +3526,16 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             }
         };
 
-        // Validate xsi:* built-in attributes with proper type information
-        if namespace == Some(well_known::XSI_NAMESPACE) {
+        // Validate xsi:* built-in attributes with proper type information —
+        // not on an element a `skip` wildcard took, or inside one: Structures
+        // §3.10.1, skip: "No constraints at all: the item must simply be
+        // well-formed XML". Such an element is not assessed, so neither its
+        // `xsi:type` (which need not resolve) nor its `xsi:nil` (which need
+        // not be a boolean) is checked, and its schema location hints are
+        // not read; it is handled as its other attributes are below.
+        if namespace == Some(well_known::XSI_NAMESPACE)
+            && ev_state.process_contents != ContentProcessing::Skip
+        {
             // Among E's [attributes], which type alternatives see (§3.12.4
             // clause 1.1.2).
             #[cfg(feature = "xsd11")]
