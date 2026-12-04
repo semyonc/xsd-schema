@@ -236,6 +236,11 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- In the compiled model of a named model group, a local element declaration
+  without a type had `xs:anyType` in `resolved_particle_types` and on the
+  declaration but no type (`None`) in `resolved_particles`; it is
+  `xs:anyType` there too (Structures §3.3.2), and a declaration with an
+  anonymous type has that type there too.
 - Under XSD 1.1, an element a wildcard took, governed by a global
   declaration whose type derives from the element's ·locally declared type·,
   was accepted even where that type's `block` (or the schema's

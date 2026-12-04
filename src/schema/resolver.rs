@@ -1836,20 +1836,47 @@ fn resolve_model_group_references(
     let existing_resolved: Vec<_> = group.resolved_particles.clone();
     let existing_particle_types = group.resolved_particle_types.clone();
 
-    // Extract particle info for resolution
+    // Extract particle info for resolution. Each particle's first slot in the
+    // flat `resolved_particle_types` (elements only, inline compositors
+    // counted through): an element with an anonymous type has its type
+    // there, resolved with the inline types.
+    let mut next_slot = 0usize;
     let particle_info: Vec<_> = group
         .particles
         .iter()
-        .map(|p| match &p.term {
+        .map(|p| {
+            let slot = next_slot;
+            next_slot += crate::parser::frames::particle_element_slots(p);
+            (slot, p)
+        })
+        .map(|(slot, p)| match &p.term {
             ParticleTerm::Element(elem) => {
                 let type_qname = match &elem.type_ref {
                     Some(TypeRefResult::QName(qname)) => Some(qname.clone()),
                     _ => None,
                 };
-                (0, elem.ref_name.clone(), type_qname, p.source.clone())
+                // A local declaration with no type of its own: xs:anyType,
+                // as `resolved_particle_types` and the declaration have it.
+                let typeless = elem.ref_name.is_none()
+                    && elem.name.is_some()
+                    && elem.type_ref.is_none()
+                    && elem.inline_type.is_none();
+                // An anonymous type (§3.3.2, {type definition} clause 1).
+                let inline_slot =
+                    (elem.ref_name.is_none() && elem.inline_type.is_some()).then_some(slot);
+                (
+                    0,
+                    elem.ref_name.clone(),
+                    type_qname,
+                    p.source.clone(),
+                    typeless,
+                    inline_slot,
+                )
             }
-            ParticleTerm::Group(grp) => (1, grp.ref_name.clone(), None, p.source.clone()),
-            ParticleTerm::Any(_) => (2, None, None, p.source.clone()),
+            ParticleTerm::Group(grp) => {
+                (1, grp.ref_name.clone(), None, p.source.clone(), false, None)
+            }
+            ParticleTerm::Any(_) => (2, None, None, p.source.clone(), false, None),
         })
         .collect();
 
@@ -1871,7 +1898,7 @@ fn resolve_model_group_references(
 
     // Resolve particle references
     let mut resolved_particles = Vec::with_capacity(particle_info.len());
-    for (i, (kind, elem_or_group_ref, type_qname, particle_source)) in
+    for (i, (kind, elem_or_group_ref, type_qname, particle_source, typeless, inline_slot)) in
         particle_info.iter().enumerate()
     {
         match kind {
@@ -1894,6 +1921,10 @@ fn resolve_model_group_references(
                     let type_key = resolver.resolve_type_ref(qname, particle_source.as_ref())?;
                     stats.types_resolved += 1;
                     Some(type_key)
+                } else if *typeless {
+                    Some(any_type)
+                } else if let Some(slot) = inline_slot {
+                    existing_particle_types.get(*slot).copied().flatten()
                 } else {
                     None
                 };
