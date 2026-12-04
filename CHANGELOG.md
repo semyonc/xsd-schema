@@ -236,6 +236,12 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Under XSD 1.1, a child of `<xs:override>` with an explicit empty `block`
+  or `final` (`block=""`) took the overridden document's `blockDefault` or
+  `finalDefault` instead, as if it had none. Structures §3.3.2.1: "If the
+  EBV is the empty string, then the empty set" — the default applies only
+  where the attribute is absent. An explicit empty value is now kept.
+  Every earlier release has the defect.
 - Under XSD 1.1, an element declaration that `xs:override` replaced kept its
   substitution group affiliation: with `m` in `head`'s group in the
   overridden document and an overriding `m` without one, the old `m` still

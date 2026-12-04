@@ -69,6 +69,22 @@ bitflags! {
     }
 }
 
+/// The `block` the assembler gives a child of `<xs:override>` that has no
+/// `block` attribute: a set no `block` attribute writes (it holds extension,
+/// restriction and substitution, or all five keywords for `#all`). The
+/// overridden document's `blockDefault` replaces it once that document is
+/// known (`override_dir::apply_override`); an explicit `block=""` stays the
+/// empty set (Structures §3.3.2.1, {disallowed substitutions}: "If the EBV is
+/// the empty string, then the empty set"). Were it left in place it would mean
+/// no blocking: `element_block_mask` and the `contains_*` tests see neither
+/// keyword.
+pub(crate) const OVERRIDE_BLOCK_UNSET: DerivationSet =
+    DerivationSet::LIST.union(DerivationSet::UNION);
+/// The `final` of a child of `<xs:override>` that has no `final` attribute: a
+/// set no `final` attribute writes (none holds substitution, `#all` all five
+/// keywords), replaced by the overridden document's `finalDefault`.
+pub(crate) const OVERRIDE_FINAL_UNSET: DerivationSet = DerivationSet::SUBSTITUTION;
+
 impl DerivationSet {
     /// Create a DerivationSet with only EXTENSION
     pub fn extension() -> Self {
