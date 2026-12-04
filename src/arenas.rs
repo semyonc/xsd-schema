@@ -123,6 +123,84 @@ pub struct ComplexTypeDefData {
     pub redefine_original: Option<ComplexTypeKey>,
 }
 
+impl ComplexTypeDefData {
+    /// Whether the type's ·explicit content type· has {variety} empty
+    /// (Structures 1.1 §3.4.2.3.3 clause 4.1.1), as the `<defaultOpenContent
+    /// appliesToEmpty="false">` gate of clause 5.2 reads it: its explicit
+    /// content is empty and its ·effective mixed· is false. With `mixed`
+    /// true, an empty explicit content becomes the effective content of
+    /// clause 3.1.1, an empty sequence, and the explicit content type is
+    /// mixed (clause 4.1.2): `<complexType mixed="true"/>` gets the default
+    /// open content (clause 5.2.1). [`ComplexContentResult::Empty`] carries
+    /// no `mixed` of its own; the type's is the `<complexType>`'s (or its
+    /// `<complexContent>`'s, which the assembler copies here).
+    ///
+    /// An extension whose effective content is empty takes its complex
+    /// base's {content type} when that is element-only or mixed: "4.2.2 If
+    /// the {base type definition} is a complex type definition whose
+    /// {content type}.{variety} = element-only or mixed and the ·effective
+    /// content· is empty, then {base type definition}.{content type}".
+    pub(crate) fn explicit_content_type_is_empty(
+        &self,
+        schema_set: &crate::schema::SchemaSet,
+    ) -> bool {
+        self.explicit_content_type_is_empty_at(schema_set, 0)
+    }
+
+    fn explicit_content_type_is_empty_at(
+        &self,
+        schema_set: &crate::schema::SchemaSet,
+        depth: usize,
+    ) -> bool {
+        if self.mixed || !self.content.explicit_content_type_is_empty() {
+            return false;
+        }
+        if self.derivation_method == Some(DerivationMethod::Extension)
+            && depth < schema_set.type_chain_bound()
+        {
+            if let Some(TypeKey::Complex(base_key)) = self.resolved_base_type {
+                if let Some(base) = schema_set.arenas.complex_types.get(base_key) {
+                    return base.content_type_is_empty_or_simple(schema_set, depth + 1);
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether the type's {content type} has {variety} empty or simple
+    /// (clause 4.2.1 reads both alike). An empty explicit content type
+    /// becomes element-only when the type has a wildcard element whose mode
+    /// is not `none` (clause 6.2): its own `<openContent>` (5.1), or its
+    /// document's `<defaultOpenContent appliesToEmpty="true">` (5.2.2).
+    fn content_type_is_empty_or_simple(
+        &self,
+        schema_set: &crate::schema::SchemaSet,
+        depth: usize,
+    ) -> bool {
+        if matches!(self.content, ComplexContentResult::Simple(_)) {
+            return true;
+        }
+        if !self.explicit_content_type_is_empty_at(schema_set, depth) {
+            return false;
+        }
+        let own = self.open_content.as_ref().or(match &self.content {
+            ComplexContentResult::Complex(def) => def.open_content.as_ref(),
+            _ => None,
+        });
+        if let Some(oc) = own {
+            return oc.mode == crate::parser::frames::OpenContentMode::None;
+        }
+        let default = self
+            .source
+            .as_ref()
+            .and_then(|s| schema_set.documents.get(s.defaults_doc() as usize))
+            .and_then(|d| d.default_open_content.as_ref());
+        !default.is_some_and(|d| {
+            d.applies_to_empty && d.mode != crate::schema::model::OpenContentMode::None
+        })
+    }
+}
+
 /// Placeholder for ElementDecl (defined in schema/decl.rs)
 #[derive(Debug)]
 pub struct ElementDeclData {

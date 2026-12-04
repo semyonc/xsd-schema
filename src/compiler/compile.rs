@@ -1467,12 +1467,7 @@ fn compile_top_level_all_group_ref_matcher(
         model.outer_optional = true;
     }
     let base_matcher = ContentModelMatcher::AllGroup(model);
-    let open_content = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let open_content = resolve_open_content(schema_set, type_def);
     Ok(attach_open_content(schema_set, base_matcher, open_content))
 }
 
@@ -1503,12 +1498,7 @@ fn attach_own_open_content(
     type_def: &ComplexTypeDefData,
     matcher: ContentModelMatcher,
 ) -> ContentModelMatcher {
-    let open_content = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let open_content = resolve_open_content(schema_set, type_def);
     attach_open_content(schema_set, matcher, open_content)
 }
 
@@ -1615,12 +1605,7 @@ fn compile_all_group_extension_matcher(
         return Ok(None);
     };
 
-    let open_content = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let open_content = resolve_open_content(schema_set, type_def);
 
     // Determine what the extension adds — nothing for a particle with
     // minOccurs = maxOccurs = 0 (no component, §3.7.2 / §3.8.2; its explicit
@@ -1853,20 +1838,10 @@ fn compile_nfa_matcher(
             inherited_oc.as_ref(),
         )
     } else {
-        resolve_open_content(
-            schema_set,
-            &type_def.content,
-            type_def.open_content.as_ref(),
-            type_def.source.as_ref(),
-        )
+        resolve_open_content(schema_set, type_def)
     };
     #[cfg(not(feature = "xsd11"))]
-    let open_content = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let open_content = resolve_open_content(schema_set, type_def);
 
     Ok(attach_open_content(schema_set, base_matcher, open_content))
 }
@@ -2051,12 +2026,7 @@ fn effective_open_content_for_extension(
     base_target_ns: Option<NameId>,
     inherited: Option<&OpenContent>,
 ) -> Option<OpenContent> {
-    let own_oc = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let own_oc = resolve_open_content(schema_set, type_def);
     match own_oc {
         // Clause 6.1: own OC absent or mode="none" → inherit base OC.
         None => inherited.cloned(),
@@ -2261,10 +2231,11 @@ fn attach_open_content(
 
 fn resolve_open_content(
     schema_set: &SchemaSet,
-    content: &ComplexContentResult,
-    explicit: Option<&OpenContentResult>,
-    source: Option<&SourceRef>,
+    type_def: &ComplexTypeDefData,
 ) -> Option<OpenContent> {
+    let content = &type_def.content;
+    let explicit = type_def.open_content.as_ref();
+    let source = type_def.source.as_ref();
     if !schema_set.is_xsd11() {
         return None;
     }
@@ -2298,7 +2269,7 @@ fn resolve_open_content(
     // AND effective mixed = false (step 3.1.2). When mixed=true, an empty
     // explicit content promotes to a non-empty mixed content type, so
     // appliesToEmpty=false should still attach the OC.
-    if !default.applies_to_empty && content.explicit_content_type_is_empty() {
+    if !default.applies_to_empty && type_def.explicit_content_type_is_empty(schema_set) {
         return None;
     }
 

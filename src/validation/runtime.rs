@@ -1109,7 +1109,7 @@ fn type_has_effective_open_content(
             if default.applies_to_empty {
                 return true;
             }
-            return !ct_data.content.explicit_content_type_is_empty();
+            return !ct_data.explicit_content_type_is_empty(schema_set);
         }
     }
     let _ = (schema_set, ct_data, def);

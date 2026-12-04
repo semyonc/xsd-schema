@@ -236,6 +236,16 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Under XSD 1.1, a complex type with `mixed="true"` and no content model of
+  its own (`<xs:complexType mixed="true"/>`, or with an empty sequence) did
+  not get the schema's `<xs:defaultOpenContent appliesToEmpty="false">`:
+  it was taken as empty, so `<t>x<o:z/>y</t>` was refused. Structures 1.1
+  §3.4.2.3.3: with `mixed` true an empty explicit content becomes an empty
+  sequence (clause 3.1.1), the explicit content type is mixed, not empty
+  (clause 4.1.2), and the default open content applies (clause 5.2.1). It
+  now does; so does an extension without content of its own over a base
+  whose content type is mixed or element-only (clause 4.2.2: it takes the
+  base's content type). Every earlier release has the defect.
 - The attributes of schema documents were read as written where their types
   in the schema for schema documents collapse white space: a component
   `name=" Small"` was the name `" Small"` (so `xsi:type="t:Small"` found no
