@@ -15,8 +15,8 @@
 //! Introduction for the entry points, the Architecture Overview, the
 //! Extensibility guide, Generated Validation (validation tables written by a
 //! build script, for schemas known when a project is built), Implementation
-//! Limits, and — coming from 0.3.x — Upgrading to 0.4 (from 0.2.x: What's New
-//! in 0.3 and Upgrading to 0.3).
+//! Limits, and — coming from 0.3.x — What's New in 0.4 and Upgrading to 0.4
+//! (from 0.2.x: What's New in 0.3 and Upgrading to 0.3).
 //!
 //! # Entry Points
 //!
@@ -395,4 +395,6 @@ mod doc_guides {
     struct Upgrading04;
     #[doc = include_str!("../doc/WHATS_NEW.md")]
     struct WhatsNew;
+    #[doc = include_str!("../doc/WHATS_NEW_0_3.md")]
+    struct WhatsNew03;
 }

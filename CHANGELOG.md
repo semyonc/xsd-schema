@@ -17,10 +17,14 @@ and builds with Rust 1.88 needs no change; [Upgrading to 0.4](doc/UPGRADING_0_4.
 has the 0.3.x and the 0.4 code for each item. 0.3.2 stays the release for Rust
 1.85 to 1.87.
 
-Conformance is unchanged against 0.3.2: the W3C XSD 1.0 suite passes 39,461 of
-39,510 tests, the XSD 1.1 suite 2,313 of 2,319 and the XPath 2.0 tests of XQTS
-8,047 of 8,047, with the same failures by name; the GAEB DA XML 3.3 and WSDL
-corpora give the same results.
+The release adds validation generated at build time (*Added*) and fixes the
+validator where 0.3.x accepted what the specifications refuse or refused what
+they allow (*Fixed*; [Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes)
+lists the verdict changes by area, and [What's New in 0.4](doc/WHATS_NEW.md)
+is the short overview). The W3C XSD 1.0 suite passes 39,461 of 39,510 tests,
+with the same failures by name as 0.3.2, the XSD 1.1 suite 2,314 of 2,319
+(2,313 in 0.3.2: `stE053` now passes) and the XPath 2.0 tests of XQTS 8,047 of
+8,047; the GAEB DA XML 3.3 and WSDL corpora give the same results.
 
 ### Breaking changes
 
@@ -1316,7 +1320,7 @@ passed. The XSD 1.1 suite (2,313 of 2,319) and the XPath 2.0 tests of XQTS
 
 See [Upgrading to 0.3](doc/UPGRADING_0_3.md) for every item below with the
 0.2.x and the 0.3 code, and the verdict changes users will see;
-[What's New in 0.3](doc/WHATS_NEW.md) is the short overview.
+[What's New in 0.3](doc/WHATS_NEW_0_3.md) is the short overview.
 
 **Error and view types**
 
@@ -2000,7 +2004,7 @@ See [Upgrading to 0.3](doc/UPGRADING_0_3.md) for every item below with the
   whose type is or can hold `xs:ID`, `xs:IDREF`, `xs:QName` or `xs:NOTATION`
   values.
 - The guides in `doc/` are compiled and run with the crate's doctests, and
-  two are new: [What's New in 0.3](doc/WHATS_NEW.md) and
+  two are new: [What's New in 0.3](doc/WHATS_NEW_0_3.md) and
   [Upgrading to 0.3](doc/UPGRADING_0_3.md).
 - docs.rs builds the documentation with every feature (`all-features = true`),
   so the asynchronous loading API (`async`: `AsyncSchemaLoader`,
