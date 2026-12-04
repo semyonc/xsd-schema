@@ -38,10 +38,10 @@ const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" x
     <xs:pattern value="\d+|[a-c]+"/></xs:restriction></xs:simpleType>
   <xs:complexType name="C"><xs:simpleContent><xs:extension base="t:SI"/></xs:simpleContent></xs:complexType>
   <xs:simpleType name="AS"><xs:restriction>
-    <xs:simpleType><xs:union memberTypes="xs:anySimpleType"/></xs:simpleType>
+    <xs:simpleType><xs:union memberTypes="ANY"/></xs:simpleType>
     <xs:pattern value="\s.*|abc"/></xs:restriction></xs:simpleType>
   <xs:simpleType name="AN"><xs:restriction>
-    <xs:simpleType><xs:union><xs:simpleType><xs:union memberTypes="xs:anySimpleType"/></xs:simpleType></xs:union></xs:simpleType>
+    <xs:simpleType><xs:union><xs:simpleType><xs:union memberTypes="ANY"/></xs:simpleType></xs:union></xs:simpleType>
     <xs:pattern value="\s.*|abc"/></xs:restriction></xs:simpleType>
   <xs:element name="r"><xs:complexType><xs:choice minOccurs="0" maxOccurs="unbounded">
     <xs:element name="si" type="t:SI"/>
@@ -57,9 +57,19 @@ const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" x
   </xs:choice></xs:complexType></xs:element>
 </xs:schema>"#;
 
+/// The schema with `ANY` as `xs:anySimpleType` under XSD 1.0, and as
+/// `xs:string` under XSD 1.1, which takes no special type as a union member
+/// (Structures 1.1 §3.16.6.2 clause 3.1).
 fn compile(version: XsdVersion) -> SchemaSet {
+    let any = match version {
+        XsdVersion::V1_0 => "xs:anySimpleType",
+        _ => "xs:string",
+    };
     SchemaSetBuilder::with_version(version)
-        .add_source(SCHEMA, "file:///union_pattern_white_space.xsd")
+        .add_source(
+            &SCHEMA.replace("\"ANY\"", &format!("\"{any}\"")),
+            "file:///union_pattern_white_space.xsd",
+        )
         .expect("source")
         .compile()
         .expect("schema compiles")
@@ -128,8 +138,9 @@ const ROWS: &[(&str, &str, bool)] = &[
     ("c", "abc", true),
     ("k", " abc", false),
     ("k", "abc", true),
-    // An `xs:anySimpleType` member keeps the value as written (Structures
-    // §3.1.4, the preserve case), also inside a nested union.
+    // An `xs:anySimpleType` member (XSD 1.0; `xs:string` under 1.1) keeps
+    // the value as written (Structures §3.1.4, the preserve case), also
+    // inside a nested union.
     ("as", " x", true),
     ("as", "\t12", true),
     ("as", "x", false),

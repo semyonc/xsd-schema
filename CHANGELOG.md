@@ -236,6 +236,13 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Under XSD 1.1, `<xs:list itemType="xs:anySimpleType"/>` compiled.
+  So did `<xs:union memberTypes="xs:anySimpleType"/>`. Structures 1.1
+  §3.16.6.2 clause 2.1: a list's {item type definition} "is not a special
+  type definition"; clause 3.1: "D.{member type definitions} does not
+  contain a special type definition". Such schemas are now refused with
+  `cos-list-of-atomic` and `cos-union-memberTypes`, as `xs:anyAtomicType`
+  already was. XSD 1.0 is unchanged. Every earlier release has the defect.
 - A restriction of a list type (also as the simple content of a complex
   type) could set `whiteSpace` to `preserve` or `replace`: such a schema
   compiled, and the list was still read collapsed. Datatypes §4.3.6: "For

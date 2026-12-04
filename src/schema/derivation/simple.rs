@@ -525,6 +525,19 @@ fn validate_simple_list(
                 "cos-list-of-atomic",
                 "use as list item type",
             )?;
+            // XSD 1.1 §3.16.6.2 clause 2.1: "D.{item type definition} is not a
+            // special type definition" — xs:anySimpleType included.
+            if !schema_set.is_xsd10() && simple_key == schema_set.builtin_types().any_simple_type {
+                let (location, type_name) = type_error_context(schema_set, type_def);
+                return Err(SchemaError::structural(
+                    "cos-list-of-atomic",
+                    format!(
+                        "List type '{}' cannot use xs:anySimpleType, a special type definition, as its item type",
+                        type_name
+                    ),
+                    location,
+                ));
+            }
             if let Some(item_type) = schema_set.arenas.simple_types.get(simple_key) {
                 match item_type.variety {
                     SimpleTypeVariety::Atomic => {
@@ -675,6 +688,22 @@ fn validate_simple_union(
                     "cos-union-memberTypes",
                     "use as union member type",
                 )?;
+                // XSD 1.1 §3.16.6.2 clause 3.1: "D.{member type definitions}
+                // does not contain a special type definition" — nor
+                // xs:anySimpleType.
+                if !schema_set.is_xsd10()
+                    && *simple_key == schema_set.builtin_types().any_simple_type
+                {
+                    let (location, type_name) = type_error_context(schema_set, type_def);
+                    return Err(SchemaError::structural(
+                        "cos-union-memberTypes",
+                        format!(
+                            "Union type '{}' cannot use xs:anySimpleType, a special type definition, as a member type",
+                            type_name
+                        ),
+                        location,
+                    ));
+                }
             }
             TypeKey::Complex(_) => {
                 // Invalid - complex types cannot be union members

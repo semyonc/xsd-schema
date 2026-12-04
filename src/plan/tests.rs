@@ -2427,7 +2427,13 @@ fn unique_over_a_union_compares_member_values() {
         (r#"<u n="a"/><u n="a "/>"#, true),
     ];
     for v11 in [false, true] {
-        let set = if v11 { load11(SCHEMA) } else { load(SCHEMA) };
+        // XSD 1.1 takes no special type as a union member (Structures 1.1
+        // §3.16.6.2 clause 3.1): `S` has `xs:string` there instead.
+        let set = if v11 {
+            load11(&SCHEMA.replace("xs:int xs:anySimpleType", "xs:int xs:string"))
+        } else {
+            load(SCHEMA)
+        };
         let (plan, report) = build(&set);
         assert!(
             report.uncovered.iter().any(|u| u.contains("unique")),
