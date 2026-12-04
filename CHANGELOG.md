@@ -1182,9 +1182,9 @@ with the same failures by name as 0.3.2, the XSD 1.1 suite 2,314 of 2,319
 - The reader loop of streaming validation drops each event's payload where it
   is handled, and the type-alternative step of XSD 1.1 is kept out of the
   end-of-attributes step of elements that have no type alternatives. This
-  takes back most of the instructions that the fixes of this release add to
-  each validated element (0.6 to 1.2 % of a document's validation in the
-  default release build). The verdicts are unchanged.
+  takes back instructions that the fixes of this release add to each
+  validated element: built with one codegen unit, the validator executes as
+  many per document as before those fixes. The verdicts are unchanged.
 
 ## [0.3.2] - 2026-11-24
 
