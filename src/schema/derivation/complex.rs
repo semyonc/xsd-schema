@@ -442,6 +442,7 @@ fn validate_complex_restriction(
                 // Validate simpleContent inline type restriction
                 // (derivation-ok-restriction clause 2.2.2.1)
                 validate_simple_content_restriction(schema_set, type_def, base_type)?;
+                validate_simple_content_base_not_final(schema_set, type_def, base_type)?;
 
                 // The simpleContent restriction's own facets restrict the
                 // base content type (Datatypes constraints on facets).
@@ -906,6 +907,49 @@ fn validate_simple_content_restriction(
         format!(
             "Complex type '{}' restricting '{}': simpleContent inline type {}",
             type_name, base_name, reason,
+        ),
+        location,
+    ))
+}
+
+/// A `<simpleContent>` restriction without a `<simpleType>` of its own makes
+/// a new simple type whose {base type definition} B is "the {simple type
+/// definition} of the {content type} of the {base type definition}"
+/// (Structures 1.1 §3.4.2.2, {content type} clause 1.2; XSD 1.0 §3.4.2
+/// alike), so B must allow restriction: Derivation Valid (Restriction,
+/// Simple) §3.16.6.2 clauses 1.2, 2.2.2.2 and 3.2.2.2, "B.{final} does not
+/// contain restriction" (and Type Derivation OK (Simple) §3.16.6.3 clause
+/// 2.1, which derivation-ok-restriction clause 2.2.2.1 applies). The base's
+/// content type is that type when the base reaches it by extensions; a
+/// restriction between them would itself be refused here.
+fn validate_simple_content_base_not_final(
+    schema_set: &SchemaSet,
+    derived: &crate::arenas::ComplexTypeDefData,
+    base: &crate::arenas::ComplexTypeDefData,
+) -> SchemaResult<()> {
+    let ComplexContentResult::Simple(ref sc) = derived.content else {
+        return Ok(());
+    };
+    if sc.content_type.is_some() || !matches!(base.content, ComplexContentResult::Simple(_)) {
+        return Ok(());
+    }
+    let Some(TypeKey::Simple(sk)) = effective_simple_content_type_key(schema_set, base) else {
+        return Ok(());
+    };
+    let Some(content_type) = schema_set.arenas.simple_types.get(sk) else {
+        return Ok(());
+    };
+    if !content_type.final_derivation.contains_restriction() {
+        return Ok(());
+    }
+    let (location, type_name) = type_error_context(schema_set, derived);
+    let content_name =
+        format_type_name(schema_set, content_type.name, content_type.target_namespace);
+    Err(SchemaError::structural(
+        "cos-st-restricts",
+        format!(
+            "Complex type '{type_name}': its simpleContent restriction restricts '{content_name}', \
+             the simple type of the base type's content, which is final for restriction"
         ),
         location,
     ))

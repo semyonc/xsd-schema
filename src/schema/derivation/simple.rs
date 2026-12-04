@@ -482,24 +482,11 @@ fn validate_simple_list(
         }
     }
 
-    // Also check the base type's final for restriction (list types restrict xs:anySimpleType)
-    if let Some(TypeKey::Simple(base_simple_key)) = type_def.resolved_base_type {
-        if let Some(base_type) = schema_set.arenas.simple_types.get(base_simple_key) {
-            if base_type.final_derivation.contains_list() {
-                let (location, type_name) = type_error_context(schema_set, type_def);
-                let base_name =
-                    format_type_name(schema_set, base_type.name, base_type.target_namespace);
-                return Err(SchemaError::structural(
-                    "cos-st-restricts",
-                    format!(
-                        "List type '{}' cannot derive from '{}' because it is final for list",
-                        type_name, base_name
-                    ),
-                    location,
-                ));
-            }
-        }
-    }
+    // A restriction of a list type: Structures §3.16.6.2 Derivation Valid
+    // (Restriction, Simple) clause 2.2.2.2, "B.{final} does not contain
+    // restriction". (A list constructed from an item type has
+    // xs:anySimpleType as its base, whose {final} is empty.)
+    check_restricted_base_not_final(schema_set, type_def, "List")?;
 
     // Get the item type
     let item_key = match type_def.resolved_item_type {
@@ -594,6 +581,37 @@ fn union_contains_list(
     false
 }
 
+/// Structures §3.16.6.2 Derivation Valid (Restriction, Simple) clauses
+/// 2.2.2.2 (list) and 3.2.2.2 (union): a list or union type that restricts
+/// another, `B`, needs "B.{final} does not contain restriction".
+fn check_restricted_base_not_final(
+    schema_set: &SchemaSet,
+    type_def: &crate::arenas::SimpleTypeDefData,
+    variety: &str,
+) -> SchemaResult<()> {
+    let Some(TypeKey::Simple(base_simple_key)) = type_def.resolved_base_type else {
+        return Ok(());
+    };
+    if base_simple_key == schema_set.builtin_types().any_simple_type {
+        return Ok(());
+    }
+    let Some(base_type) = schema_set.arenas.simple_types.get(base_simple_key) else {
+        return Ok(());
+    };
+    if !base_type.final_derivation.contains_restriction() {
+        return Ok(());
+    }
+    let (location, type_name) = type_error_context(schema_set, type_def);
+    let base_name = format_type_name(schema_set, base_type.name, base_type.target_namespace);
+    Err(SchemaError::structural(
+        "cos-st-restricts",
+        format!(
+            "{variety} type '{type_name}' cannot restrict '{base_name}' because base type is final for restriction"
+        ),
+        location,
+    ))
+}
+
 /// Validate simple type union derivation
 ///
 /// Constraint: cos-union-memberTypes (Union member types must be simple types)
@@ -601,6 +619,9 @@ fn validate_simple_union(
     schema_set: &SchemaSet,
     type_def: &crate::arenas::SimpleTypeDefData,
 ) -> SchemaResult<()> {
+    // A restriction of a union type: clause 3.2.2.2.
+    check_restricted_base_not_final(schema_set, type_def, "Union")?;
+
     // Check that member types are not final for union derivation
     for member_key in &type_def.resolved_member_types {
         if let TypeKey::Simple(simple_key) = member_key {

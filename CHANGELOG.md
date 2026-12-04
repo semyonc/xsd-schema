@@ -236,6 +236,17 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- A restriction of a list or union type whose base has `restriction` in its
+  {final} (`final="restriction"`, `#all`, or `finalDefault`) compiled; for
+  a list, the base's `final="list"` was checked instead. Structures
+  §3.16.6.2 Derivation Valid (Restriction, Simple) clauses 2.2.2.2 and
+  3.2.2.2: "B.{final} does not contain restriction". Such schemas are now
+  refused with `cos-st-restricts`, and `final="list"` on a list type no
+  longer stops its restriction. The same holds for a complex type's
+  `<simpleContent>` restriction without a `<simpleType>` of its own, of any
+  variety: it restricts the simple type of its base's content (§3.4.2.2), and
+  compiled even when that type was final for restriction. Every earlier
+  release has the defect.
 - A local attribute declaration, in a complex type or an attribute group,
   could name a complex type as its `type` (`xs:anyType`, or a complex type
   with simple content): `<xs:attribute name="a" type="xs:anyType"/>` there
