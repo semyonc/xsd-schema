@@ -2416,3 +2416,205 @@ fn unique_over_a_union_compares_member_values() {
         }
     }
 }
+
+const LONG: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    targetNamespace="urn:n" xmlns:n="urn:n" elementFormDefault="qualified">
+  <xs:simpleType name="Digits50"><xs:restriction base="xs:integer"><xs:totalDigits value="50"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="Digits49"><xs:restriction base="xs:integer"><xs:totalDigits value="49"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="Max100"><xs:restriction base="xs:integer"><xs:maxInclusive value="100"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="MinNeg5"><xs:restriction base="xs:integer"><xs:minExclusive value="-5"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="Big"><xs:restriction base="xs:integer"><xs:enumeration value="1000000000000000000000000000000000000000000000000000"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="DecDigits"><xs:restriction base="xs:decimal"><xs:totalDigits value="60"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="FromY10000"><xs:restriction base="xs:date"><xs:minInclusive value="10000-01-01"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="ToY10000"><xs:restriction base="xs:dateTime"><xs:maxExclusive value="10000-01-01T00:00:00"/></xs:restriction></xs:simpleType>
+  <xs:element name="r"><xs:complexType><xs:choice maxOccurs="unbounded">
+    <xs:element name="i" type="xs:integer"/>
+    <xs:element name="nn" type="xs:nonNegativeInteger"/>
+    <xs:element name="np" type="xs:nonPositiveInteger"/>
+    <xs:element name="pos" type="xs:positiveInteger"/>
+    <xs:element name="lg" type="xs:long"/>
+    <xs:element name="ul" type="xs:unsignedLong"/>
+    <xs:element name="d50" type="n:Digits50"/>
+    <xs:element name="d49" type="n:Digits49"/>
+    <xs:element name="m100" type="n:Max100"/>
+    <xs:element name="mn5" type="n:MinNeg5"/>
+    <xs:element name="big" type="n:Big"/>
+    <xs:element name="dec" type="xs:decimal"/>
+    <xs:element name="dd" type="n:DecDigits"/>
+    <xs:element name="da" type="xs:date"/>
+    <xs:element name="dt" type="xs:dateTime"/>
+    <xs:element name="gy" type="xs:gYear"/>
+    <xs:element name="gym" type="xs:gYearMonth"/>
+    <xs:element name="from" type="n:FromY10000"/>
+    <xs:element name="to" type="n:ToY10000"/>
+    <xs:element name="fx" type="xs:integer" fixed="100000000000000000000000000000000000000000"/>
+    <xs:element name="w"><xs:complexType><xs:attribute name="i" type="xs:integer"/><xs:attribute name="y" type="xs:gYear"/></xs:complexType></xs:element>
+  </xs:choice></xs:complexType></xs:element>
+</xs:schema>"#;
+
+/// Values beyond the tables' fixed-width reading (integers outside `i128`,
+/// decimals of more than 36 digits, years of more than four digits): (body,
+/// the dynamic validator accepts, the plan answers `Valid`), under XSD 1.0 and
+/// 1.1.
+#[test]
+fn long_values_take_what_the_runtime_takes() {
+    const N50: &str = "45345384593849583945843453454293405930495309450394503";
+    let neg = format!("-{N50}");
+    let cases: Vec<(String, bool, bool)> = vec![
+        (format!("<n:i>{N50}</n:i>"), true, true),
+        (format!("<n:i>{neg}</n:i>"), true, true),
+        (format!("<n:i> +{N50}\n</n:i>"), true, true),
+        (
+            "<n:i>170141183460469231731687303715884105728</n:i>".into(),
+            true,
+            true,
+        ),
+        (
+            "<n:i>-170141183460469231731687303715884105729</n:i>".into(),
+            true,
+            true,
+        ),
+        (
+            "<n:i>0000000000000000000000000000000000000000000000001</n:i>".into(),
+            true,
+            true,
+        ),
+        (format!("<n:i>{N50}.0</n:i>"), false, false),
+        (format!("<n:i>{N50}x</n:i>"), false, false),
+        (format!("<n:nn>{N50}</n:nn>"), true, true),
+        (format!("<n:nn>{neg}</n:nn>"), false, false),
+        (format!("<n:pos>{N50}</n:pos>"), true, true),
+        (format!("<n:np>{neg}</n:np>"), true, true),
+        (format!("<n:np>{N50}</n:np>"), false, false),
+        (format!("<n:lg>{N50}</n:lg>"), false, false),
+        (format!("<n:ul>{N50}</n:ul>"), false, false),
+        (
+            format!("<n:d50>{N50}</n:d50>"),
+            N50.len() <= 50,
+            N50.len() <= 50,
+        ),
+        (
+            "<n:d49>10000000000000000000000000000000000000000000000000</n:d49>".into(),
+            false,
+            false,
+        ),
+        (
+            "<n:d49>9999999999999999999999999999999999999999999999999</n:d49>".into(),
+            true,
+            true,
+        ),
+        (
+            "<n:d49>0009999999999999999999999999999999999999999999999999</n:d49>".into(),
+            true,
+            true,
+        ),
+        (format!("<n:m100>{N50}</n:m100>"), false, false),
+        (format!("<n:m100>{neg}</n:m100>"), true, true),
+        (format!("<n:mn5>{neg}</n:mn5>"), false, false),
+        (format!("<n:mn5>{N50}</n:mn5>"), true, true),
+        (
+            "<n:big>1000000000000000000000000000000000000000000000000000</n:big>".into(),
+            true,
+            true,
+        ),
+        (
+            "<n:big>+1000000000000000000000000000000000000000000000000000</n:big>".into(),
+            true,
+            false,
+        ),
+        (
+            "<n:big>1000000000000000000000000000000000000000000000000001</n:big>".into(),
+            false,
+            false,
+        ),
+        (
+            "<n:fx>100000000000000000000000000000000000000000</n:fx><n:fx/>".into(),
+            true,
+            true,
+        ),
+        (
+            "<n:fx>+100000000000000000000000000000000000000000</n:fx>".into(),
+            true,
+            false,
+        ),
+        (
+            "<n:dec>+10000000999829292922093443563.32423442</n:dec>".into(),
+            true,
+            true,
+        ),
+        (
+            "<n:dec>-123456789012345678901234567890123456789012345.6789</n:dec>".into(),
+            true,
+            true,
+        ),
+        (
+            "<n:dec>.0000000000000000000000000000000000000000000001</n:dec>".into(),
+            true,
+            true,
+        ),
+        (
+            "<n:dec>123456789012345678901234567890123456789012345.6.7</n:dec>".into(),
+            false,
+            false,
+        ),
+        (
+            "<n:dd>123456789012345678901234567890123456789012345.6789</n:dd>".into(),
+            true,
+            false,
+        ),
+        (
+            "<n:da>10739-05-31</n:da><n:da>99999-12-31Z</n:da>".into(),
+            true,
+            true,
+        ),
+        ("<n:da>123456788-02-29</n:da>".into(), true, true),
+        ("<n:da>123456789-02-29</n:da>".into(), false, false),
+        ("<n:da>10000-02-29</n:da>".into(), true, true),
+        ("<n:da>10100-02-29</n:da>".into(), false, false),
+        ("<n:da>010739-05-31</n:da>".into(), false, false),
+        ("<n:da>+10739-05-31</n:da>".into(), false, false),
+        ("<n:da>1234567890-01-01</n:da>".into(), true, false),
+        ("<n:da>2147483648-01-01</n:da>".into(), false, false),
+        ("<n:da>-10739-05-31</n:da>".into(), true, false),
+        (
+            "<n:dt>10739-03-04T23:00:00</n:dt><n:dt>999999999-12-31T24:00:00Z</n:dt>".into(),
+            true,
+            true,
+        ),
+        ("<n:dt>10739-03-04T25:00:00</n:dt>".into(), false, false),
+        (
+            "<n:gy>10739</n:gy><n:gy>10739-05:00</n:gy><n:gy>123456789Z</n:gy>".into(),
+            true,
+            true,
+        ),
+        ("<n:gy>010739</n:gy>".into(), false, false),
+        (
+            "<n:gym>10739-05</n:gym><n:gym>10739-12+14:00</n:gym>".into(),
+            true,
+            true,
+        ),
+        ("<n:gym>10739-13</n:gym>".into(), false, false),
+        ("<n:from>10739-05-31</n:from>".into(), true, true),
+        ("<n:from>9999-12-31</n:from>".into(), false, false),
+        ("<n:to>9999-12-31T23:59:59</n:to>".into(), true, true),
+        ("<n:to>10000-01-01T00:00:00</n:to>".into(), false, false),
+        ("<n:to>10739-01-01T00:00:00</n:to>".into(), false, false),
+        (format!(r#"<n:w i="{N50}" y="10739"/>"#), true, true),
+        (format!(r#"<n:w i="{N50}0x" y="10739"/>"#), false, false),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(LONG) } else { load(LONG) };
+        let (plan, _) = build(&set);
+        for (body, dynamic, valid) in &cases {
+            let doc = format!(r#"<n:r xmlns:n="urn:n">{body}</n:r>"#);
+            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            let (shipped, _) = verdicts(&set, &plan, &doc);
+            assert_eq!(
+                (dynamic_valid(&validator, doc.as_bytes()), shipped),
+                (*dynamic, *valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, &doc)
+            );
+        }
+    }
+}

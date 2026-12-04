@@ -10,8 +10,10 @@
 //! none that runs without allocating (dates, times, durations), the check
 //! reads a strict common form of the lexical space:
 //!
-//! - years of exactly four digits, `0001` to `9999` (no sign, no year zero,
-//!   so the XSD 1.0 and 1.1 readings of the year agree);
+//! - years of four digits from `0001`, or of five to nine digits with no
+//!   leading zero (no sign, no year zero, so the XSD 1.0 and 1.1 readings of
+//!   the year agree; nine digits keep the year an `i32`, as the dynamic path
+//!   reads it);
 //! - two-digit months, days, hours, minutes and seconds in range, the day in
 //!   the Gregorian calendar, `24:00:00` with zero fraction only;
 //! - a time zone `Z` or `±hh:mm` up to `14:00`;
@@ -19,6 +21,11 @@
 //!
 //! Range facets on dates and times compare positions on the time line only
 //! when the value and the bound agree on having a time zone.
+//!
+//! Numbers are read exactly: an integer within `i128` as its value, one
+//! outside it by its sign and digits (it lies beyond every bound read here);
+//! a decimal of any length when no range or digit facet reads it, else of
+//! at most 36 significant digits.
 
 use std::cmp::Ordering;
 
@@ -196,6 +203,10 @@ enum Read<'v> {
     /// A value whose only facet-relevant property is its time zone (the
     /// `g*` types).
     Zoned(bool),
+    /// An integer outside `i128` (Datatypes 1.1 §3.4.13: "The ·value space·
+    /// of integer is the infinite set"): its sign and its significant digits. It lies beyond every
+    /// bound the plan reads, each an `i128` mantissa.
+    Beyond { negative: bool, total: u32 },
 }
 
 /// Run a `Value` check on `value`: the normalized value when it passes,
@@ -230,28 +241,30 @@ pub(crate) fn check_value<'a>(
             parse_double(v).is_ok() && !(c.flags & CHECK_XSD10 != 0 && v == "+INF"),
             Read::Plain,
         )?,
-        Lex::Integer => {
-            let i = integer_value(v).ok_or(Bad)?;
-            let b = plan
-                .bounds
-                .get(c.bounds as usize)
-                .ok_or(UnknownReason::Construct)?;
-            if i < b.int_lo || i > b.int_hi {
-                return Err(Bad);
+        Lex::Integer => match integer_value(v) {
+            Some(i) => {
+                let b = plan
+                    .bounds
+                    .get(c.bounds as usize)
+                    .ok_or(UnknownReason::Construct)?;
+                if i < b.int_lo || i > b.int_hi {
+                    return Err(Bad);
+                }
+                Read::Number {
+                    mant: i,
+                    scale: 0,
+                    // Counted only for the facet that reads it (below, on the
+                    // same bounds).
+                    total: if b.total_digits != NONE {
+                        digit_count(i.unsigned_abs())
+                    } else {
+                        0
+                    },
+                    fraction: 0,
+                }
             }
-            Read::Number {
-                mant: i,
-                scale: 0,
-                // Counted only for the facet that reads it (below, on the
-                // same bounds).
-                total: if b.total_digits != NONE {
-                    digit_count(i.unsigned_abs())
-                } else {
-                    0
-                },
-                fraction: 0,
-            }
-        }
+            None => read_beyond(plan, c, v)?,
+        },
         Lex::Decimal => {
             if !is_valid_xsd_decimal_lexical(v) {
                 return Err(Bad);
@@ -263,8 +276,7 @@ pub(crate) fn check_value<'a>(
                 .bounds
                 .get(c.bounds as usize)
                 .is_some_and(Bounds::has_facets);
-            let (mant, scale, total, fraction) = if !compared && v.len() <= DECIMAL_DIGITS as usize
-            {
+            let (mant, scale, total, fraction) = if !compared {
                 (0, 0, 0, 0)
             } else {
                 read_decimal(v).ok_or(Bad)?
@@ -381,6 +393,19 @@ pub(crate) fn check_value<'a>(
                     in_range(b, order)?;
                 }
             }
+            Read::Beyond { negative, total } => {
+                if b.total_digits != NONE && total > b.total_digits {
+                    return Err(Bad);
+                }
+                if b.has_range() {
+                    let side = if negative {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    };
+                    in_range(b, |_| Some(side))?;
+                }
+            }
             Read::Moment { whole, frac, tz } => {
                 if b.has_range() {
                     if tz != b.zoned {
@@ -449,6 +474,44 @@ pub(crate) fn integer_value(v: &str) -> Option<i128> {
         n = n * 10 + i64::from(d);
     }
     Some(i128::from(if negative { -n } else { n }))
+}
+
+/// An integer literal that [`integer_value`] did not read: in the lexical
+/// space (Datatypes 1.1 §3.4.13.1: "one or more decimal digits (#x30-#x39)
+/// with an optional leading sign"), so outside `i128`, and a
+/// value of the check's type when that type's built-in range is unbounded on
+/// its side (`xs:integer`, and `xs:nonNegativeInteger` and the like on
+/// theirs). Anything else is `Value`: not in the lexical space, out of the
+/// type's range, or (never for a literal `i128` does not hold) short.
+#[cold]
+#[inline(never)]
+fn read_beyond<'v>(plan: &PlanRef<'_>, c: &CheckPlan, v: &str) -> Result<Read<'v>, UnknownReason> {
+    let b = plan
+        .bounds
+        .get(c.bounds as usize)
+        .ok_or(UnknownReason::Construct)?;
+    let (negative, digits) = match v.as_bytes() {
+        [b'-', d @ ..] => (true, d),
+        [b'+', d @ ..] => (false, d),
+        d => (false, d),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(UnknownReason::Value);
+    }
+    let unbounded = if negative {
+        b.int_lo == i128::MIN
+    } else {
+        b.int_hi == i128::MAX
+    };
+    // `i128` holds every integer of fewer than 39 digits.
+    let total = digits.iter().skip_while(|&&d| d == b'0').count();
+    if !unbounded || total < 39 {
+        return Err(UnknownReason::Value);
+    }
+    Ok(Read::Beyond {
+        negative,
+        total: u32::try_from(total).map_err(|_| UnknownReason::Value)?,
+    })
 }
 
 /// The number of decimal digits of `n`, at least one (`totalDigits` of an
@@ -579,11 +642,12 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-/// `YYYY-MM-DD` with a four-digit year from 0001: (year, month, day), rest.
+/// `YYYY-MM-DD` with a four-digit year from 0001, or a longer year
+/// ([`long_year`]): (year, month, day), rest.
 fn read_ymd(s: &[u8]) -> Option<(u32, u32, u32, &[u8])> {
     // The ten bytes at once: four digits, `-`, two digits, `-`, two digits.
     let (&[y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1], s) = s.split_first_chunk::<10>()? else {
-        return None;
+        return read_long_ymd(s);
     };
     let digit = |b: u8| {
         let d = b.wrapping_sub(b'0');
@@ -596,6 +660,42 @@ fn read_ymd(s: &[u8]) -> Option<(u32, u32, u32, &[u8])> {
         return None;
     }
     Some((y, m, d, s))
+}
+
+/// [`read_ymd`] for a year of more than four digits.
+#[cold]
+#[inline(never)]
+fn read_long_ymd(s: &[u8]) -> Option<(u32, u32, u32, &[u8])> {
+    let (y, s) = long_year(s)?;
+    let s = s.strip_prefix(b"-")?;
+    let (m, s) = digits(s, 2)?;
+    let s = s.strip_prefix(b"-")?;
+    let (d, s) = digits(s, 2)?;
+    if !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+        return None;
+    }
+    Some((y, m, d, s))
+}
+
+/// A year of five to nine digits at the start of `s`, the first not `0`
+/// (Datatypes 1.1 `yearFrag ::= '-'? (([1-9] digit digit digit+)) | ('0'
+/// digit digit digit))`), and the rest. At most nine, so
+/// that it is an `i32` as the dynamic path reads it; no sign (a year before
+/// 0001 reads differently in XSD 1.0 and 1.1).
+fn long_year(s: &[u8]) -> Option<(u32, &[u8])> {
+    let n = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    if !(5..=9).contains(&n) || s.first() == Some(&b'0') {
+        return None;
+    }
+    digits(s, n)
+}
+
+/// A four-digit year, or a longer one ([`long_year`]), and the rest.
+fn year(s: &[u8]) -> Option<(u32, &[u8])> {
+    match s.get(4) {
+        Some(b) if b.is_ascii_digit() => long_year(s),
+        _ => digits(s, 4),
+    }
 }
 
 /// `hh:mm:ss(.s+)?`: seconds from the start of the day (`24:00:00` is
@@ -682,7 +782,8 @@ fn read_moment_as(v: &str, lex: Lex, position: bool) -> Option<(i128, &str, bool
 
 /// The day of `year-month-day` from 1970-01-01, by the time line's own count.
 fn day_number(year: u32, month: u32, day: u32) -> i128 {
-    // Four-digit years, months and days in range: the casts are exact.
+    // Years of at most nine digits, months and days in range: the casts are
+    // exact.
     crate::types::value::day_number(year as i32, month as u8, day as u8)
 }
 
@@ -692,13 +793,13 @@ pub(crate) fn read_gregorian(v: &str, lex: Lex) -> Option<bool> {
     let (body, tz) = split_zone(v.as_bytes());
     let done = match lex {
         Lex::GYearMonth => {
-            let (y, s) = digits(body, 4)?;
+            let (y, s) = year(body)?;
             let s = s.strip_prefix(b"-")?;
             let (m, s) = digits(s, 2)?;
             y != 0 && (1..=12).contains(&m) && s.is_empty()
         }
         Lex::GYear => {
-            let (y, s) = digits(body, 4)?;
+            let (y, s) = year(body)?;
             y != 0 && s.is_empty()
         }
         Lex::GMonthDay => {
