@@ -555,6 +555,45 @@ impl SchemaSet {
         }
     }
 
+    /// The ·locally declared type· of an attribute named `{namespace}local_name`
+    /// within the complex type `ct_key` (Structures 1.1 §3.4.4.1): "1 If CTD
+    /// is ·xs:anyType·, then ·absent·. 2 If A has the same expanded name as
+    /// some attribute declaration D which is the {attribute declaration} of
+    /// some Attribute Use contained by CTD's {attribute uses}, then the {type
+    /// definition} of D. 3 otherwise the ·locally declared type· of A within
+    /// CTD.{base type definition}." A restriction that prohibits the name
+    /// leaves it out of the type's {attribute uses}, so the search goes on in
+    /// its base; a simple base type has no attribute uses (`None`).
+    pub(crate) fn attribute_locally_declared_type(
+        &self,
+        ct_key: ComplexTypeKey,
+        local_name: NameId,
+        namespace: Option<NameId>,
+    ) -> Option<TypeKey> {
+        let any_type = self.any_type_key();
+        let mut current = ct_key;
+        let mut steps = 0;
+        while current != any_type && !self.past_type_chain(steps) {
+            steps += 1;
+            let ct_data = self.arenas.complex_types.get(current)?;
+            match self.find_attribute_in_type(ct_data, local_name, namespace) {
+                // A declaration without a type has xs:anySimpleType
+                // (§3.2.2.1).
+                AttributeLookup::Found(_, type_key, ..) => {
+                    return Some(
+                        type_key.unwrap_or(TypeKey::Simple(self.builtin_types().any_simple_type)),
+                    )
+                }
+                AttributeLookup::NotFound => return None,
+                AttributeLookup::Prohibited => match ct_data.resolved_base_type {
+                    Some(TypeKey::Complex(base)) => current = base,
+                    _ => return None,
+                },
+            }
+        }
+        None
+    }
+
     /// An attribute use's fixed value — its own, otherwise its declaration's —
     /// with the source of the element it was written on.
     pub(crate) fn attribute_use_fixed(

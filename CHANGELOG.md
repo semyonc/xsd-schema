@@ -236,6 +236,17 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Under XSD 1.1, an attribute that an attribute wildcard takes, with a
+  global declaration, was not checked against the type a base type declares
+  for its name: with a base type declaring `t:a` of `xs:int` and a lax
+  `xs:anyAttribute`, a restriction that prohibits `t:a`, and a global `t:a`
+  of `xs:string`, `<e t:a="x"/>` was valid. Structures 1.1 §3.4.4.2
+  (Element Locally Valid (Complex Type)) clause 5 asks of "each attribute
+  information item in E.[attributes]" as of each child that its ·governing
+  type definition· be "the same as, or … ·validly substitutable· for, the
+  ·locally declared type·", here `xs:int`. Such elements are now invalid
+  (`cvc-complex-type.5`); the tables leave such types to the validator. XSD
+  1.0 has no such clause. Every earlier release has the defect.
 - A substitution group member was taken in its head's place when a complex
   type between the member's type and the head's blocked a method of the
   derivation: with the head of type `TB`, `TE` extending `TB` with

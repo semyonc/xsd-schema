@@ -1138,6 +1138,26 @@ impl<'a> Builder<'a> {
                 ) {
                     return Err("an attribute the per-name lookup finds and the walk does not");
                 }
+                // XSD 1.1, Element Locally Valid (Complex Type) clause 5: an
+                // attribute the wildcard takes with a global declaration
+                // whose type is not validly substitutable for the type a
+                // base declares for the name is invalid (the runtime's
+                // `check_attribute_locally_declared_type`). The tables take
+                // a global by its name alone: such a type is not covered.
+                if !set.is_xsd10()
+                    && w.process_contents != crate::parser::frames::ProcessContents::Skip
+                {
+                    let any_simple = TypeKey::Simple(set.builtin_types().any_simple_type);
+                    let governing = set
+                        .lookup_attribute(ns, local)
+                        .map(|g| set.arenas.attributes[g].resolved_type.unwrap_or(any_simple));
+                    let declared = set.attribute_locally_declared_type(ck, local, ns);
+                    if let (Some(g), Some(l)) = (governing, declared) {
+                        if !set.is_type_derived_from(g, l, DerivationSet::empty()) {
+                            return Err("an attribute the wildcard takes against a base's type");
+                        }
+                    }
+                }
             }
             cur = match ct.resolved_base_type {
                 Some(TypeKey::Complex(b)) if b != k => Some(b),

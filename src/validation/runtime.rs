@@ -7745,6 +7745,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         self.validate_wildcard_attribute_lax(local_name, namespace, value)
                     }
                 };
+                if let Some(attr_key) = result.attribute_decl {
+                    self.check_attribute_locally_declared_type(
+                        ct_key, local_name, namespace, attr_key,
+                    );
+                }
                 // Wildcard-backed inheritance (XSD 1.1 §3.3.5.6 clause 3.2):
                 // If strict/lax resolved a governing declaration with
                 // {inheritable}=true, record for propagation. Skip has no
@@ -7782,6 +7787,63 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         );
         self.mark_current_invalid();
         SchemaInfo::invalid()
+    }
+
+    /// XSD 1.1, Element Locally Valid (Complex Type) clause 5 for an attribute
+    /// a wildcard of `ct_key` took with the global declaration `attr_key`
+    /// (Structures 1.1 §3.4.4.2): "For each element information item in
+    /// E.[children] and each attribute information item in E.[attributes], if
+    /// neither the ·governing type definition· nor the ·locally declared type·
+    /// is ·absent·, then the ·governing type definition· is the same as, or is
+    /// ·validly substitutable· for, the ·locally declared type·, ·without
+    /// limitation·." The locally declared type is that of an attribute use of
+    /// the name in `ct_key` or a base type
+    /// ([`attribute_locally_declared_type`](SchemaSet::attribute_locally_declared_type));
+    /// an attribute use of `ct_key` itself would have matched the attribute,
+    /// so it is one a restriction prohibited. XSD 1.0 has no such clause.
+    fn check_attribute_locally_declared_type(
+        &mut self,
+        ct_key: ComplexTypeKey,
+        local_name: NameId,
+        namespace: Option<NameId>,
+        attr_key: crate::ids::AttributeKey,
+    ) {
+        if self.schema_set.is_xsd10() {
+            return;
+        }
+        // A declaration without a type has xs:anySimpleType (§3.2.2.1).
+        let any_simple = TypeKey::Simple(self.schema_set.builtin_types().any_simple_type);
+        let Some(governing) = self
+            .schema_set
+            .arenas
+            .attributes
+            .get(attr_key)
+            .map(|d| d.resolved_type.unwrap_or(any_simple))
+        else {
+            return;
+        };
+        let Some(local) = self
+            .schema_set
+            .attribute_locally_declared_type(ct_key, local_name, namespace)
+        else {
+            return;
+        };
+        if self
+            .schema_set
+            .is_type_derived_from(governing, local, DerivationSet::empty())
+        {
+            return;
+        }
+        let attr_name = self.schema_set.name_table.resolve(local_name);
+        self.report_error(
+            "cvc-complex-type.5",
+            format!(
+                "Attribute '{}' is governed by a type that is not validly substitutable for \
+                 the type a base type declares for it",
+                attr_name
+            ),
+        );
+        self.mark_current_invalid();
     }
 
     /// Count a skip-processed attribute toward identity-constraint field
