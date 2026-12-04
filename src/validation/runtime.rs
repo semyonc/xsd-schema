@@ -3682,7 +3682,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let mut xml_base_rebase = None;
         if let Some(ev) = self.validation_stack.last_mut() {
             if !ev.base_uri_set_by_xml_base {
-                let xml_base = value.trim();
+                // xml:base is an xs:anyURI: white space collapse.
+                let xml_base = crate::types::facets::trim_xml_whitespace(value);
                 let base_uri = resolve_base_uri(xml_base, &ev.base_uri);
                 ev.base_uri = base_uri.clone();
                 ev.base_uri_set_by_xml_base = true;
@@ -5263,7 +5264,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                 });
                             if needs_qname_check && ev_state.validity == SchemaValidity::Valid {
                                 if let Some(ctx) = qname_ctx {
-                                    let raw = ev_state.text_content.trim();
+                                    // Collapsed: XML white space only
+                                    // (U+1680 is a name character).
+                                    let raw = crate::types::facets::trim_xml_whitespace(
+                                        &ev_state.text_content,
+                                    );
                                     if let Some(colon_pos) = raw.find(':') {
                                         let prefix = &raw[..colon_pos];
                                         let prefix_id = self.schema_set.name_table.add(prefix);
@@ -5318,7 +5323,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                             format!(
                                                 "Element '{}' has QName value '{}' with undeclared prefix '{}'",
                                                 elem_name,
-                                                ev_state.text_content.trim(),
+                                                crate::types::facets::trim_xml_whitespace(
+                                                    &ev_state.text_content
+                                                ),
                                                 prefix
                                             ),
                                             self.current_location.clone(),
@@ -6765,7 +6772,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let list_type_key = TypeKey::Simple(builtin.xsi_schema_location_type);
         let attr_key = builtin.xsi_schema_location_attr;
 
-        let tokens: Vec<&str> = value.split_whitespace().collect();
+        // A list: its items are separated by XML white space only.
+        let tokens: Vec<&str> = crate::types::facets::split_xml_whitespace(value).collect();
         let mut validity = SchemaValidity::Valid;
 
         // Even token count check (namespace/location pairs)
@@ -6876,7 +6884,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let attr_key = builtin.xsi_no_namespace_schema_location_attr;
         let mut result = self.validate_xsi_simple_value(value, any_uri_key, attr_key);
 
-        let trimmed = value.trim();
+        let trimmed = crate::types::facets::trim_xml_whitespace(value);
         if !trimmed.is_empty() {
             // XSD 1.0 §4.3.2 Rule 4 (late-arriving components): only fire the
             // rule when the announced location is *new* — re-announcing the
@@ -7404,7 +7412,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             XmlTypeCode::IdRef | XmlTypeCode::IdRefs => {
                 if effective.type_code == XmlTypeCode::IdRefs {
                     // Fallback for IdRefs without parsed list: split lexical text
-                    for token in value_str.split_whitespace() {
+                    for token in crate::types::facets::split_xml_whitespace(value_str) {
                         let context = self.capture_context();
                         self.pending_idrefs.push((
                             token.to_string(),

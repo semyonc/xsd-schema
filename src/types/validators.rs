@@ -4001,7 +4001,9 @@ impl TypeValidator for NmTokensValidator {
         }
 
         let mut items = Vec::new();
-        for token in normalized.split_whitespace() {
+        // Collapsed: the items are separated by single spaces (U+1680 is a
+        // name character, U+00A0 is no separator).
+        for token in normalized.split(' ') {
             if !token.chars().all(is_name_char) {
                 return Err(ValidationError::InvalidLexical {
                     value: value.to_string(),
@@ -4068,7 +4070,9 @@ impl TypeValidator for IdRefsValidator {
         }
 
         let mut items = Vec::new();
-        for token in normalized.split_whitespace() {
+        // Collapsed: the items are separated by single spaces (U+1680 is a
+        // name character, U+00A0 is no separator).
+        for token in normalized.split(' ') {
             if !is_valid_ncname(token) {
                 return Err(ValidationError::InvalidLexical {
                     value: value.to_string(),
@@ -4135,7 +4139,9 @@ impl TypeValidator for EntitiesValidator {
         }
 
         let mut items = Vec::new();
-        for token in normalized.split_whitespace() {
+        // Collapsed: the items are separated by single spaces (U+1680 is a
+        // name character, U+00A0 is no separator).
+        for token in normalized.split(' ') {
             if !is_valid_ncname(token) {
                 return Err(ValidationError::InvalidLexical {
                     value: value.to_string(),
@@ -4555,6 +4561,32 @@ mod tests {
                 "expected invalid time {input:?} to be rejected"
             );
         }
+    }
+
+    /// Datatypes §4.3.6: the items of `NMTOKENS`, `IDREFS` and `ENTITIES` are
+    /// separated by XML white space only. U+00A0 is no separator (and no name
+    /// character); U+1680 is a name character.
+    #[test]
+    fn the_built_in_lists_split_on_xml_white_space_only() {
+        let items = |code: XmlTypeCode, value: &str| match VALIDATOR_REGISTRY
+            .validate(code, value)
+            .map(|v| v.value)
+        {
+            Ok(XmlValueKind::List { items, .. }) => Ok(items.len()),
+            Ok(other) => panic!("{value:?}: {other:?}"),
+            Err(e) => Err(e.to_string()),
+        };
+        for code in [
+            XmlTypeCode::NmTokens,
+            XmlTypeCode::IdRefs,
+            XmlTypeCode::Entities,
+        ] {
+            assert!(items(code, "a\u{a0}b").is_err(), "{code:?}");
+            assert!(items(code, "a b\u{3000}").is_err(), "{code:?}");
+            assert_eq!(items(code, "a\u{1680}b"), Ok(1), "{code:?}");
+            assert_eq!(items(code, " a\tb\r\nc "), Ok(3), "{code:?}");
+        }
+        assert_eq!(items(XmlTypeCode::NmTokens, "\u{1680}"), Ok(1));
     }
 
     /// Datatypes 1.1 §3.3.7.2: `24:00:00` is the first instant of the next

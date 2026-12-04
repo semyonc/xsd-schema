@@ -523,7 +523,7 @@ impl EnumerationIndex {
     ) -> Self {
         let mut index = Self::default();
         for (literal, snapshot) in &enumeration.qname_contexts {
-            let lexical = literal.trim();
+            let lexical = trim_xml_whitespace(literal);
             let (prefix, local) = match lexical.split_once(':') {
                 Some((prefix, local)) => (Some(prefix), local),
                 None => (None, lexical),
@@ -2228,6 +2228,24 @@ pub(crate) fn literal_values_equal(datatype: XmlTypeCode, a: &str, b: &str) -> b
         }
         _ => false,
     }
+}
+
+/// `s` without leading and trailing XML white space (#x20, #x9, #xD, #xA) —
+/// what `whiteSpace="collapse"` removes at either end (Datatypes §4.3.6), and
+/// the white space XML's `S` production names. Not [`str::trim`], which also
+/// removes U+00A0, U+1680, U+3000 and the other Unicode white space; U+1680
+/// is even a name character.
+pub(crate) fn trim_xml_whitespace(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+/// The tokens of `s` separated by XML white space (#x20, #x9, #xD, #xA), as
+/// the items of a list are after `whiteSpace="collapse"` (Datatypes §4.3.6).
+/// Not [`str::split_whitespace`] (Unicode white space) nor
+/// [`str::split_ascii_whitespace`] (which also splits on U+000C).
+pub(crate) fn split_xml_whitespace(s: &str) -> impl Iterator<Item = &str> {
+    s.split([' ', '\t', '\r', '\n'])
+        .filter(|token| !token.is_empty())
 }
 
 /// Apply whitespace normalization to a string.

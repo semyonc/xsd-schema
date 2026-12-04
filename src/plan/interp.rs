@@ -811,8 +811,8 @@ fn instance_attributes<T: ValueTier>(
         // has in scope (none: the default namespace) and a local name.
         let v = value.trim_matches(|c: char| c.is_ascii() && is_xml_space(c as u8));
         if v.starts_with(char::is_whitespace) || v.ends_with(char::is_whitespace) {
-            // The runtime trims Unicode white space (U+1680 is also a name
-            // character): not read the same way.
+            // Other Unicode white space at either end is part of the value
+            // (U+1680 is even a name character): not read here.
             tier.stopped(Stop::Xsi(b"type"));
             return Err(Construct);
         }
@@ -1106,8 +1106,9 @@ fn schema_location_hint<T: ValueTier>(
         tier.stopped(Stop::Xsi(local));
         return Err(Construct);
     }
-    // The runtime splits on Unicode white space; take only values where
-    // that is XML white space.
+    // The items are separated by XML white space; a value with other
+    // Unicode white space (or U+000C, which `split_ascii_whitespace` would
+    // take as a separator) is not read here.
     if value
         .chars()
         .any(|c| c.is_whitespace() && !(c.is_ascii() && is_xml_space(c as u8)))
@@ -1301,9 +1302,8 @@ fn run_check<T: ValueTier>(
 /// unprefixed one needs no binding. `xml` is not looked up: `Unknown`. For
 /// an element's character content the scope no longer holds the element's
 /// own declarations: a prefix only they bind answers `Unknown` too. A value
-/// with white space outside ASCII answers `Unknown`: the runtime trims
-/// Unicode white space before it reads the prefix (U+1680 is also a name
-/// character), so it may read another prefix than the collapsed value has.
+/// with white space outside ASCII answers `Unknown`: it is rare, and U+1680
+/// is a name character, so such a value is not read here.
 #[cold]
 #[inline(never)]
 fn qname_bound(v: &str, scope: &[(u32, u32, u32)], bytes: &[u8]) -> Step {

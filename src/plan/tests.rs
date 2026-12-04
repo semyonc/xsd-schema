@@ -1931,10 +1931,11 @@ fn xsi_type_beside_a_local_declaration_is_unknown_in_1_1() {
 }
 
 /// An `xsi:type` value read as the runtime reads it (`parse_qname_with_snapshot`):
-/// trimmed of Unicode white space, a local part that is an NCName. A type
-/// name the schema loader stores otherwise is never taken, and a value
-/// whose Unicode trim differs from its XML one answers `Unknown`. Each case:
-/// (body, the dynamic verdict, whether the tables answer `Valid`).
+/// trimmed of XML white space, a local part that is an NCName. A type name
+/// the schema loader stores otherwise is never taken, and a value with other
+/// Unicode white space at either end (U+1680 is a name character) answers
+/// `Unknown`. Each case: (body, the dynamic verdict, whether the tables
+/// answer `Valid`).
 #[test]
 fn an_xsi_type_value_is_read_as_the_runtime_reads_a_qname() {
     let xsd = "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"
@@ -1951,13 +1952,15 @@ fn an_xsi_type_value_is_read_as_the_runtime_reads_a_qname() {
         ("<t:s xsi:type=\"t:Ok\">5</t:s>", true, true),
         ("<t:s xsi:type=\"t: Small\">5</t:s>", false, false),
         ("<t:s xsi:type=\"t:&#9;Tab\">5</t:s>", false, false),
-        ("<t:s xsi:type=\"t:Small\u{1680}\">5</t:s>", false, false),
-        // The runtime reads "t:Ok".
-        ("<t:s xsi:type=\"t:Ok\u{1680}\">5</t:s>", true, false),
-        // The runtime reads the prefix "t", bound here to another namespace.
+        // The type whose name ends in U+1680.
+        ("<t:s xsi:type=\"t:Small\u{1680}\">5</t:s>", true, false),
+        // No type is named "Ok\u{1680}".
+        ("<t:s xsi:type=\"t:Ok\u{1680}\">5</t:s>", false, false),
+        // The prefix "\u{1680}t", bound here to the target namespace (the
+        // prefix "t" is bound to another).
         (
             "<e:s xmlns:e=\"urn:t\" xmlns:t=\"urn:o\" xmlns:\u{1680}t=\"urn:t\" xsi:type=\"\u{1680}t:Ok\">5</e:s>",
-            false,
+            true,
             false,
         ),
     ];
@@ -2878,12 +2881,10 @@ fn qname_values_need_a_bound_prefix() {
     }
 }
 
-/// QName values the runtime reads otherwise than their collapsed form says
-/// (review of step 22): white space outside ASCII, which the runtime trims
-/// before it reads the prefix (U+1680 is also a name character, so it can
-/// begin a declared prefix); and a global QName attribute with a `fixed`
-/// value that an attribute wildcard takes, whose value is compared by
-/// expanded name. The tables answer `Unknown` for both.
+/// QName values the tables do not read: white space outside ASCII (U+1680 is
+/// a name character, so it can begin a declared prefix); and a global QName
+/// attribute with a `fixed` value that an attribute wildcard takes, whose
+/// value is compared by expanded name. The tables answer `Unknown` for both.
 #[test]
 fn qname_values_the_runtime_reads_otherwise() {
     let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:a="urn:a">

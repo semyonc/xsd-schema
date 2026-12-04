@@ -236,6 +236,22 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- `xsi:type` values, `xs:QName` and `xs:NOTATION` values (in element
+  content, in attributes, as list items and union members, and as the
+  literals of their enumerations), `xsi:schemaLocation`,
+  `xsi:noNamespaceSchemaLocation` and `xml:base` were trimmed or split at
+  any Unicode white space, where XML Schema's white space is the four
+  characters #x20, #x9, #xA and #xD (Datatypes §4.3.6, `whiteSpace`
+  collapse). U+1680 is a name character, so `xsi:type="t:T&#x1680;"` named
+  the type `T` instead of `T&#x1680;`, `<q>&#x1680;a:b</q>` was read with
+  the prefix `a` instead of `&#x1680;a` (and accepted where only `a` is
+  bound), `a="&#x1680;:b"` was accepted as having nothing to resolve, and
+  `xsi:schemaLocation="urn:x&#xA0;x.xsd"` was read as two URIs. The public
+  `parse_qname` and `parse_qname_with_snapshot`, XPath's reading of a
+  lexical QName (`resolve-QName`, `QName`), and the `NMTOKENS`, `IDREFS` and
+  `ENTITIES` validators of `VALIDATOR_REGISTRY` (`a&#xA0;b` was two
+  `NMTOKEN`s) now trim and split at those four characters only. Every
+  earlier release has the defect.
 - A `dateTime` or `dateTimeStamp` value that ends the last day of the
   largest year the validator holds, `2147483647-12-31T24:00:00`, was read as
   the first instant of the year `-2147483648`: a release build accepted it

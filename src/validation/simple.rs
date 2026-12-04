@@ -488,7 +488,7 @@ fn qname_literal_denotes(
     local: &str,
     names: &NameTable,
 ) -> bool {
-    let literal = literal.trim();
+    let literal = crate::types::facets::trim_xml_whitespace(literal);
     let (prefix, literal_local) = match literal.split_once(':') {
         Some((prefix, local)) => (Some(prefix), local),
         None => (None, literal),
@@ -576,7 +576,7 @@ pub(crate) fn qname_literal_enumerated(
     if contexts.peek().is_none() {
         return target.values.contains(literal);
     }
-    let lexical = literal.trim();
+    let lexical = crate::types::facets::trim_xml_whitespace(literal);
     let (prefix, local) = match lexical.split_once(':') {
         Some((prefix, local)) => (Some(prefix), local),
         None => (None, lexical),
@@ -811,10 +811,11 @@ pub(crate) fn xsd10_fixed_matches(
     }
     let collapse = |c: &str| normalize_whitespace(c, WhitespaceMode::Collapse).into_owned();
     let (a, v) = (member(actual), member(value));
-    let a_texts: Vec<&str> = actual_text.split_ascii_whitespace().collect();
+    let a_texts: Vec<&str> = crate::types::facets::split_xml_whitespace(actual_text).collect();
     match (items(a), items(v)) {
         (Some(a_items), Some(v_items)) => {
-            let v_texts: Vec<&str> = value_lexical.split_ascii_whitespace().collect();
+            let v_texts: Vec<&str> =
+                crate::types::facets::split_xml_whitespace(value_lexical).collect();
             a_items.len() == v_items.len()
                 && a_texts.len() == a_items.len()
                 && v_texts.len() == v_items.len()
@@ -834,7 +835,7 @@ pub(crate) fn xsd10_fixed_matches(
         // form, read as the list reads it (collapsed, member by member).
         (Some(a_items), None) => {
             let canonical = xsd10_canonical_form(v, value_lexical);
-            let forms: Vec<&str> = canonical.split_ascii_whitespace().collect();
+            let forms: Vec<&str> = crate::types::facets::split_xml_whitespace(&canonical).collect();
             a_items.len() == forms.len()
                 && a_texts.len() == a_items.len()
                 && (0..a_items.len()).all(|i| {
@@ -1005,7 +1006,7 @@ pub(crate) fn xsd10_canonical_form(value: &XmlValue, lexical: &str) -> String {
     match &value.value {
         XmlValueKind::Union(inner) => xsd10_canonical_form(inner, lexical),
         XmlValueKind::List { items, .. } => {
-            let texts: Vec<&str> = lexical.split_ascii_whitespace().collect();
+            let texts: Vec<&str> = crate::types::facets::split_xml_whitespace(lexical).collect();
             items
                 .iter()
                 .enumerate()
@@ -1254,14 +1255,14 @@ pub(crate) fn capacity_seconds(value: &XmlValue, text: &str) -> Option<String> {
             | XmlAtomicValue::Duration(_)
             | XmlAtomicValue::DayTimeDuration(_),
         ) => {
-            let text = text.trim();
+            let text = crate::types::facets::trim_xml_whitespace(text);
             crate::types::validators::seconds_beyond_capacity(text).then(|| text.to_owned())
         }
         XmlValueKind::Atomic(_) | XmlValueKind::UntypedAtomic(_) => None,
         XmlValueKind::Union(inner) => capacity_seconds(inner, text),
         XmlValueKind::List { items, .. } => items
             .iter()
-            .zip(text.split_ascii_whitespace())
+            .zip(crate::types::facets::split_xml_whitespace(text))
             .find_map(|(item, token)| capacity_seconds(item, token)),
     }
 }
@@ -2021,7 +2022,8 @@ fn xsd10_year_facets(
     ) {
         return None;
     }
-    let negative = |literal: &str| literal.trim_start().starts_with('-');
+    let negative =
+        |literal: &str| crate::types::facets::trim_xml_whitespace(literal).starts_with('-');
     let bounds = [
         facets.min_inclusive.as_ref().map(|f| f.value.as_str()),
         facets.max_inclusive.as_ref().map(|f| f.value.as_str()),
@@ -2599,7 +2601,11 @@ fn list_literal_matches(
     tokens.len() == members.len()
         && tokens
             .iter()
-            .zip(members.iter().zip(instance.split_ascii_whitespace()))
+            .zip(
+                members
+                    .iter()
+                    .zip(crate::types::facets::split_xml_whitespace(instance)),
+            )
             .all(|(token, (member, member_lexical))| {
                 validate_simple_type_inner(token, item_type_key, schema_set, resolver, clock)
                     .is_ok_and(|item| {

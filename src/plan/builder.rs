@@ -2712,9 +2712,9 @@ fn xsi_names(set: &SchemaSet) -> XsiNames {
                 .unwrap_or_default();
         f.1 = set.name_table.resolve_ref(f.3).to_string();
     }
-    // Only a name the runtime's QName reading can yield: an NCName that its
-    // trim (Unicode white space) leaves as it is. A name stored otherwise
-    // (an uncollapsed `name=" T"`, a U+1680 at either end) is not taken.
+    // Only an NCName with no Unicode white space at either end: a name
+    // stored otherwise (an uncollapsed `name=" T"`, a U+1680 at either end,
+    // which is a name character) is not taken.
     found.retain(|f| crate::namespace::qname::is_ncname(&f.1) && f.1.trim() == f.1);
     found.sort_by(|a, b| (a.2.is_some(), &a.0, &a.1).cmp(&(b.2.is_some(), &b.0, &b.1)));
     found.dedup_by(|a, b| (a.2, a.3) == (b.2, b.3));

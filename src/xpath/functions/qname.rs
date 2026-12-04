@@ -341,7 +341,8 @@ pub fn in_scope_prefixes<N: DomNavigator>(
 /// This function validates that both the prefix (if present) and local name
 /// are valid NCNames per XML namespaces specification.
 pub fn parse_lexical_qname(qname: &str) -> Result<(Option<String>, String), XPathError> {
-    let qname = qname.trim();
+    // xs:QName's white space is collapse: XML white space only.
+    let qname = crate::types::facets::trim_xml_whitespace(qname);
 
     if qname.is_empty() {
         return Err(XPathError::invalid_cast_value(qname, "xs:QName"));
@@ -659,5 +660,16 @@ mod tests {
         let (prefix, local) = parse_lexical_qname("  xs:string  ").unwrap();
         assert_eq!(prefix, Some("xs".to_string()));
         assert_eq!(local, "string");
+    }
+
+    /// Only XML white space is trimmed: U+1680 is a name character, U+00A0
+    /// none.
+    #[test]
+    fn test_parse_lexical_qname_trims_xml_white_space_only() {
+        let (prefix, local) = parse_lexical_qname("\u{1680}xs:string\n").unwrap();
+        assert_eq!(prefix.as_deref(), Some("\u{1680}xs"));
+        assert_eq!(local, "string");
+        assert!(parse_lexical_qname("\u{a0}xs:string").is_err());
+        assert!(parse_lexical_qname("xs:string\u{3000}").is_err());
     }
 }

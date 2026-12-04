@@ -1017,7 +1017,7 @@ fn validate_notation_enumerations(schema_set: &SchemaSet) -> SchemaResult<()> {
             continue;
         };
         for (raw_value, snapshot) in &enum_facet.qname_contexts {
-            let value = raw_value.trim();
+            let value = crate::types::facets::trim_xml_whitespace(raw_value);
             let (prefix, local) = match value.split_once(':') {
                 Some((p, l)) => (Some(p), l),
                 None => (None, value),

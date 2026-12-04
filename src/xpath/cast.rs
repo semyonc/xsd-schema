@@ -16,6 +16,7 @@ use rust_decimal::Decimal;
 use super::error::XPathError;
 use crate::namespace::qname::QualifiedName;
 use crate::namespace::table::{well_known, NameTable};
+use crate::types::facets::trim_xml_whitespace;
 use crate::types::value::{
     DateTimeValue, DateValue, DayTimeDurationValue, DurationValue, GDayValue, GMonthDayValue,
     GMonthValue, GYearMonthValue, GYearValue, TimeValue, XmlAtomicValue, XmlValue, XmlValueKind,
@@ -730,13 +731,6 @@ pub(crate) fn parse_xsd_float(lexical: &str) -> Option<f32> {
         _ if is_xsd_numeral(s) => s.parse().ok(),
         _ => None,
     }
-}
-
-/// `s` without leading and trailing XML white space (#x20, #x9, #xD, #xA) —
-/// what `whiteSpace="collapse"` removes there; not [`str::trim`], which also
-/// removes U+00A0, U+3000 and the other Unicode white space.
-fn trim_xml_whitespace(s: &str) -> &str {
-    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
 }
 
 /// Whether `s` is `(\+|-)?([0-9]+(\.[0-9]*)?|\.[0-9]+)([Ee](\+|-)?[0-9]+)?` — the

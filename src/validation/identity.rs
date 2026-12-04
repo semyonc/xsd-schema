@@ -118,16 +118,29 @@ pub(crate) fn literal_values_equal_or_identical(
             xs.len() == ys.len()
                 && xs
                     .iter()
-                    .zip(a_lexical.split_ascii_whitespace())
-                    .zip(ys.iter().zip(b_lexical.split_ascii_whitespace()))
+                    .zip(crate::types::facets::split_xml_whitespace(a_lexical))
+                    .zip(
+                        ys.iter()
+                            .zip(crate::types::facets::split_xml_whitespace(b_lexical)),
+                    )
                     .all(|((x, xl), (y, yl))| literal_values_equal_or_identical(x, xl, y, yl))
         }
         // An atomic value equals the list of that one value (§3.11.4).
         (K::List { items, .. }, K::Atomic(_)) if items.len() == 1 => {
-            literal_values_equal_or_identical(&items[0], a_lexical.trim(), b, b_lexical)
+            literal_values_equal_or_identical(
+                &items[0],
+                crate::types::facets::trim_xml_whitespace(a_lexical),
+                b,
+                b_lexical,
+            )
         }
         (K::Atomic(_), K::List { items, .. }) if items.len() == 1 => {
-            literal_values_equal_or_identical(a, a_lexical, &items[0], b_lexical.trim())
+            literal_values_equal_or_identical(
+                a,
+                a_lexical,
+                &items[0],
+                crate::types::facets::trim_xml_whitespace(b_lexical),
+            )
         }
         (K::Atomic(x), K::Atomic(y)) if seconds_type(x) && seconds_type(y) => {
             crate::types::value_order::literal_cmp_in(false, x, a_lexical, y, b_lexical)
@@ -159,8 +172,11 @@ pub(crate) fn literal_values_identical(
             xs.len() == ys.len()
                 && xs
                     .iter()
-                    .zip(a_lexical.split_ascii_whitespace())
-                    .zip(ys.iter().zip(b_lexical.split_ascii_whitespace()))
+                    .zip(crate::types::facets::split_xml_whitespace(a_lexical))
+                    .zip(
+                        ys.iter()
+                            .zip(crate::types::facets::split_xml_whitespace(b_lexical)),
+                    )
                     .all(|((x, xl), (y, yl))| literal_values_identical(x, xl, y, yl))
         }
         (K::Atomic(x), K::Atomic(y)) if seconds_type(x) && seconds_type(y) => {
