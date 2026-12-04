@@ -60,20 +60,16 @@ pub struct IdXPathLexer<'a> {
     pos: usize,
 }
 
-/// Check if a character is an XML NCName start character.
+/// Check if a character is an XML NCName start character: a `NameStartChar`
+/// of XML 1.0 (fifth edition) other than `:` (Namespaces in XML `NCName`).
 fn is_ncname_start(c: char) -> bool {
-    c.is_alphabetic() || c == '_'
+    crate::namespace::qname::is_name_start_char(c)
 }
 
-/// Check if a character is an XML NCName character.
+/// Check if a character is an XML NCName character: a `NameChar` other than
+/// `:`.
 fn is_ncname_char(c: char) -> bool {
-    c.is_alphanumeric()
-        || c == '_'
-        || c == '-'
-        || c == '.'
-        || c == '\u{B7}'
-        || ('\u{0300}'..='\u{036F}').contains(&c)
-        || ('\u{203F}'..='\u{2040}').contains(&c)
+    crate::namespace::qname::is_name_char(c)
 }
 
 impl<'a> IdXPathLexer<'a> {

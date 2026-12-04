@@ -300,7 +300,7 @@ pub fn is_ncname(s: &str) -> bool {
 }
 
 /// Check if a character is a valid NameStartChar (per XML spec, excluding ':')
-fn is_name_start_char(c: char) -> bool {
+pub(crate) fn is_name_start_char(c: char) -> bool {
     matches!(c,
         'A'..='Z' |
         '_' |
@@ -321,7 +321,7 @@ fn is_name_start_char(c: char) -> bool {
 }
 
 /// Check if a character is a valid NameChar (per XML spec, excluding ':')
-fn is_name_char(c: char) -> bool {
+pub(crate) fn is_name_char(c: char) -> bool {
     is_name_start_char(c)
         || matches!(c,
             '-' |

@@ -236,6 +236,13 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- The names in an identity constraint's `selector` and `field` were read as
+  Unicode letters and digits instead of XML's name characters: a field
+  `@id&#x1680;` (U+1680 is a name character) was refused as a syntax error,
+  and a selector naming `&#xAA;` (no name character) was accepted. Structures
+  §3.11.6.2: the names are QNames and NCNames of Namespaces in XML. They are
+  now read with XML 1.0 (fifth edition) `NameStartChar` and `NameChar`.
+  Every earlier release has the defect.
 - Without the `xsd11` feature, the pattern escapes `\i`, `\c`, `\I` and `\C`
   were read as ASCII classes, `\s` and `\S` as Unicode white space, and `.`
   as every character but line feed: `\i\c*` refused `été`, `\S+` refused
