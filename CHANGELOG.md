@@ -236,6 +236,23 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- A `fixed` value on a reference to an attribute declared without a type
+  was compared with the declaration's `fixed` value after collapsing white
+  space: `<xs:attribute ref="g" fixed=" x"/>` for a global
+  `<xs:attribute name="g" fixed="x"/>` was accepted. Structures §3.5.6
+  Attribute Use Correct clause 3 asks that the two values be identical; the
+  declaration's type is `xs:anySimpleType` (§3.2.2.1), whose values are the
+  literals as written (§3.1.4, the preserve case). Such schemas are now
+  refused with `au-props-correct`. The uses an attribute group contributes
+  were not checked against §3.5.6 at all (a `fixed="2"` on a reference to a
+  declaration fixed at `1`, or a `default` on it, compiled there), nor was a
+  local declaration's `default` or `fixed` in a group checked against its
+  type (§3.2.6.1 clause 2: `type="xs:int" default="x"`); they now are, as in
+  a complex type. The same holds under XSD 1.0 for an attribute of type
+  `xs:ID` (or derived) with a `default` or `fixed` value, which compiled in
+  a group; and a group no type used was not checked for two declarations of
+  one name (§3.6.6 clause 2) or, under XSD 1.0, for two `xs:ID`
+  attributes. Every earlier release has the defect.
 - A complex type restriction could drop an attribute's type by declaring
   the attribute without one: with a base declaring `a` of `xs:int`, a
   restriction with `<xs:attribute name="a"/>` compiled, and `a="x"` was

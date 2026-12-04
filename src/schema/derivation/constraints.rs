@@ -55,12 +55,32 @@ pub fn validate_attribute_id_constraints(schema_set: &SchemaSet) -> SchemaResult
         }
     }
 
-    for (_key, ct_data) in schema_set.arenas.complex_types.iter() {
-        for (i, attr_use) in ct_data.attributes.iter().enumerate() {
+    // The attribute uses of complex types and of attribute groups alike: a
+    // group's declarations are attribute declarations too.
+    let owners = schema_set
+        .arenas
+        .complex_types
+        .iter()
+        .map(|(_, ct)| {
+            (
+                ct.attributes.as_slice(),
+                ct.resolved_attributes.as_slice(),
+                ct.source.as_ref(),
+            )
+        })
+        .chain(schema_set.arenas.attribute_groups.iter().map(|(_, g)| {
+            (
+                g.attributes.as_slice(),
+                g.resolved_attributes.as_slice(),
+                g.source.as_ref(),
+            )
+        }));
+    for (uses, resolved_uses, owner_source) in owners {
+        for (i, attr_use) in uses.iter().enumerate() {
             if attr_use.use_kind == AttributeUseKind::Prohibited {
                 continue;
             }
-            let resolved = ct_data.resolved_attributes.get(i);
+            let resolved = resolved_uses.get(i);
             let ref_decl = resolved
                 .and_then(|r| r.resolved_ref)
                 .and_then(|k| schema_set.arenas.attributes.get(k));
@@ -98,7 +118,7 @@ pub fn validate_attribute_id_constraints(schema_set: &SchemaSet) -> SchemaResult
                         .attribute
                         .source
                         .as_ref()
-                        .or(ct_data.source.as_ref())
+                        .or(owner_source)
                         .and_then(|s| schema_set.source_maps.locate(s));
                     return Err(SchemaError::structural(
                         "cos-attribute-decl",
@@ -175,12 +195,34 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
     }
 
     // Attribute uses inside complex types
-    for (_key, ct) in schema_set.arenas.complex_types.iter() {
-        for (i, attr_use) in ct.attributes.iter().enumerate() {
+    // — and inside attribute groups: Attribute Use Correct (§3.5.6) is for
+    // "All attribute uses", those an attribute group contributes too, and
+    // Attribute Declaration Properties Correct (§3.2.6.1) clause 2 for every
+    // local declaration.
+    let owners = schema_set
+        .arenas
+        .complex_types
+        .iter()
+        .map(|(_, ct)| {
+            (
+                ct.attributes.as_slice(),
+                ct.resolved_attributes.as_slice(),
+                ct.source.as_ref(),
+            )
+        })
+        .chain(schema_set.arenas.attribute_groups.iter().map(|(_, g)| {
+            (
+                g.attributes.as_slice(),
+                g.resolved_attributes.as_slice(),
+                g.source.as_ref(),
+            )
+        }));
+    for (uses, resolved_uses, owner_source) in owners {
+        for (i, attr_use) in uses.iter().enumerate() {
             if attr_use.use_kind == AttributeUseKind::Prohibited {
                 continue;
             }
-            let resolved = ct.resolved_attributes.get(i);
+            let resolved = resolved_uses.get(i);
             let ref_decl = resolved
                 .and_then(|r| r.resolved_ref)
                 .and_then(|k| schema_set.arenas.attributes.get(k));
@@ -218,17 +260,26 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
             // declaration has `fixed`, then a `fixed` on the attribute use
             // "is identical to" the declaration's value (the use's `default`
             // is forbidden when the declaration is fixed) — values, compared
-            // in the declaration's type; a form the type rejects (another
-            // constraint reports it), or an unresolved type, falls back to
-            // the literals after whitespace collapse.
+            // in the declaration's type: `xs:anySimpleType` for a declaration
+            // with no type (§3.2.2.1), whose values are the literals as
+            // written (§3.1.4: "must be determined as in the preserve case");
+            // a form the type rejects (another constraint reports it), or an
+            // unresolved type, falls back to the literals after whitespace
+            // collapse.
             if let (Some(use_fixed), Some(decl_fixed)) = (
                 attr_use.attribute.fixed_value.as_deref(),
                 ref_decl.and_then(|d| d.fixed_value.as_deref()),
             ) {
                 use crate::types::facets::normalize_whitespace;
                 use crate::types::WhitespaceMode;
+                let typeless =
+                    ref_decl.is_some_and(|d| d.type_ref.is_none() && d.inline_type.is_none());
                 let identical = ref_decl
                     .and_then(|d| d.resolved_type)
+                    .or_else(|| {
+                        typeless
+                            .then_some(TypeKey::Simple(schema_set.builtin_types().any_simple_type))
+                    })
                     .and_then(|tk| {
                         // Each literal is read with the namespace bindings
                         // of the element it is written on (QName values).
@@ -257,7 +308,7 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
                         .attribute
                         .source
                         .as_ref()
-                        .or(ct.source.as_ref())
+                        .or(owner_source)
                         .and_then(|s| schema_set.source_maps.locate(s));
                     return Err(SchemaError::structural(
                         "au-props-correct",
@@ -284,7 +335,7 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
                     .attribute
                     .source
                     .as_ref()
-                    .or(ct.source.as_ref())
+                    .or(owner_source)
                     .and_then(|s| schema_set.source_maps.locate(s));
                 return Err(SchemaError::structural(
                     "au-props-correct",
@@ -323,7 +374,7 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
                     .attribute
                     .source
                     .as_ref()
-                    .or(ct.source.as_ref())
+                    .or(owner_source)
                     .and_then(|s| schema_set.source_maps.locate(s));
                 return Err(SchemaError::structural(
                     "a-props-correct",
@@ -754,6 +805,71 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
                         type_name, first_name, second_name,
                     ),
                     location,
+                ));
+            }
+        }
+    }
+
+    // Every attribute group in effect, on its own, whether a complex type
+    // uses it or not: Attribute Group Definition Properties Correct (§3.6.6)
+    // clause 2, "No two distinct members of the {attribute uses} have
+    // {attribute declaration}s with the same expanded name"; XSD 1.0 also
+    // allows one ID-typed use at most, as for a complex type. A group a
+    // redefinition or an override replaced is not in effect (the redefining
+    // group takes in its original's uses).
+    for (key, group) in schema_set.arenas.attribute_groups.iter() {
+        let Some(name) = group.name else {
+            continue;
+        };
+        if schema_set.lookup_attribute_group(group.target_namespace, name) != Some(key) {
+            continue;
+        }
+        seen.clear();
+        attrs.clear();
+        by_name.clear();
+        visiting_groups.clear();
+        walk_attribute_group(schema_set, key, &mut visiting_groups, &mut seen, &mut attrs);
+        attrs.retain(|eau| eau.use_kind != AttributeUseKind::Prohibited);
+        let group_name = || format_type_name(schema_set, Some(name), group.target_namespace);
+        let location = || {
+            group
+                .source
+                .as_ref()
+                .and_then(|s| schema_set.source_maps.locate(s))
+        };
+        for attr in &attrs {
+            if by_name
+                .insert((attr.target_namespace, attr.name), ())
+                .is_some()
+            {
+                return Err(SchemaError::structural(
+                    "ag-props-correct",
+                    format!(
+                        "Attribute group '{}': two distinct attribute declarations with the \
+                         same expanded name '{}' (ag-props-correct clause 2)",
+                        group_name(),
+                        schema_set.name_table.resolve(attr.name),
+                    ),
+                    location(),
+                ));
+            }
+        }
+        if let Some(id_key) = id_key_for_xsd10 {
+            let mut id_attrs = attrs.iter().filter(|attr| match attr.resolved_type {
+                Some(TypeKey::Simple(st_key)) => schema_set.derives_from(st_key, id_key),
+                _ => false,
+            });
+            if let (Some(first), Some(second)) = (id_attrs.next(), id_attrs.next()) {
+                return Err(SchemaError::structural(
+                    "ag-props-correct",
+                    format!(
+                        "Attribute group '{}': attributes '{}' and '{}' both have \
+                         xs:ID-derived types (XSD 1.0 only)",
+                        group_name(),
+                        schema_set.name_table.resolve(first.name),
+                        schema_set.name_table.resolve(second.name),
+                    ),
+                    location(),
                 ));
             }
         }
