@@ -116,12 +116,9 @@ character classes), build with `xsd11`.
 An XSD 1.1 schema set (`SchemaSet::xsd11()`) in the build without `xsd11`
 refuses the schema components that need it (`xs:assert`, `xs:assertion`,
 `xs:alternative`, `xs:explicitTimezone`, `xs:openContent`,
-`xs:defaultOpenContent`, `xs:override`, `xpathDefaultNamespace`, and an
-`xs:all` extension of an `xs:all`). Two differences are silent there. It
-reads `notNamespace` and `notQName` on `xs:any` and `xs:anyAttribute` without
-error and ignores them, so the wildcard takes the names they exclude: with
-`<xs:any processContents="lax" notQName="t:a"/>`, `<t:r><t:a>1</t:a></t:r>`
-is valid there and invalid with `xsd11`. And it does not give an element a
+`xs:defaultOpenContent`, `xs:override`, `xpathDefaultNamespace`, `notNamespace`
+and `notQName` on `xs:any` and `xs:anyAttribute`, and an `xs:all` extension of
+an `xs:all`). One difference is silent there: it does not give an element a
 wildcard takes its ·locally declared type· (Structures 1.1 §3.4.4.1) nor
 check it against a declaration of its name in the content model (§3.4.4.2
 clause 5): with a local `a` of `xs:int` followed by a lax wildcard,

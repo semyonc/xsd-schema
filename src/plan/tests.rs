@@ -1581,7 +1581,10 @@ fn a_declared_name_a_wildcard_takes() {
 }
 
 /// XSD 1.1 wildcards that exclude names (`notQName`, `##defined`,
-/// `##definedSibling`): an excluded name never reaches the wildcard.
+/// `##definedSibling`): an excluded name never reaches the wildcard. Without
+/// the `xsd11` feature such a schema is refused
+/// (`tests/wildcard_exclusions_need_xsd11.rs`).
+#[cfg(feature = "xsd11")]
 #[test]
 fn excluded_names_never_reach_the_wildcard() {
     let xsd = r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"

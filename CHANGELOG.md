@@ -284,6 +284,16 @@ corpora give the same results.
   governs instead, as for a wildcard particle; names the type does not
   declare, `skip` open content and wildcard particles are unchanged. Every
   earlier release has the defect.
+- In the build without the `xsd11` feature, an XSD 1.1 schema set
+  (`SchemaSet::xsd11()`) read `notNamespace` and `notQName` on `xs:any` and
+  `xs:anyAttribute` without error and ignored them, so the wildcard took the
+  names they exclude: with `<xs:any processContents="lax" notQName="t:a"/>`,
+  `<t:r><t:a>1</t:a></t:r>` was valid there and invalid with `xsd11`
+  (Structures 1.1 §3.10.4.2, Wildcard allows Expanded Name: "2
+  C.{disallowed names} does not contain E"). Such a schema is now refused
+  there (`s4s-att-not-allowed`), as the other XSD 1.1 constructs that need
+  the feature are; with the feature, and under XSD 1.0, nothing changes.
+  Every earlier release has the defect.
 - The patterns of a `<simpleContent>` restriction were not compiled with the
   schema: a malformed one (`[a`) compiled, and every value was then refused;
   and in an XSD 1.0 schema they were read as XSD 1.1 patterns (`\d` with the

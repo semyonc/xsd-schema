@@ -94,15 +94,17 @@ impl Frame for AnyFrame {
     }
 
     fn allows_attribute(&self, local_name: &str, _name_table: &NameTable) -> bool {
+        // `notNamespace` and `notQName` (XSD 1.1) are read only with the
+        // `xsd11` feature: without it they are refused as attributes the
+        // schema for schemas does not allow, not ignored (ignoring them would
+        // let the wildcard take the names they exclude).
+        #[cfg(feature = "xsd11")]
+        if matches!(local_name, "notNamespace" | "notQName") {
+            return true;
+        }
         matches!(
             local_name,
-            "namespace"
-                | "processContents"
-                | "notNamespace"
-                | "notQName"
-                | "minOccurs"
-                | "maxOccurs"
-                | "id"
+            "namespace" | "processContents" | "minOccurs" | "maxOccurs" | "id"
         )
     }
 
@@ -234,10 +236,13 @@ impl Frame for AnyAttributeFrame {
     }
 
     fn allows_attribute(&self, local_name: &str, _name_table: &NameTable) -> bool {
-        matches!(
-            local_name,
-            "namespace" | "processContents" | "notNamespace" | "notQName" | "id"
-        )
+        // As on `xs:any`: `notNamespace` and `notQName` need the `xsd11`
+        // feature, and are refused without it.
+        #[cfg(feature = "xsd11")]
+        if matches!(local_name, "notNamespace" | "notQName") {
+            return true;
+        }
+        matches!(local_name, "namespace" | "processContents" | "id")
     }
 
     fn on_child_start(&mut self, _local_name: &str, _name_table: &NameTable) {}
