@@ -236,6 +236,13 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Under XSD 1.1, an element declaration that `xs:override` replaced kept its
+  substitution group affiliation: with `m` in `head`'s group in the
+  overridden document and an overriding `m` without one, the old `m` still
+  stood in for `head`, and a content model holding `head` and `m` was
+  refused as inconsistent. Structures §4.2.5: the overriding declaration
+  takes the original's place. A replaced declaration now joins no
+  substitution group. Every earlier release has the defect.
 - The `xsi:` attributes of an element a `processContents="skip"` wildcard
   took, or of one inside it, were checked: `xsi:nil="maybe"` was refused
   (both versions), under XSD 1.1 an `xsi:type` naming no type was too, and

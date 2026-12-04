@@ -1193,10 +1193,22 @@ fn resolve_element_references(
             _ => None,
         };
 
+        // A global declaration whose name now names another one (the one an
+        // `xs:override` put in its place) is not a component of the schema
+        // (§4.2.5, F.2): it joins no substitution group. Only global
+        // declarations carry a `substitutionGroup`.
+        let replaced = !elem.substitution_group.is_empty()
+            && elem.name.is_some_and(|name| {
+                schema_set.lookup_element(elem.target_namespace, name) != Some(key)
+            });
         (
             type_qname,
             elem.ref_name.clone(),
-            elem.substitution_group.clone(),
+            if replaced {
+                Vec::new()
+            } else {
+                elem.substitution_group.clone()
+            },
             elem.source.clone(),
             elem.resolved_type, // Already resolved from inline type assembly
         )
