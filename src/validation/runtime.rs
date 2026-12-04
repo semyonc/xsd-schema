@@ -744,6 +744,9 @@ struct ParentAdvance {
     /// Whether the parent's content model accepted the child. `false` at the
     /// document root (no parent) and on a cvc-complex-type.2.4 rejection.
     content_model_accepted: bool,
+    /// Whether the parent type's {open content} took the child (it is then
+    /// ·attributed· to the open content, not to a particle).
+    via_open_content: bool,
 }
 
 /// The governing element declaration of a child element and how the element
@@ -2069,9 +2072,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             }
             // 3. Look up element declaration: prefer content model match, fall
             //    back to global
-            ValidationRoot::Declaration | ValidationRoot::Lax => {
-                self.resolve_governing_declaration(local_name, namespace, advance.match_info)
-            }
+            ValidationRoot::Declaration | ValidationRoot::Lax => self
+                .resolve_governing_declaration(
+                    local_name,
+                    namespace,
+                    advance.match_info,
+                    advance.via_open_content,
+                ),
         };
 
         // 4. No governing element declaration: a wildcard-matched child, root
@@ -2265,6 +2272,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     ) -> ParentAdvanceOutcome {
         let mut match_info: Option<super::content::ElementMatchInfo> = None;
         let mut content_model_accepted = false;
+        let mut via_open_content = false;
         let mut content_model_error = None;
         let mut nil_error: Option<String> = None;
         let mut resource_failure: Option<(
@@ -2301,16 +2309,17 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     }
                     _ => parent.namespace,
                 };
-                match parent.content_state.try_advance_element(
+                match parent.content_state.try_advance_element_attributed(
                     local_name,
                     namespace,
                     wildcard_target_ns,
                     self.schema_set.xsd_version,
                     self.subst_groups.as_ref(),
                 ) {
-                    Ok(Some(info)) => {
+                    Ok(Some((info, open))) => {
                         match_info = Some(info);
                         content_model_accepted = true;
+                        via_open_content = open;
                     }
                     Ok(None) => {
                         // cvc-complex-type.2.4 is a constraint on the *parent*
@@ -2360,6 +2369,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         ParentAdvanceOutcome::Advanced(ParentAdvance {
             match_info,
             content_model_accepted,
+            via_open_content,
         })
     }
 
@@ -2371,6 +2381,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         local_name: NameId,
         namespace: Option<NameId>,
         match_info: Option<super::content::ElementMatchInfo>,
+        via_open_content: bool,
     ) -> GoverningDeclaration {
         let matched_type = match_info.and_then(|i| i.resolved_type);
 
@@ -2398,6 +2409,30 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     .map(|p| p.process_contents)
                     .unwrap_or(ContentProcessing::Strict)
             });
+
+        // XSD 1.1: a child the {open content} takes is attributed to the open
+        // content, which is no particle, so the global declaration of its name
+        // governs it only by clause 4 of the ·governing element declaration·
+        // (Structures §3.3.4.6): "4 A declaration ·resolved· to by E's [local
+        // name] and [namespace name], provided that none of the following is
+        // true: … 4.3 a ·non-absent· ·locally declared type· exists for E" —
+        // clause 3 (a strict or lax ·wildcard particle·) does not apply. With a
+        // locally declared type it has no governing declaration: that type
+        // governs (clause 7), or an `xsi:type` that overrides it (clause 6).
+        #[cfg(feature = "xsd11")]
+        if via_open_content
+            && process_contents != ContentProcessing::Skip
+            && self.locally_declared_type(local_name, namespace).is_some()
+        {
+            return GoverningDeclaration {
+                element_key: None,
+                matched_type: None,
+                process_contents,
+                matched_via_wildcard,
+            };
+        }
+        #[cfg(not(feature = "xsd11"))]
+        let _ = via_open_content;
 
         // The term's declaration, else the global one — not for a skip
         // wildcard, nor when the content model resolved a local element's

@@ -264,6 +264,26 @@ corpora give the same results.
   those four is refused: with `<xs:alternative test="@k = 'i'"
   type="xs:int"/>`, `<e k="i">5</e>` was valid and is now invalid. Every
   earlier release has the defect.
+- Under XSD 1.1, an element that a complex type's open content takes
+  (`<xs:openContent>`, or the schema's `<xs:defaultOpenContent>`) while the
+  type declares an element of its name is governed by that local
+  declaration's type, also when a global declaration of the name exists.
+  With `<xs:element name="a" type="B"/>` in the type's sequence, `B` of
+  empty content, a global `a` of type `xs:string` and a `lax` open content,
+  the content `<a/><a>text</a>` was valid (the second `a` was assessed as
+  `xs:string`) and is now invalid. Such an element is attributed to the open
+  content, not to a wildcard particle (Structures 1.1 §3.4.4.4: "Other
+  members of S1 are attributed to the {open content} of CT"), so the global
+  declaration governs it only where no locally declared type exists
+  (§3.3.4.6: "3 A declaration ·resolved· to by E's [local name] and
+  [namespace name], provided that E is ·attributed· either to a strict
+  ·wildcard particle· or to a lax ·wildcard particle·. 4 A declaration
+  ·resolved· to by E's [local name] and [namespace name], provided that none
+  of the following is true: … 4.3 a ·non-absent· ·locally declared type·
+  exists for E"). An `xsi:type` that overrides the locally declared type
+  governs instead, as for a wildcard particle; names the type does not
+  declare, `skip` open content and wildcard particles are unchanged. Every
+  earlier release has the defect.
 - The patterns of a `<simpleContent>` restriction were not compiled with the
   schema: a malformed one (`[a`) compiled, and every value was then refused;
   and in an XSD 1.0 schema they were read as XSD 1.1 patterns (`\d` with the
