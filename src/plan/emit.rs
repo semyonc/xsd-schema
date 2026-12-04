@@ -110,6 +110,7 @@ fn content(c: Content) -> &'static str {
     match c {
         Content::Uncovered => "Content::Uncovered",
         Content::ElementOnly => "Content::ElementOnly",
+        Content::Mixed => "Content::Mixed",
         Content::Simple => "Content::Simple",
         Content::Empty => "Content::Empty",
         Content::Skip => "Content::Skip",

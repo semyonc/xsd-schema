@@ -1941,3 +1941,129 @@ fn an_xsi_type_value_is_read_as_the_runtime_reads_a_qname() {
         }
     }
 }
+
+const MIXED: &str = r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:m="urn:m" targetNamespace="urn:m" elementFormDefault="qualified">
+  <xs:complexType name="P" mixed="true">
+    <xs:sequence>
+      <xs:element name="a" type="xs:int"/>
+      <xs:element name="b" type="xs:string" minOccurs="0"/>
+    </xs:sequence>
+    <xs:attribute name="k" type="xs:int"/>
+  </xs:complexType>
+  <xs:complexType name="X" mixed="true">
+    <xs:complexContent><xs:extension base="m:P">
+      <xs:sequence><xs:element name="c" type="xs:int"/></xs:sequence>
+    </xs:extension></xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="T" mixed="true"/>
+  <xs:complexType name="W" mixed="true">
+    <xs:sequence>
+      <xs:any namespace="##other" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="O" mixed="true">
+    <xs:sequence><xs:element name="a" type="xs:int" minOccurs="0"/></xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="R">
+    <xs:complexContent><xs:restriction base="m:O">
+      <xs:sequence><xs:element name="a" type="xs:int" minOccurs="0"/></xs:sequence>
+    </xs:restriction></xs:complexContent>
+  </xs:complexType>
+  <xs:element name="r"><xs:complexType><xs:sequence>
+    <xs:element name="p" type="m:P" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:element name="t" type="m:T" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:element name="w" type="m:W" minOccurs="0"/>
+    <xs:element name="f" type="m:O" fixed="hi" minOccurs="0"/>
+    <xs:element name="d" type="m:O" default="x" minOccurs="0"/>
+    <xs:element name="o" type="m:O" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:element name="n" type="m:O" nillable="true" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:element name="q" minOccurs="0" maxOccurs="unbounded">
+      <xs:complexType mixed="true"><xs:sequence>
+        <xs:element name="i" minOccurs="0" maxOccurs="unbounded">
+          <xs:complexType><xs:attribute name="id" type="xs:string"/></xs:complexType>
+        </xs:element>
+      </xs:sequence></xs:complexType>
+      <xs:unique name="u"><xs:selector xpath="./*"/><xs:field xpath="@id"/></xs:unique>
+    </xs:element>
+  </xs:sequence></xs:complexType></xs:element>
+</xs:schema>"###;
+
+/// Mixed content (Structures §3.4.4.2 clause 1.4): the element children as
+/// the content model has them, any character content between them. Each
+/// case: (body, the dynamic verdict, whether the tables answer `Valid`).
+#[test]
+fn mixed_content_takes_what_the_runtime_takes() {
+    let cases: &[(&str, bool, bool)] = &[
+        (
+            r#"<m:p>hello<m:a>1</m:a>world<m:b>x</m:b>!</m:p>"#,
+            true,
+            true,
+        ),
+        (r#"<m:p><m:a>1</m:a>   tail</m:p>"#, true, true),
+        (r#"<m:p>hello</m:p>"#, false, false),
+        (r#"<m:p>x<m:a>y</m:a></m:p>"#, false, false),
+        (r#"<m:p>x<m:b>y</m:b><m:a>1</m:a></m:p>"#, false, false),
+        (
+            r#"<m:p>&amp;&#65;&#x42;<m:a>1</m:a><![CDATA[<x>&]]></m:p>"#,
+            true,
+            true,
+        ),
+        (r#"<m:p>&nope;<m:a>1</m:a></m:p>"#, false, false),
+        (r#"<m:p><!-- c --><?pi x?><m:a>1</m:a></m:p>"#, true, true),
+        (r#"<m:p k="1">t<m:a>1</m:a></m:p>"#, true, true),
+        (r#"<m:p k="x">t<m:a>1</m:a></m:p>"#, false, false),
+        (
+            r#"<m:t>any text &lt; at all</m:t><m:t/><m:t></m:t>"#,
+            true,
+            true,
+        ),
+        (r#"<m:t><m:a>1</m:a></m:t>"#, false, false),
+        (
+            r#"<m:w>t<o:x xmlns:o="urn:o">1<o:y/></o:x>u</m:w>"#,
+            true,
+            true,
+        ),
+        (r#"<m:w><m:a>1</m:a></m:w>"#, false, false),
+        (r#"<m:f>hi</m:f>"#, true, false),
+        (r#"<m:f>ho</m:f>"#, false, false),
+        (r#"<m:f/>"#, true, false),
+        (r#"<m:d/>"#, true, false),
+        (
+            r#"<m:p xsi:type="m:X">t<m:a>1</m:a>u<m:c>2</m:c>v</m:p>"#,
+            true,
+            true,
+        ),
+        (r#"<m:p xsi:type="m:X">t<m:a>1</m:a></m:p>"#, false, false),
+        (r#"<m:o>text<m:a>1</m:a></m:o>"#, true, true),
+        (r#"<m:o xsi:type="m:R"><m:a>1</m:a></m:o>"#, true, true),
+        (r#"<m:o xsi:type="m:R">text</m:o>"#, false, false),
+        (
+            r#"<m:o xsi:type="m:R"><m:a>1</m:a>text</m:o>"#,
+            false,
+            false,
+        ),
+        (r#"<m:n xsi:nil="true"/>"#, true, true),
+        (r#"<m:n xsi:nil="true">t</m:n>"#, false, false),
+        (r#"<m:n xsi:nil="false">t</m:n>"#, true, true),
+        (r#"<m:q>t<m:i id="1"/>u<m:i id="2"/>v</m:q>"#, true, true),
+        (r#"<m:q>t<m:i id="1"/>u<m:i id="1"/></m:q>"#, false, false),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(MIXED) } else { load(MIXED) };
+        let (plan, _) = build(&set);
+        for &(body, dynamic, valid) in cases {
+            let doc = format!(
+                r#"<m:r xmlns:m="urn:m" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{body}</m:r>"#
+            );
+            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            let (shipped, _) = verdicts(&set, &plan, &doc);
+            assert_eq!(
+                (dynamic_valid(&validator, doc.as_bytes()), shipped),
+                (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, &doc)
+            );
+        }
+    }
+}

@@ -326,6 +326,7 @@ fn content(w: &str) -> Result<Content, String> {
         &[
             ("Uncovered", Uncovered),
             ("ElementOnly", ElementOnly),
+            ("Mixed", Mixed),
             ("Simple", Simple),
             ("Empty", Empty),
             ("Skip", Skip),

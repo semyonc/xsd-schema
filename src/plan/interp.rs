@@ -395,7 +395,7 @@ fn events<'a, T: ValueTier>(
                             .iter()
                             .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')) => {}
                     // Any character content.
-                    Content::Skip | Content::Lax => {}
+                    Content::Mixed | Content::Skip | Content::Lax => {}
                     _ => return Err(UnknownReason::Structure),
                 }
             }
@@ -404,7 +404,10 @@ fn events<'a, T: ValueTier>(
                     continue;
                 }
                 let content = top_content(s);
-                if !matches!(content, Content::Simple | Content::Skip | Content::Lax) {
+                if !matches!(
+                    content,
+                    Content::Simple | Content::Mixed | Content::Skip | Content::Lax
+                ) {
                     tier.stopped(Stop::Reference);
                     return Err(UnknownReason::Construct);
                 }
@@ -415,7 +418,12 @@ fn events<'a, T: ValueTier>(
                 }
             }
             Event::CData(_) => {
-                if !s.stack.is_empty() && !matches!(top_content(s), Content::Skip | Content::Lax) {
+                if !s.stack.is_empty()
+                    && !matches!(
+                        top_content(s),
+                        Content::Mixed | Content::Skip | Content::Lax
+                    )
+                {
                     tier.stopped(Stop::Cdata);
                     return Err(UnknownReason::Construct);
                 }
@@ -501,7 +509,7 @@ fn start<T: ValueTier>(
             }
         }
         Some(f) => {
-            if f.content != Content::ElementOnly {
+            if !matches!(f.content, Content::ElementOnly | Content::Mixed) {
                 return Err(Structure);
             }
             if f.unique != NONE {
@@ -1132,7 +1140,7 @@ fn end<T: ValueTier>(plan: &PlanRef<'_>, s: &mut Scratch, tier: &mut T, text: Te
     s.scope.truncate(f.scope_len as usize);
     s.scope_bytes.truncate(f.scope_bytes as usize);
     match f.content {
-        Content::ElementOnly => match plan.states.get(f.state as usize) {
+        Content::ElementOnly | Content::Mixed => match plan.states.get(f.state as usize) {
             Some(st) if st.accept => Ok(()),
             _ => Err(Structure),
         },

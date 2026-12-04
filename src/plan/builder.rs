@@ -944,17 +944,24 @@ impl<'a> Builder<'a> {
                 t.content = Content::Simple;
                 t.check = check;
             }
-            ContentType::Mixed => self.type_uncovered(id, &label, "mixed content"),
-            ContentType::ElementOnly => match self.content_model(ck) {
-                Ok(start) => {
-                    let t = &mut self.plan.types[id as usize];
-                    t.content = Content::ElementOnly;
-                    t.start = start;
-                    let n = self.plan.states.len() as u32;
-                    self.type_states.insert(id, (start, n));
+            // Mixed content: the same DFA over the element children, any
+            // character content between them (§3.4.4.2 clause 1.4).
+            variety @ (ContentType::ElementOnly | ContentType::Mixed) => {
+                match self.content_model(ck) {
+                    Ok(start) => {
+                        let t = &mut self.plan.types[id as usize];
+                        t.content = if variety == ContentType::Mixed {
+                            Content::Mixed
+                        } else {
+                            Content::ElementOnly
+                        };
+                        t.start = start;
+                        let n = self.plan.states.len() as u32;
+                        self.type_states.insert(id, (start, n));
+                    }
+                    Err(why) => self.type_uncovered(id, &label, &why),
                 }
-                Err(why) => self.type_uncovered(id, &label, &why),
-            },
+            }
         }
         id
     }

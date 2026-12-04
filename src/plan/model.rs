@@ -37,6 +37,11 @@ pub enum Content {
     /// (cvc-type.2), so one declared with it is valid only with an
     /// `xsi:type` naming a type it may take.
     Abstract,
+    /// Mixed content: element children run by the type's DFA, as for
+    /// `ElementOnly`, and any character content between them. (Last, so
+    /// that adding it left the other variants' values, and the code the
+    /// interpreter's matches compile to, as they were.)
+    Mixed,
 }
 
 /// The plan of one type (as reached through one declaration context).
