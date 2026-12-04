@@ -236,6 +236,13 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- A restriction of a list type (also as the simple content of a complex
+  type) could set `whiteSpace` to `preserve` or `replace`: such a schema
+  compiled, and the list was still read collapsed. Datatypes §4.3.6: "For
+  all datatypes ·constructed· by ·list· the value of whiteSpace is collapse
+  and cannot be changed by a schema author" (whiteSpace valid restriction,
+  §4.3.6.4). Such schemas are now refused with `cos-st-restricts`. Every
+  earlier release has the defect.
 - A restriction of a list or union type whose base has `restriction` in its
   {final} (`final="restriction"`, `#all`, or `finalDefault`) compiled; for
   a list, the base's `final="list"` was checked instead. Structures

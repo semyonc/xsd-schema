@@ -488,6 +488,24 @@ fn validate_simple_list(
     // xs:anySimpleType as its base, whose {final} is empty.)
     check_restricted_base_not_final(schema_set, type_def, "List")?;
 
+    // Datatypes §4.3.6: "For all datatypes ·constructed· by ·list· the value
+    // of whiteSpace is collapse and cannot be changed by a schema author"
+    // (whiteSpace valid restriction, §4.3.6.4: preserve or replace under a
+    // collapse is an error).
+    if let Some(ws) = type_def.facets.whitespace.as_ref() {
+        if ws.value != crate::types::facets::WhitespaceMode::Collapse {
+            let (location, type_name) = type_error_context(schema_set, type_def);
+            return Err(SchemaError::structural(
+                "cos-st-restricts",
+                format!(
+                    "List type '{}' cannot change whiteSpace from collapse (whiteSpace valid restriction)",
+                    type_name
+                ),
+                location,
+            ));
+        }
+    }
+
     // Get the item type
     let item_key = match type_def.resolved_item_type {
         Some(key) => key,
@@ -1217,6 +1235,26 @@ pub(super) fn validate_simple_content_restriction_facets(
                 "Complex type '{}': facet(s) {} are not applicable to its simple content type",
                 type_name,
                 inapplicable.join(", ")
+            ),
+            location,
+        ));
+    }
+    // A list content's whiteSpace is collapse and cannot be changed
+    // (Datatypes §4.3.6), as for a list simple type.
+    if variety == SimpleTypeVariety::List
+        && sc
+            .facets
+            .whitespace
+            .as_ref()
+            .is_some_and(|ws| ws.value != crate::types::facets::WhitespaceMode::Collapse)
+    {
+        let (location, type_name) = type_error_context(schema_set, type_def);
+        return Err(SchemaError::structural(
+            "cos-st-restricts",
+            format!(
+                "Complex type '{}' cannot change the whiteSpace of its list content from collapse \
+                 (whiteSpace valid restriction)",
+                type_name
             ),
             location,
         ));
