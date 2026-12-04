@@ -667,6 +667,9 @@ Besides content models, attribute uses and simple types, the tables cover:
   `xs:date`, `xs:gYearMonth` and `xs:gYear`;
 - attributes declared without a type, which are `xs:anySimpleType`'s: any
   value, and a `fixed` value as written;
+- substitution groups: where the content model names a head, any member the
+  head's group admits (not abstract, not blocked by the head's or its type's
+  `block`), validated against its own declaration;
 - in XSD 1.1, an element a `lax` or `strict` wildcard takes without a global
   declaration of its name while the type declares that name locally:
   validated against the local declaration's type.
@@ -675,8 +678,7 @@ In this release the tables leave a document to the dynamic validator when it
 meets, among others: `xsi:type` or `xsi:nil` on an element a wildcard takes
 without a global declaration (and in skipped content), `xsi:type` on an
 element with a `default` or `fixed` value or inside an `xs:unique`, a
-`default` or `fixed` value on an element of mixed content, substitution
-groups, `xs:all`, `xs:ID` values in lists and unions, `xs:ID` references
+`default` or `fixed` value on an element of mixed content, `xs:all`, `xs:ID` values in lists and unions, `xs:ID` references
 (`xs:IDREF`, `xs:IDREFS`) and `xs:QName` values, also as list items and
 union members, union types with an `enumeration` of their own, a restriction
 of a complex type whose simple content is a list or a union, identity

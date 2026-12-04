@@ -159,6 +159,15 @@ fn main() {
             .unwrap_or(1500);
         failed |= values::run_unions(count);
     }
+    if args.iter().any(|a| a == "--subst") {
+        let count = args
+            .iter()
+            .position(|a| a == "--count")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1500);
+        failed |= values::run_subst(count);
+    }
     if args.iter().any(|a| a == "--local-types") {
         let count = args
             .iter()
@@ -3922,6 +3931,181 @@ mod values {
             }
             println!(
                 "locally declared types, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
+                if v11 { "1.1" } else { "1.0" },
+                t.elapsed().as_secs_f64()
+            );
+            failed |= unsound > 0;
+        }
+        failed
+    }
+
+    /// A schema for `--subst`: a substitution group whose head has a
+    /// complex type, with members of a type derived by extension, by
+    /// restriction and of the head's own type, a member of a member, an
+    /// abstract member now and then; the head abstract or not, with random
+    /// `block` and `final` (and their schema defaults, and `block` on the
+    /// head's type); a second group of a simple type; under XSD 1.1 a member
+    /// of two groups. Two families of `--values` give the types and values.
+    fn subst_schema(r: &mut Rng, v11: bool) -> (String, Vec<String>) {
+        let f1 = &FAMILIES[r.below(FAMILIES.len())];
+        let f2 = &FAMILIES[r.below(FAMILIES.len())];
+        let (b1, b2) = (*r.pick(f1.bases), *r.pick(f2.bases));
+        let mut pool: Vec<String> = f1.values.iter().map(|v| v.to_string()).collect();
+        pool.extend(f2.values.iter().map(|v| v.to_string()));
+        let pick_attr = |r: &mut Rng, name: &str, opts: &[&str]| {
+            let v = *r.pick(opts);
+            if v.is_empty() {
+                String::new()
+            } else {
+                format!(" {name}=\"{v}\"")
+            }
+        };
+        let block_default = pick_attr(
+            r,
+            "blockDefault",
+            &[
+                "",
+                "",
+                "",
+                "substitution",
+                "extension",
+                "restriction",
+                "#all",
+            ],
+        );
+        let final_default = pick_attr(
+            r,
+            "finalDefault",
+            &["", "", "", "extension", "restriction", "#all"],
+        );
+        let head_block = pick_attr(
+            r,
+            "block",
+            &["", "", "substitution", "extension", "restriction", "#all"],
+        );
+        let head_final = pick_attr(r, "final", &["", "", "extension", "restriction", "#all"]);
+        let type_block = pick_attr(r, "block", &["", "", "", "extension", "restriction"]);
+        let head_abstract = if r.chance(30) {
+            " abstract=\"true\""
+        } else {
+            ""
+        };
+        let me_abstract = if r.chance(20) {
+            " abstract=\"true\""
+        } else {
+            ""
+        };
+        let two_heads = if v11 && r.chance(50) {
+            "<xs:element name=\"mx\" type=\"TE\" substitutionGroup=\"head other\"/>"
+        } else {
+            ""
+        };
+        let xsd = format!(
+            "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"{block_default}{final_default}>\
+             <xs:complexType name=\"TB\"{type_block}><xs:sequence><xs:element name=\"x\" type=\"{b1}\" minOccurs=\"0\"/></xs:sequence>\
+             <xs:attribute name=\"k\" type=\"{b2}\"/></xs:complexType>\
+             <xs:complexType name=\"TE\"><xs:complexContent><xs:extension base=\"TB\"><xs:sequence>\
+             <xs:element name=\"y\" type=\"{b2}\" minOccurs=\"0\"/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>\
+             <xs:complexType name=\"TR\"><xs:complexContent><xs:restriction base=\"TB\"><xs:sequence>\
+             <xs:element name=\"x\" type=\"{b1}\" minOccurs=\"0\"/></xs:sequence></xs:restriction></xs:complexContent></xs:complexType>\
+             <xs:element name=\"head\" type=\"TB\"{head_abstract}{head_block}{head_final}/>\
+             <xs:element name=\"other\" type=\"TB\"/>\
+             <xs:element name=\"me\" type=\"TE\" substitutionGroup=\"head\"{me_abstract}/>\
+             <xs:element name=\"mr\" type=\"TR\" substitutionGroup=\"head\"/>\
+             <xs:element name=\"ms\" substitutionGroup=\"head\"/>\
+             <xs:element name=\"mm\" type=\"TE\" substitutionGroup=\"me\"/>\
+             {two_heads}\
+             <xs:element name=\"sh\" type=\"{b1}\"/>\
+             <xs:element name=\"sm\" substitutionGroup=\"sh\"/>\
+             <xs:element name=\"r\"><xs:complexType><xs:choice>\
+             <xs:element name=\"g\"><xs:complexType><xs:sequence>\
+             <xs:element ref=\"head\" minOccurs=\"0\" maxOccurs=\"3\"/>\
+             <xs:element name=\"tail\" type=\"{b1}\" minOccurs=\"0\"/>\
+             </xs:sequence></xs:complexType></xs:element>\
+             <xs:element name=\"o\"><xs:complexType><xs:sequence><xs:element ref=\"other\" maxOccurs=\"2\"/></xs:sequence></xs:complexType></xs:element>\
+             <xs:element name=\"s\"><xs:complexType><xs:sequence><xs:element ref=\"sh\" maxOccurs=\"2\"/></xs:sequence></xs:complexType></xs:element>\
+             </xs:choice></xs:complexType></xs:element></xs:schema>"
+        );
+        (xsd, pool)
+    }
+
+    /// The documents for one value `v` (and another, `o`) of `--subst`.
+    fn subst_documents(v: &str, o: &str) -> Vec<String> {
+        let e = esc(v);
+        let oe = esc(o);
+        let xsi = "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
+        vec![
+            format!("<r><g><head k=\"{e}\"><x>{e}</x></head></g></r>"),
+            format!("<r><g><me><x>{e}</x><y>{oe}</y></me><mr/><ms k=\"{oe}\"/></g></r>"),
+            format!("<r><g><mm><y>{e}</y></mm><head/><me/></g></r>"),
+            format!("<r><g><mr><y>{e}</y></mr></g></r>"),
+            "<r><g><other/></g></r>".to_string(),
+            "<r><g><me/><me/><me/><me/></g></r>".to_string(),
+            format!("<r><g><tail>{e}</tail><head/></g></r>"),
+            format!("<r><g><ms><x>{e}</x></ms><tail>{oe}</tail></g></r>"),
+            format!("<r {xsi}><g><head xsi:type=\"TE\"><y>{e}</y></head></g></r>"),
+            format!("<r {xsi}><g><me xsi:type=\"TB\"><x>{e}</x></me></g></r>"),
+            format!("<r><o><other/><mx><y>{e}</y></mx></o></r>"),
+            "<r><g><mx/></g></r>".to_string(),
+            format!("<r><s><sh>{e}</sh><sm>{oe}</sm></s></r>"),
+            format!("<r><s><sm>{e}</sm></s></r>"),
+        ]
+    }
+
+    /// `--subst`: substitution groups, as [`run`] does for atomic values.
+    pub fn run_subst(count: usize) -> bool {
+        let mut failed = false;
+        for (v11, seed) in [
+            (false, 0x6A09_E667_F3BC_C908u64),
+            (true, 0x6A09_E667_F3BC_C9C8),
+        ] {
+            let t = Instant::now();
+            let mut r = Rng(seed);
+            let (mut schemas, mut refused, mut docs, mut dynamic_valid) = (0usize, 0, 0, 0);
+            let (mut shipped_valid, mut delegating_valid, mut unsound) = (0usize, 0, 0);
+            while schemas < count {
+                let (xsd, pool) = subst_schema(&mut r, v11);
+                let Some(set) = load(&xsd, v11) else {
+                    refused += 1;
+                    continue;
+                };
+                schemas += 1;
+                let (data, _) = build_plan(&set);
+                let validator =
+                    SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
+                let mut scratch = plan::Scratch::new();
+                let mut vals: Vec<String> = Vec::new();
+                for _ in 0..8 {
+                    vals.push(r.pick(&pool).to_string());
+                }
+                vals.sort();
+                vals.dedup();
+                for v in &vals {
+                    let other = r.pick(&pool).to_string();
+                    for d in subst_documents(v, &other) {
+                        docs += 1;
+                        let bytes = d.as_bytes();
+                        let dynamic = plan::dynamic_valid(&validator, bytes);
+                        let shipped = plan::check(data.as_ref(), bytes, &mut scratch);
+                        let mut tier = plan::Delegating::new(&set, &data);
+                        let delegating =
+                            plan::check_with(data.as_ref(), bytes, &mut scratch, &mut tier);
+                        dynamic_valid += usize::from(dynamic);
+                        shipped_valid += usize::from(shipped == Verdict::Valid);
+                        delegating_valid += usize::from(delegating == Verdict::Valid);
+                        for (run, verdict) in [("shipped", shipped), ("delegating", delegating)] {
+                            if verdict == Verdict::Valid && !dynamic {
+                                unsound += 1;
+                                if unsound <= 25 {
+                                    println!("  UNSOUND [{run}] {d:?}\n    schema: {xsd}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "substitution groups, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
                 if v11 { "1.1" } else { "1.0" },
                 t.elapsed().as_secs_f64()
             );

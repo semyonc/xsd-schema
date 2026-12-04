@@ -1334,15 +1334,56 @@ impl<'a> Builder<'a> {
                     else {
                         return Err("an element term with no declaration".into());
                     };
-                    if subst.is_some_and(|m| m.contains_key(&decl)) {
-                        return Err("substitution group".into());
-                    }
                     let entry = decls.entry((*namespace, *name)).or_default();
                     if entry.is_empty() {
                         symbols.push((*namespace, *name));
                     }
                     if !entry.contains(&decl) {
                         entry.push(decl);
+                    }
+                    // A substitution group's head: the runtime's content
+                    // model takes every name of the group's substitutable
+                    // members at the head's term (Structures §3.3.6.3:
+                    // neither abstract nor blocked by the head's or its
+                    // type's {disallowed substitutions}, the map's rule), and
+                    // the member's own (global) declaration governs it:
+                    // they join the alphabet, in an order of their own.
+                    if let Some(names) = subst.and_then(|m| m.get(&decl)) {
+                        let mut members: Vec<(String, String, Option<NameId>, NameId)> = names
+                            .iter()
+                            .filter(|&&(n, ns)| (ns, n) != (*namespace, *name))
+                            .map(|&(n, ns)| {
+                                let uri = ns.map(|u| self.name(u).to_string()).unwrap_or_default();
+                                (uri, self.name(n).to_string(), ns, n)
+                            })
+                            .collect();
+                        members.sort_by(|a, b| {
+                            (a.2.is_some(), &a.0, &a.1).cmp(&(b.2.is_some(), &b.0, &b.1))
+                        });
+                        let member_term = crate::validation::content::ElementMatchInfo {
+                            element_key: None,
+                            resolved_type: None,
+                            process_contents: None,
+                        };
+                        for (_, _, mns, mname) in members {
+                            let Some(mdecl) = set.governing_element_declaration(
+                                mname,
+                                mns,
+                                Some(member_term),
+                                false,
+                            ) else {
+                                return Err(
+                                    "a substitution group member with no declaration".into()
+                                );
+                            };
+                            let entry = decls.entry((mns, mname)).or_default();
+                            if entry.is_empty() {
+                                symbols.push((mns, mname));
+                            }
+                            if !entry.contains(&mdecl) {
+                                entry.push(mdecl);
+                            }
+                        }
                     }
                 }
                 Some(NfaTerm::Wildcard {

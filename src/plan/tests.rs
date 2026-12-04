@@ -2720,3 +2720,76 @@ fn untyped_attributes_take_every_value() {
         }
     }
 }
+
+/// Substitution groups (Structures §3.3.6.3, Substitution Group OK): at a
+/// head's term the members the runtime takes are those its substitution
+/// group map holds — not abstract, not blocked by the head's or its type's
+/// {disallowed substitutions} — each governed by its own declaration: (body,
+/// the dynamic validator accepts, the plan answers `Valid`), XSD 1.0 and 1.1.
+#[test]
+fn substitution_group_members_take_the_heads_place() {
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:complexType name="TB"><xs:sequence><xs:element name="x" type="xs:int" minOccurs="0"/></xs:sequence></xs:complexType>
+  <xs:complexType name="TE"><xs:complexContent><xs:extension base="TB"><xs:sequence>
+    <xs:element name="y" type="xs:string" minOccurs="0"/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>
+  <xs:element name="head" type="TB"/>
+  <xs:element name="me" type="TE" substitutionGroup="head"/>
+  <xs:element name="ms" substitutionGroup="head"/>
+  <xs:element name="mm" type="TE" substitutionGroup="me"/>
+  <xs:element name="ma" type="TE" substitutionGroup="head" abstract="true"/>
+  <xs:element name="ah" type="TB" abstract="true"/>
+  <xs:element name="am" type="TB" substitutionGroup="ah"/>
+  <xs:element name="bh" type="TB" block="extension"/>
+  <xs:element name="bm" type="TE" substitutionGroup="bh"/>
+  <xs:element name="bs" substitutionGroup="bh"/>
+  <xs:element name="r"><xs:complexType><xs:choice>
+    <xs:element name="g"><xs:complexType><xs:sequence>
+      <xs:element ref="head" maxOccurs="2"/><xs:element name="t" type="xs:int" minOccurs="0"/>
+    </xs:sequence></xs:complexType></xs:element>
+    <xs:element name="a"><xs:complexType><xs:sequence><xs:element ref="ah"/></xs:sequence></xs:complexType></xs:element>
+    <xs:element name="b"><xs:complexType><xs:sequence><xs:element ref="bh"/></xs:sequence></xs:complexType></xs:element>
+  </xs:choice></xs:complexType></xs:element>
+</xs:schema>"#;
+    let cases: &[(&str, bool, bool)] = &[
+        ("<g><head><x>1</x></head></g>", true, true),
+        ("<g><me><x>1</x><y>s</y></me><ms/></g>", true, true),
+        ("<g><mm><y>s</y></mm><t>1</t></g>", true, true),
+        ("<g><me><x>a</x></me></g>", false, false),
+        ("<g><ms><y>s</y></ms></g>", false, false),
+        ("<g><ma/></g>", false, false),
+        ("<g><me/><me/><me/></g>", false, false),
+        ("<g><t>1</t></g>", false, false),
+        ("<a><am/></a>", true, true),
+        ("<a><ah/></a>", false, false),
+        ("<b><bs/></b>", true, true),
+        ("<b><bm/></b>", false, false),
+        (
+            r#"<g xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><me xsi:type="TE"><y>s</y></me></g>"#,
+            true,
+            true,
+        ),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(xsd) } else { load(xsd) };
+        let (plan, report) = build(&set);
+        assert!(
+            !report
+                .uncovered
+                .iter()
+                .any(|u| u.contains("substitution group")),
+            "v11 {v11}: {:?}",
+            report.uncovered
+        );
+        for &(body, dynamic, valid) in cases {
+            let doc = format!("<r>{body}</r>");
+            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            let (shipped, _) = verdicts(&set, &plan, &doc);
+            assert_eq!(
+                (dynamic_valid(&validator, doc.as_bytes()), shipped),
+                (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, &doc)
+            );
+        }
+    }
+}
