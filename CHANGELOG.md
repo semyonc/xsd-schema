@@ -236,6 +236,16 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- A substitution group member was taken in its head's place when a complex
+  type between the member's type and the head's blocked a method of the
+  derivation: with the head of type `TB`, `TE` extending `TB` with
+  `block="extension"`, and a member of type `TEE` extending `TE`, the member
+  was accepted. Structures §3.3.6.3 Substitution Group OK (Transitive)
+  clause 2.3 also excludes "the {prohibited substitutions} … of any
+  intermediate declared {type definition}s in the ·derivation· of
+  M.{type definition} from H.{type definition}"; such members are now
+  refused there, in the validator and in the tables. Every earlier release
+  has the defect.
 - A `pattern` on a union type was matched against the value with its white
   space collapsed, whichever member type took the value: for a restriction
   of `xs:string xs:int` with the pattern `\d+|[a-c]+`, `" abc"` and `"12 "`

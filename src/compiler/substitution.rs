@@ -131,6 +131,13 @@ fn build_substitution_group_map_inner(
                 }
                 if let Some(member) = resolved_element(schema_set, member_key) {
                     if let Some(name) = member.name {
+                        // Clause 2.3 item (3): the intermediate types' too.
+                        let exclude = exclude
+                            | intermediate_prohibited_substitutions(
+                                schema_set,
+                                head_type,
+                                member.resolved_type,
+                            );
                         if (!member.is_abstract || include_abstract)
                             && is_substitutable(
                                 schema_set,
@@ -257,6 +264,49 @@ pub(crate) fn head_type_prohibited_substitutions(
     }
 }
 
+/// §3.3.6.3 Substitution Group OK (Transitive) clause 2.3, item (3): "the
+/// {prohibited substitutions} (respectively the empty set) of any
+/// intermediate declared {type definition}s in the ·derivation· of
+/// M.{type definition} from H.{type definition}" — the complex types
+/// strictly between the member's type and the head's on the member's
+/// {base type definition} chain (a simple type contributes the empty set).
+/// When the head's type is not on that chain (it is a union the member's
+/// type reaches through its membership, or the member's type does not
+/// derive from it), the complex types collected up to a simple type or
+/// `xs:anyType` are returned; the derivation check decides the rest.
+pub(crate) fn intermediate_prohibited_substitutions(
+    schema_set: &SchemaSet,
+    head_type: Option<TypeKey>,
+    member_type: Option<TypeKey>,
+) -> DerivationSet {
+    let any_type = TypeKey::Complex(schema_set.any_type_key());
+    let head_type = head_type.unwrap_or(any_type);
+    let Some(TypeKey::Complex(mut current)) = member_type else {
+        return DerivationSet::empty();
+    };
+    let mut blocked = DerivationSet::empty();
+    let mut steps = 0;
+    while !schema_set.past_type_chain(steps) {
+        steps += 1;
+        let Some(ct) = schema_set.arenas.complex_types.get(current) else {
+            break;
+        };
+        match ct.resolved_base_type {
+            Some(base) if base == head_type => return blocked & derivation_mask(),
+            Some(TypeKey::Complex(base)) if base != schema_set.any_type_key() => {
+                if let Some(base_ct) = schema_set.arenas.complex_types.get(base) {
+                    blocked |= base_ct.block;
+                }
+                current = base;
+            }
+            // `xs:anyType` or a simple type: no complex intermediate type
+            // further up.
+            _ => break,
+        }
+    }
+    blocked & derivation_mask()
+}
+
 /// Whether `candidate_key` is a member, directly or transitively, of the
 /// substitution group headed by `head_key`.
 ///
@@ -319,10 +369,16 @@ pub(crate) fn is_element_substitutable_for(
         return false;
     }
 
-    // Check type derivation with exclusion mask (clause 2.3 items (1)+(2):
-    // head element block ∪ head type {prohibited substitutions}).
+    // Check type derivation with exclusion mask (clause 2.3 items (1)–(3):
+    // head element block ∪ head type {prohibited substitutions} ∪ those of
+    // the intermediate types).
     let type_block = head_type_prohibited_substitutions(schema_set, head_elem.resolved_type);
-    let exclude = derivation_exclusions(effective_block | type_block, effective_final);
+    let exclude = derivation_exclusions(effective_block | type_block, effective_final)
+        | intermediate_prohibited_substitutions(
+            schema_set,
+            head_elem.resolved_type,
+            candidate_elem.resolved_type,
+        );
     is_substitutable(
         schema_set,
         head_elem.resolved_type,
