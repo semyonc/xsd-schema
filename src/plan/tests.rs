@@ -1244,14 +1244,14 @@ fn value_constraints_and_ids_as_shipped() {
     }
 }
 
-/// The facets a simple-content restriction declares are not compiled with
-/// the schema: the dynamic path compiles their patterns when it matches them,
-/// as XSD 1.1 patterns, also in an XSD 1.0 schema. Read as a 1.0 pattern,
-/// `[^\w]` (`\w` pinned to Unicode 3.0) would admit U+0221, a letter since
-/// Unicode 4.0, which the dynamic path refuses.
+/// The facets a simple-content restriction declares are compiled with the
+/// schema, as the patterns of the schema's version: in an XSD 1.0 schema
+/// `[^\w]` reads `\w` pinned to Unicode 3.0, so U+0221 (a letter since
+/// Unicode 4.0) matches it, in an XSD 1.1 schema it does not. The tables read
+/// them the same way.
 #[cfg(feature = "xsd11")]
 #[test]
-fn simple_content_restriction_patterns_are_read_as_the_dynamic_path_reads_them() {
+fn simple_content_restriction_patterns_are_read_in_the_schemas_version() {
     let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
       <xs:complexType name="C"><xs:simpleContent><xs:extension base="xs:string">
         <xs:attribute name="a" type="xs:string"/></xs:extension></xs:simpleContent></xs:complexType>
@@ -1260,6 +1260,11 @@ fn simple_content_restriction_patterns_are_read_as_the_dynamic_path_reads_them()
       <xs:element name="r" type="R"/>
     </xs:schema>"#;
     let set = load(xsd);
+    let (plan, _) = build(&set);
+    assert!(verdicts(&set, &plan, "<r>\u{221}</r>").0);
+    assert_eq!(verdicts(&set, &plan, "<r>-</r>"), (true, true));
+    assert!(!verdicts(&set, &plan, "<r>a</r>").0);
+    let set = load11(xsd);
     let (plan, _) = build(&set);
     assert!(!verdicts(&set, &plan, "<r>\u{221}</r>").0);
     assert_eq!(verdicts(&set, &plan, "<r>-</r>"), (true, true));

@@ -236,6 +236,16 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- The patterns of a `<simpleContent>` restriction were not compiled with the
+  schema: a malformed one (`[a`) compiled, and every value was then refused;
+  and in an XSD 1.0 schema they were read as XSD 1.1 patterns (`\d` with the
+  categories of current Unicode, not Unicode 3.0 as everywhere else in a 1.0
+  schema). Datatypes §4.3.4: a pattern's {value} "must be a ·regular
+  expression·". They are now compiled with the schema, as patterns of its
+  version, and the generated tables read them the same way. Under
+  `RegexCompat::LenientMs` they now take the leniency the patterns of simple
+  types take (`^abc$`, `a+?` and `(?#x)` are read as there). Every earlier
+  release has the defect.
 - Under XSD 1.1, a child of `<xs:override>` with an explicit empty `block`
   or `final` (`block=""`) took the overridden document's `blockDefault` or
   `finalDefault` instead, as if it had none. Structures §3.3.2.1: "If the
@@ -1062,6 +1072,10 @@ corpora give the same results.
 
 ### Performance
 
+- The patterns of a `<simpleContent>` restriction are compiled once, with
+  the schema, instead of at every value: streaming validation of 2,000 such
+  values with one pattern executes 23 million instructions instead of 147
+  million.
 - A value of a date, time, duration, boolean or binary type with an
   `enumeration` facet is matched without parsing the enumeration's literals
   when it is written as one of them (it then has that literal's value); a

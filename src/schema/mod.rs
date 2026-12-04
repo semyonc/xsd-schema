@@ -148,6 +148,29 @@ pub fn compile_all_patterns(schema_set: &mut SchemaSet) -> SchemaResult<()> {
             ));
         }
     }
+    // The facets of a `<simpleContent>` restriction: their patterns are
+    // patterns of the schema's version too (Datatypes §4.3.4: "{value} … must
+    // be a ·regular expression·"), compiled once here rather than at every
+    // value.
+    let keys: Vec<_> = schema_set.arenas.complex_types.keys().collect();
+    let arenas = schema_set.arenas.entries_mut();
+    for key in keys {
+        let type_def = &mut arenas.complex_types[key];
+        let crate::parser::frames::ComplexContentResult::Simple(sc) = &mut type_def.content else {
+            continue;
+        };
+        if let Err(facet_err) = sc.facets.compile_patterns(xsd_version, regex_compat) {
+            let location = type_def
+                .source
+                .as_ref()
+                .and_then(|src| schema_set.source_maps.locate(src));
+            return Err(SchemaError::structural(
+                "pattern-valid",
+                facet_err.to_string(),
+                location,
+            ));
+        }
+    }
     Ok(())
 }
 

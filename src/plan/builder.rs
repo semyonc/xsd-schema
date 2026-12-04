@@ -1936,7 +1936,7 @@ impl<'a> Builder<'a> {
                 Some(w) => strongest(inner_ws, ws_of(w.value)),
                 None => strongest(inner_ws, default_ws(code)),
             };
-            let mut layer = self.value_check(code, &facets, ws, XsdVersion::V1_1, false, delegate);
+            let mut layer = self.value_check(code, &facets, ws, self.version, false, delegate);
             match layer.kind {
                 CheckKind::Value | CheckKind::Any => {}
                 _ => return Self::simple_check(CheckKind::Delegate, delegate),
