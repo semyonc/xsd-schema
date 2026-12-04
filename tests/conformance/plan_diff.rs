@@ -163,6 +163,11 @@ pub fn observe(set: &SchemaSet, instance: &Path, name: &str, driver_valid: Optio
                 .lost_by_shipped
                 .entry(rough_cause(&content, shipped))
                 .or_default() += 1;
+            if std::env::var_os("PLAN_STOPS").is_some() {
+                // One line per dynamically valid instance the shipped tables
+                // do not answer `Valid`, with where they stopped.
+                println!("  PLAN-STOP {name}: {construct}");
+            }
             *stats.lost_by_construct.entry(construct).or_default() += 1;
         }
     }

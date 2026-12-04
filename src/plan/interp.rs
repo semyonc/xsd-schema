@@ -389,6 +389,8 @@ fn events<'a, T: ValueTier>(
                         if t.as_bytes()
                             .iter()
                             .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')) => {}
+                    // Any character content.
+                    Content::Skip | Content::Lax => {}
                     _ => return Err(UnknownReason::Structure),
                 }
             }
@@ -396,16 +398,19 @@ fn events<'a, T: ValueTier>(
                 if s.stack.is_empty() {
                     continue;
                 }
-                if top_content(s) != Content::Simple {
+                let content = top_content(s);
+                if !matches!(content, Content::Simple | Content::Skip | Content::Lax) {
                     tier.stopped(Stop::Reference);
                     return Err(UnknownReason::Construct);
                 }
                 let mut utf8 = [0u8; 4];
                 let r = resolve_general_ref_in(g, &mut utf8).map_err(|_| UnknownReason::Reader)?;
-                text.push_str(r, &mut s.text);
+                if content == Content::Simple {
+                    text.push_str(r, &mut s.text);
+                }
             }
             Event::CData(_) => {
-                if !s.stack.is_empty() {
+                if !s.stack.is_empty() && !matches!(top_content(s), Content::Skip | Content::Lax) {
                     tier.stopped(Stop::Cdata);
                     return Err(UnknownReason::Construct);
                 }
@@ -479,6 +484,17 @@ fn start<T: ValueTier>(
                 tier.stopped(Stop::Root);
             }
         })?,
+        Some(f) if f.content == Content::Skip => plan.skip_child,
+        Some(f) if f.content == Content::Lax => {
+            if ns == XSI_NS {
+                return Err(Construct);
+            }
+            // xs:anyType's children: a lax wildcard's.
+            match plan.global(ns, local) {
+                NONE => plan.lax_child,
+                c => c,
+            }
+        }
         Some(f) => {
             if f.content != Content::ElementOnly {
                 return Err(Structure);
@@ -508,11 +524,16 @@ fn start<T: ValueTier>(
                 }
             }
             match found {
-                Some(t) => {
+                Some(t) if t.child != NONE => {
                     f.state = t.next;
                     t.child
                 }
-                None => return Err(Structure),
+                Some(_) => return Err(Structure),
+                None => {
+                    let (next, child) = wild_child(plan, f.state, ns, local)?;
+                    f.state = next;
+                    child
+                }
             }
         }
     };
@@ -546,13 +567,15 @@ fn start<T: ValueTier>(
         if ty.required != 0 {
             return Err(Structure);
         }
+    } else if ty.content == Content::Skip {
+        skipped_attributes(tag, spans, s, tier)?;
     } else {
         attributes(
             plan,
             reader,
             tag,
             spans,
-            (child.ty, uses),
+            (child.ty, uses, ty.awild),
             ty.required,
             parent_unique,
             s,
@@ -576,6 +599,71 @@ fn start<T: ValueTier>(
         scope_len,
         scope_bytes,
     });
+    Ok(())
+}
+
+/// The next state and the child plan of a child element that no transition
+/// of the state `state` names: what the state's wildcards do with its
+/// namespace (`skip`: not assessed; `lax`: its global declaration, else
+/// `xs:anyType`; `strict`: its global declaration).
+#[inline(never)]
+fn wild_child(
+    plan: &PlanRef<'_>,
+    state: u32,
+    ns: u32,
+    local: &[u8],
+) -> Result<(u32, u32), UnknownReason> {
+    use UnknownReason::*;
+    let i = plan.wilds.partition_point(|w| w.state < state);
+    let ws = &plan.wilds[i..];
+    let ws = &ws[..ws.partition_point(|w| w.state == state)];
+    if ws.is_empty() {
+        return Err(Structure);
+    }
+    if ns == XSI_NS {
+        // The schema-instance namespace is no namespace id of the plan.
+        return Err(Construct);
+    }
+    let w = ws
+        .iter()
+        .find(|w| w.ns == ns)
+        .or_else(|| ws.iter().find(|w| w.ns == UNKNOWN_NS))
+        .ok_or(Structure)?;
+    let child = match w.process {
+        PROCESS_SKIP => plan.skip_child,
+        PROCESS_LAX => match plan.global(ns, local) {
+            NONE => plan.lax_child,
+            c => c,
+        },
+        PROCESS_STRICT => match plan.global(ns, local) {
+            NONE => return Err(Structure),
+            c => c,
+        },
+        _ => return Err(Structure),
+    };
+    Ok((w.next, child))
+}
+
+/// The attributes of an element a `skip` wildcard took: not validated, but
+/// the dynamic validator still validates `xsi:` attributes, which the plan
+/// does not take.
+#[inline(never)]
+fn skipped_attributes<T: ValueTier>(
+    tag: &str,
+    spans: &[AttrSpan],
+    s: &Scratch,
+    tier: &mut T,
+) -> Step {
+    for span in spans.iter().filter(|a| a.kind == AttrKind::Attribute) {
+        let prefix = span.prefix(tag.as_bytes());
+        if prefix.is_empty() || prefix == b"xml" {
+            continue;
+        }
+        if s.resolve(prefix) == Some(XSI_NS) {
+            tier.stopped(Stop::Xsi(span.local(tag.as_bytes())));
+            return Err(UnknownReason::Construct);
+        }
+    }
     Ok(())
 }
 
@@ -635,7 +723,7 @@ fn attributes<T: ValueTier>(
     reader: &SliceWfReader<'_>,
     tag: &str,
     spans: &[AttrSpan],
-    (ty, uses): (u32, &[AttrUse]),
+    (ty, uses, awild): (u32, &[AttrUse], u32),
     required: u64,
     parent_unique: Option<(u32, u32)>,
     s: &mut Scratch,
@@ -665,8 +753,9 @@ fn attributes<T: ValueTier>(
         }
         let alocal = span.local(tag.as_bytes());
         let Some(u) = uses.iter().find(|u| plan.name_is(u.name, ans, alocal)) else {
-            tier.stopped(Stop::Attribute(ty, ans, alocal));
-            return Err(Construct);
+            let value = span.value_in(tag, version).map_err(|_| Reader)?;
+            wild_attribute(plan, (ty, awild), ans, alocal, &value, s, tier)?;
+            continue;
         };
         let aname = u.name;
         let bit = 1u64 << u.bit;
@@ -700,6 +789,57 @@ fn attributes<T: ValueTier>(
         return Err(Structure);
     }
     Ok(())
+}
+
+/// An attribute no use of the type plan `ty` names, against its attribute
+/// wildcard `awild`: allowed by its namespaces, then by its process contents
+/// (`skip`: not validated; `lax`: by its global declaration if there is one;
+/// `strict`: by its global declaration).
+#[inline(never)]
+fn wild_attribute<T: ValueTier>(
+    plan: &PlanRef<'_>,
+    (ty, awild): (u32, u32),
+    ns: u32,
+    local: &[u8],
+    value: &str,
+    s: &mut Scratch,
+    tier: &mut T,
+) -> Step {
+    use UnknownReason::*;
+    let allowed = plan.attr_wilds.get(awild as usize).filter(|w| {
+        let listed = plan
+            .wild_ns
+            .get(w.ns_start as usize..w.ns_end as usize)
+            .is_some_and(|l| l.contains(&ns));
+        listed != w.negated
+    });
+    let Some(w) = allowed else {
+        tier.stopped(Stop::Attribute(ty, ns, local));
+        return Err(Construct);
+    };
+    if w.process == PROCESS_SKIP {
+        return Ok(());
+    }
+    let Some(g) = plan.global_attr(ns, local) else {
+        return if w.process == PROCESS_LAX {
+            Ok(())
+        } else {
+            Err(Structure)
+        };
+    };
+    let c = plan.checks.get(g.check as usize).ok_or(Construct)?;
+    // XSD 1.0 allows one ID attribute per element, which the plan does not
+    // count across uses and wildcards.
+    if c.flags & CHECK_ID != 0 && c.flags & CHECK_XSD10 != 0 {
+        return Err(Construct);
+    }
+    if g.fixed != NONE {
+        let lit = plan.literals.get(g.fixed as usize).ok_or(Construct)?;
+        if plan.span(*lit) != value.as_bytes() {
+            return Err(Value);
+        }
+    }
+    run_check(plan, g.check, value, false, s, tier)
 }
 
 /// An `xsi:schemaLocation` or `xsi:noNamespaceSchemaLocation` hint, on the
@@ -769,7 +909,7 @@ fn end<T: ValueTier>(plan: &PlanRef<'_>, s: &mut Scratch, tier: &mut T, text: Te
             Text::One(value, clean) => simple_value(plan, &f, value, clean, s, tier),
             Text::None => simple_value(plan, &f, "", false, s, tier),
         },
-        Content::Empty => Ok(()),
+        Content::Empty | Content::Skip | Content::Lax => Ok(()),
         Content::Uncovered => Err(Construct),
     }
 }

@@ -235,9 +235,9 @@ pub mod __plan {
         assert_sync, validate, with_schema_set, Fallback, Module, SchemaUnavailable, ValidateError,
     };
     pub use crate::plan::model::{
-        Alphabet, AttrUse, Bound, Bounds, CheckKind, CheckPlan, ChildPlan, Content, Lex, NameEntry,
-        PatternStep, PatternTable, PlanRef, Root, Span, StatePlan, Transition, TypePlan,
-        UniquePlan, Ws,
+        Alphabet, AttrUse, AttrWild, Bound, Bounds, CheckKind, CheckPlan, ChildPlan, Content,
+        GlobalAttr, Lex, NameEntry, PatternStep, PatternTable, PlanRef, Root, Span, StatePlan,
+        Transition, TypePlan, UniquePlan, Wild, Ws,
     };
     pub use crate::plan::{check, Scratch, Verdict};
     pub use crate::schema::SchemaSet;

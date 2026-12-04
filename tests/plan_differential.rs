@@ -30,6 +30,14 @@
 //! and in random two-pattern steps and two-step chains (a value must then be
 //! accepted by every step).
 //!
+//! **T2 over examples (`--examples DIR [--uses A,B,…]`).** Every
+//! `NAME/STEM.xsd` under `DIR` whose text contains one of the `--uses`
+//! strings (every schema without it), under both XSD versions: its
+//! documents `NAME/STEM-*.xml` (envelopes and pattern files left out). No
+//! document and no mutant of one the plan answers `Valid` may be refused by
+//! the dynamic validator; the documents the dynamic validator accepts and
+//! the plan does not answer `Valid` are counted, not failed.
+//!
 //! **T3 (`--fuzz [--count N]`).** `N` seeded byte-level mutants of each
 //! mutated document above (bytes replaced, inserted, deleted, duplicated and
 //! swapped, half of them inside character data): no `Valid` the dynamic
@@ -127,6 +135,19 @@ fn main() {
         .cloned();
     if args.iter().any(|a| a == "--mutations") {
         failed |= mutations(&ws, only.as_deref());
+    }
+    if let Some(dir) = args
+        .iter()
+        .position(|a| a == "--examples")
+        .and_then(|i| args.get(i + 1))
+    {
+        let uses: Vec<String> = args
+            .iter()
+            .position(|a| a == "--uses")
+            .and_then(|i| args.get(i + 1))
+            .map(|u| u.split(',').map(str::to_string).collect())
+            .unwrap_or_default();
+        failed |= examples(&ws.join(dir), &uses);
     }
     if args.iter().any(|a| a == "--fuzz") {
         let count = args
@@ -325,6 +346,125 @@ fn mutations(ws: &Path, only: Option<&str>) -> bool {
         }
     }
     println!("T2: {total_mutants} mutants in all");
+    failed
+}
+
+/// T2 over a directory of examples: see the module documentation.
+fn examples(dir: &Path, uses: &[String]) -> bool {
+    let mut failed = false;
+    let mut names: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    names.sort();
+    // (schemas, documents, dynamically valid, shipped Valid, delegating
+    // Valid, mutants, mutants dynamically valid, mutants shipped Valid,
+    // unsound) per version.
+    let mut totals = [[0usize; 9]; 2];
+    let mut lost: Vec<String> = Vec::new();
+    for sub in names.iter().filter(|p| p.is_dir()) {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(sub)
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        for xsd in files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "xsd"))
+        {
+            let Ok(text) = std::fs::read_to_string(xsd) else {
+                continue;
+            };
+            if !uses.is_empty() && !uses.iter().any(|u| text.contains(u.as_str())) {
+                continue;
+            }
+            let stem = xsd.file_stem().unwrap().to_string_lossy().into_owned();
+            let prefix = format!("{stem}-");
+            let docs: Vec<&PathBuf> = files
+                .iter()
+                .filter(|p| {
+                    let n = p.file_name().unwrap().to_string_lossy();
+                    n.starts_with(&prefix)
+                        && n.ends_with(".xml")
+                        && !n.ends_with("-patterns.xml")
+                        && !n.ends_with("-soap11.xml")
+                        && !n.ends_with("-soap12.xml")
+                })
+                .collect();
+            if docs.is_empty() {
+                continue;
+            }
+            for (vi, v11) in [(0usize, false), (1, true)] {
+                let b = if v11 {
+                    SchemaSetBuilder::xsd11()
+                } else {
+                    SchemaSetBuilder::new()
+                };
+                let mut b = b;
+                if b.try_add(&xsd.to_string_lossy()).is_err() {
+                    continue;
+                }
+                let Ok(set) = b.compile().map(|c| c.into_schema_set()) else {
+                    continue;
+                };
+                let t = &mut totals[vi];
+                t[0] += 1;
+                let (data, _) = build_plan(&set);
+                let validator =
+                    SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
+                for doc in &docs {
+                    let Ok(raw) = std::fs::read(doc) else {
+                        continue;
+                    };
+                    let Ok(bytes) = xsd_schema::decode_xml_to_utf8_bytes(raw) else {
+                        continue;
+                    };
+                    t[1] += 1;
+                    let dynamic = plan::dynamic_valid(&validator, &bytes);
+                    let (shipped, delegating) = verdicts(&set, &data, &bytes);
+                    let name = doc.file_name().unwrap().to_string_lossy().into_owned();
+                    t[2] += usize::from(dynamic);
+                    t[3] += usize::from(shipped == Verdict::Valid);
+                    t[4] += usize::from(delegating == Verdict::Valid);
+                    for v in [shipped, delegating] {
+                        if v == Verdict::Valid && !dynamic {
+                            println!("  UNSOUND {} {name}", if v11 { "1.1" } else { "1.0" });
+                            t[8] += 1;
+                            failed = true;
+                        }
+                    }
+                    if dynamic && shipped != Verdict::Valid {
+                        lost.push(format!(
+                            "{} {name}: {shipped:?}",
+                            if v11 { "1.1" } else { "1.0" }
+                        ));
+                    }
+                    if !dynamic || shipped != Verdict::Valid {
+                        continue;
+                    }
+                    let Ok(text) = String::from_utf8(bytes) else {
+                        continue;
+                    };
+                    let r = differential(&set, &data, &validator, &text);
+                    t[5] += r.total;
+                    t[6] += r.dynamic_valid;
+                    t[7] += r.shipped_valid;
+                    t[8] += r.unsound_shipped + r.unsound_delegating;
+                    for e in &r.examples {
+                        println!("  UNSOUND {name} {e}");
+                    }
+                    failed |= r.unsound_shipped + r.unsound_delegating > 0;
+                }
+            }
+        }
+    }
+    for (vi, t) in totals.iter().enumerate() {
+        println!(
+            "T2 examples XSD {}: {} schemas, {} documents, dynamically valid {}, shipped Valid {}, delegating Valid {} | {} mutants, dynamically valid {}, shipped Valid {} | UNSOUND {}",
+            ["1.0", "1.1"][vi], t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]
+        );
+    }
+    for l in &lost {
+        println!("  dynamically valid, not Valid as shipped: {l}");
+    }
     failed
 }
 
@@ -751,6 +891,16 @@ fn mutate(d: &str, mut f: impl FnMut(&str, &str)) {
             &splice(d, name_end, name_end, " xml:lang=\"en\""),
         );
         f(
+            "attribute add foreign",
+            &splice(d, name_end, name_end, " xmlns:o=\"urn:other\" o:foo=\"1\""),
+        );
+        if let Some((prefix, _)) = e.name.split_once(':') {
+            f(
+                "attribute add in the element's namespace",
+                &splice(d, name_end, name_end, &format!(" {prefix}:foo=\"1\"")),
+            );
+        }
+        f(
             "namespace default changed",
             &splice(d, name_end, name_end, " xmlns=\"urn:other\""),
         );
@@ -794,6 +944,54 @@ fn mutate(d: &str, mut f: impl FnMut(&str, &str)) {
                 "insert same-name child",
                 &splice(d, e.st_end, e.st_end, &format!("<{0}></{0}>", e.name)),
             );
+            // What wildcards take: children and attributes of other
+            // namespaces, of none, and elements of the document moved.
+            f(
+                "insert foreign child",
+                &splice(
+                    d,
+                    e.st_end,
+                    e.st_end,
+                    "<o:zzz xmlns:o=\"urn:other\" o:a=\"1\" b=\"2\">t<o:y/><![CDATA[c]]></o:zzz>",
+                ),
+            );
+            f(
+                "insert unqualified child",
+                &splice(d, e.st_end, e.st_end, "<zzz xmlns=\"\" a=\"1\">t</zzz>"),
+            );
+            f(
+                "insert foreign child with xsi:type",
+                &splice(
+                    d,
+                    e.st_end,
+                    e.st_end,
+                    &format!(
+                        "<o:zzz xmlns:o=\"urn:other\" xmlns:xsi=\"{XSI}\" \
+                         xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xsi:type=\"xs:int\">x</o:zzz>"
+                    ),
+                ),
+            );
+            f(
+                "insert foreign child with xsi:nil",
+                &splice(
+                    d,
+                    e.st_end,
+                    e.st_end,
+                    &format!("<o:zzz xmlns:o=\"urn:other\" xmlns:xsi=\"{XSI}\" xsi:nil=\"true\"/>"),
+                ),
+            );
+            if let Some(o) = els.get((i + 1) % els.len()) {
+                f(
+                    "insert another element as child",
+                    &splice(d, e.st_end, e.st_end, &d[o.start..o.end]),
+                );
+            }
+            if let Some(o) = els.get(i / 2) {
+                f(
+                    "insert an ancestor's copy as child",
+                    &splice(d, e.st_end, e.st_end, &d[o.start..o.end]),
+                );
+            }
         }
         for &(ks, ke, vs, ve) in &e.attrs {
             let key = &d[ks..ke];

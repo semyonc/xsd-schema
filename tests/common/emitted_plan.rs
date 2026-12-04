@@ -328,6 +328,8 @@ fn content(w: &str) -> Result<Content, String> {
             ("ElementOnly", ElementOnly),
             ("Simple", Simple),
             ("Empty", Empty),
+            ("Skip", Skip),
+            ("Lax", Lax),
         ],
     )
 }
@@ -414,16 +416,21 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         }
         rest = &item[eq + 3 + p.i..];
     }
-    let hint = text
-        .split("hint_check: ")
-        .nth(1)
-        .and_then(|r| r.split(',').next())
-        .ok_or("no hint_check")?;
-    let hint_check = if hint == "N" {
-        NONE
-    } else {
-        hint.parse().map_err(|e| format!("hint_check: {e}"))?
+    let field = |name: &str| -> Result<u32, String> {
+        let v = text
+            .split(&format!("{name}: "))
+            .nth(1)
+            .and_then(|r| r.split(',').next())
+            .ok_or(format!("no {name}"))?;
+        if v == "N" {
+            Ok(NONE)
+        } else {
+            v.parse().map_err(|e| format!("{name}: {e}"))
+        }
     };
+    let hint_check = field("hint_check")?;
+    let skip_child = field("skip_child")?;
+    let lax_child = field("lax_child")?;
 
     fn take(statics: &mut BTreeMap<String, V>, name: &str) -> Result<Vec<V>, String> {
         match statics.remove(name) {
@@ -451,7 +458,7 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         Ok(e)
     })?;
     let name_table = all(take("NAME_TABLE")?, u32_of)?;
-    let roots = all(take("ROOTS")?, |v| {
+    let root = |v: &V| {
         let mut f = Fields::of(v, "Root")?;
         let r = Root {
             name: f.u32("name")?,
@@ -459,6 +466,18 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         };
         f.done()?;
         Ok(r)
+    };
+    let roots = all(take("ROOTS")?, root)?;
+    let globals = all(take("GLOBALS")?, root)?;
+    let global_attrs = all(take("GLOBAL_ATTRS")?, |v| {
+        let mut f = Fields::of(v, "GlobalAttr")?;
+        let a = GlobalAttr {
+            name: f.u32("name")?,
+            check: f.u32("check")?,
+            fixed: f.u32("fixed")?,
+        };
+        f.done()?;
+        Ok(a)
     })?;
     let types = all(take("TYPES")?, |v| {
         let mut f = Fields::of(v, "TypePlan")?;
@@ -469,6 +488,7 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
             attr_start: f.u32("attr_start")?,
             attr_end: f.u32("attr_end")?,
             required: f.u64("required")?,
+            awild: f.u32("awild")?,
         };
         f.done()?;
         Ok(t)
@@ -504,6 +524,29 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         f.done()?;
         Ok(t)
     })?;
+    let wilds = all(take("WILDS")?, |v| {
+        let mut f = Fields::of(v, "Wild")?;
+        let w = Wild {
+            state: f.u32("state")?,
+            ns: f.u32("ns")?,
+            next: f.u32("next")?,
+            process: f.u8("process")?,
+        };
+        f.done()?;
+        Ok(w)
+    })?;
+    let attr_wilds = all(take("ATTR_WILDS")?, |v| {
+        let mut f = Fields::of(v, "AttrWild")?;
+        let w = AttrWild {
+            process: f.u8("process")?,
+            negated: f.boolean("negated")?,
+            ns_start: f.u32("ns_start")?,
+            ns_end: f.u32("ns_end")?,
+        };
+        f.done()?;
+        Ok(w)
+    })?;
+    let wild_ns = all(take("WILD_NS")?, u32_of)?;
     let attrs = all(take("ATTRS")?, |v| {
         let mut f = Fields::of(v, "AttrUse")?;
         let a = AttrUse {
@@ -615,10 +658,15 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         names,
         name_table,
         roots,
+        globals,
+        global_attrs,
         types,
         children,
         states,
         transitions,
+        wilds,
+        attr_wilds,
+        wild_ns,
         attrs,
         uniques,
         checks,
@@ -632,6 +680,8 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         excluded,
         bytes,
         hint_check,
+        skip_child,
+        lax_child,
         delegates: Vec::new(),
     })
 }

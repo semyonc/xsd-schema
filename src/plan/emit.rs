@@ -19,15 +19,18 @@ use super::model::*;
 /// The model types the emitted items name, each by a type alias of the
 /// same name (a `type` alias, not a `use`: a path in a `use` is read from
 /// the crate root in the 2015 edition, a type path from the module).
-const MODEL_TYPES: [&str; 19] = [
+const MODEL_TYPES: [&str; 22] = [
     "Span",
     "NameEntry",
     "Root",
+    "GlobalAttr",
     "TypePlan",
     "Content",
     "ChildPlan",
     "StatePlan",
     "Transition",
+    "Wild",
+    "AttrWild",
     "AttrUse",
     "UniquePlan",
     "CheckPlan",
@@ -107,6 +110,8 @@ fn content(c: Content) -> &'static str {
         Content::ElementOnly => "Content::ElementOnly",
         Content::Simple => "Content::Simple",
         Content::Empty => "Content::Empty",
+        Content::Skip => "Content::Skip",
+        Content::Lax => "Content::Lax",
     }
 }
 
@@ -215,10 +220,15 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
         names,
         name_table,
         roots,
+        globals,
+        global_attrs,
         types,
         children,
         states,
         transitions,
+        wilds,
+        attr_wilds,
+        wild_ns,
         attrs,
         uniques,
         checks,
@@ -232,6 +242,8 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
         excluded,
         bytes,
         hint_check,
+        skip_child,
+        lax_child,
         delegates: _,
     } = plan;
 
@@ -247,9 +259,20 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
         format!("NameEntry {{ ns: {}, start: {start}, len: {len} }}", n(ns))
     });
     words(out, "NAME_TABLE", name_table);
-    table(out, "ROOTS", "Root", roots, |r| {
+    let root = |r: Root| {
         let Root { name, child } = r;
         format!("Root {{ name: {}, child: {} }}", n(name), n(child))
+    };
+    table(out, "ROOTS", "Root", roots, root);
+    table(out, "GLOBALS", "Root", globals, root);
+    table(out, "GLOBAL_ATTRS", "GlobalAttr", global_attrs, |a| {
+        let GlobalAttr { name, check, fixed } = a;
+        format!(
+            "GlobalAttr {{ name: {}, check: {}, fixed: {} }}",
+            n(name),
+            n(check),
+            n(fixed)
+        )
     });
     table(out, "TYPES", "TypePlan", types, |t| {
         let TypePlan {
@@ -259,13 +282,15 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
             attr_start,
             attr_end,
             required,
+            awild,
         } = t;
         format!(
             "TypePlan {{ content: {}, start: {}, check: {}, attr_start: {attr_start}, \
-             attr_end: {attr_end}, required: {required} }}",
+             attr_end: {attr_end}, required: {required}, awild: {} }}",
             content(c),
             n(start),
-            n(check)
+            n(check),
+            n(awild)
         )
     });
     table(out, "CHILDREN", "ChildPlan", children, |c| {
@@ -299,6 +324,32 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
             n(child)
         )
     });
+    table(out, "WILDS", "Wild", wilds, |w| {
+        let Wild {
+            state,
+            ns,
+            next,
+            process,
+        } = w;
+        format!(
+            "Wild {{ state: {state}, ns: {}, next: {}, process: {process} }}",
+            n(ns),
+            n(next)
+        )
+    });
+    table(out, "ATTR_WILDS", "AttrWild", attr_wilds, |w| {
+        let AttrWild {
+            process,
+            negated,
+            ns_start,
+            ns_end,
+        } = w;
+        format!(
+            "AttrWild {{ process: {process}, negated: {negated}, ns_start: {ns_start}, \
+             ns_end: {ns_end} }}"
+        )
+    });
+    words(out, "WILD_NS", wild_ns);
     table(out, "ATTRS", "AttrUse", attrs, |a| {
         let AttrUse {
             name,
@@ -429,10 +480,15 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
         "names",
         "name_table",
         "roots",
+        "globals",
+        "global_attrs",
         "types",
         "children",
         "states",
         "transitions",
+        "wilds",
+        "attr_wilds",
+        "wild_ns",
         "attrs",
         "uniques",
         "checks",
@@ -449,6 +505,8 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
     }
     out.push_str("    bytes: BYTES,\n");
     let _ = writeln!(out, "    hint_check: {},", n(*hint_check));
+    let _ = writeln!(out, "    skip_child: {},", n(*skip_child));
+    let _ = writeln!(out, "    lax_child: {},", n(*lax_child));
     out.push_str("};\n");
 }
 
@@ -469,10 +527,15 @@ pub fn first_difference(a: &PlanRef<'_>, b: &PlanRef<'_>) -> Option<String> {
         names,
         name_table,
         roots,
+        globals,
+        global_attrs,
         types,
         children,
         states,
         transitions,
+        wilds,
+        attr_wilds,
+        wild_ns,
         attrs,
         uniques,
         checks,
@@ -486,15 +549,22 @@ pub fn first_difference(a: &PlanRef<'_>, b: &PlanRef<'_>) -> Option<String> {
         excluded,
         bytes,
         hint_check,
+        skip_child,
+        lax_child,
     } = *a;
     slices("namespaces", namespaces, b.namespaces)
         .or_else(|| slices("names", names, b.names))
         .or_else(|| slices("name_table", name_table, b.name_table))
         .or_else(|| slices("roots", roots, b.roots))
+        .or_else(|| slices("globals", globals, b.globals))
+        .or_else(|| slices("global_attrs", global_attrs, b.global_attrs))
         .or_else(|| slices("types", types, b.types))
         .or_else(|| slices("children", children, b.children))
         .or_else(|| slices("states", states, b.states))
         .or_else(|| slices("transitions", transitions, b.transitions))
+        .or_else(|| slices("wilds", wilds, b.wilds))
+        .or_else(|| slices("attr_wilds", attr_wilds, b.attr_wilds))
+        .or_else(|| slices("wild_ns", wild_ns, b.wild_ns))
         .or_else(|| slices("attrs", attrs, b.attrs))
         .or_else(|| slices("uniques", uniques, b.uniques))
         .or_else(|| slices("checks", checks, b.checks))
@@ -511,11 +581,62 @@ pub fn first_difference(a: &PlanRef<'_>, b: &PlanRef<'_>) -> Option<String> {
             (hint_check != b.hint_check)
                 .then(|| format!("hint_check: {hint_check} against {}", b.hint_check))
         })
+        .or_else(|| {
+            (skip_child != b.skip_child)
+                .then(|| format!("skip_child: {skip_child} against {}", b.skip_child))
+        })
+        .or_else(|| {
+            (lax_child != b.lax_child)
+                .then(|| format!("lax_child: {lax_child} against {}", b.lax_child))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every model type the emitted items name is one the support module of
+    /// a generated module exports: the `use` below compiles only if it is,
+    /// and the test holds only if the list is `MODEL_TYPES` (a regression:
+    /// tables once named types the support module did not export, and no
+    /// generated module compiled).
+    #[test]
+    fn the_support_module_exports_every_model_type() {
+        #[allow(unused_imports)]
+        use crate::__plan::{
+            Alphabet, AttrUse, AttrWild, Bound, Bounds, CheckKind, CheckPlan, ChildPlan, Content,
+            GlobalAttr, Lex, NameEntry, PatternStep, PatternTable, Root, Span, StatePlan,
+            Transition, TypePlan, UniquePlan, Wild, Ws,
+        };
+        let mut exported = [
+            "Alphabet",
+            "AttrUse",
+            "AttrWild",
+            "Bound",
+            "Bounds",
+            "CheckKind",
+            "CheckPlan",
+            "ChildPlan",
+            "Content",
+            "GlobalAttr",
+            "Lex",
+            "NameEntry",
+            "PatternStep",
+            "PatternTable",
+            "Root",
+            "Span",
+            "StatePlan",
+            "Transition",
+            "TypePlan",
+            "UniquePlan",
+            "Wild",
+            "Ws",
+        ];
+        let mut named = MODEL_TYPES;
+        exported.sort_unstable();
+        named.sort_unstable();
+        assert_eq!(exported, named);
+    }
 
     #[test]
     fn escapes_read_back_as_the_bytes() {

@@ -28,6 +28,33 @@ fn verdicts(set: &SchemaSet, plan: &PlanData, doc: &str) -> (bool, bool) {
     (shipped, delegating)
 }
 
+/// The shipped verdict of a document and the first place the tables
+/// stopped, for an assertion's message.
+fn why(plan: &PlanData, doc: &str) -> String {
+    struct First(Option<String>);
+    impl ValueTier for First {
+        fn delegating(&self) -> bool {
+            false
+        }
+        fn value(&mut self, _: u32, _: &str) -> bool {
+            false
+        }
+        fn stopped(&mut self, at: Stop<'_>) {
+            if self.0.is_none() {
+                self.0 = Some(format!("{at:?}"));
+            }
+        }
+    }
+    let mut first = First(None);
+    let v = check_with(
+        plan.as_ref(),
+        doc.as_bytes(),
+        &mut Scratch::new(),
+        &mut first,
+    );
+    format!("{v:?}, stopped at {:?}", first.0)
+}
+
 const ORDER: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
     xmlns:o="urn:order" targetNamespace="urn:order" elementFormDefault="qualified">
   <xs:element name="order">
@@ -1230,6 +1257,338 @@ fn types_defined_in_the_xsd_namespace_are_told_by_their_built_in() {
         ] {
             // `verdicts` asserts that neither tier answers `Valid`.
             let _ = verdicts(&set, &plan, doc);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wildcards (element and attribute), xs:anyType.
+// ---------------------------------------------------------------------------
+
+const WILD: &str = r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:w="urn:w" targetNamespace="urn:w" elementFormDefault="qualified">
+  <xs:element name="root">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="a" type="xs:int"/>
+        <xs:any namespace="##other" processContents="skip" minOccurs="0" maxOccurs="2"/>
+        <xs:element name="b" type="xs:string"/>
+        <xs:any namespace="##targetNamespace" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      </xs:sequence>
+      <xs:anyAttribute namespace="##other" processContents="lax"/>
+    </xs:complexType>
+  </xs:element>
+  <xs:element name="g" type="xs:int"/>
+  <xs:element name="strict">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:any namespace="##targetNamespace urn:x ##local" processContents="strict" minOccurs="0" maxOccurs="unbounded"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+  <xs:element name="free" type="xs:anyType"/>
+  <xs:element name="k">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element ref="w:k" minOccurs="0" maxOccurs="unbounded"/>
+      </xs:sequence>
+      <xs:attribute name="id" type="xs:ID"/>
+      <xs:anyAttribute processContents="lax"/>
+    </xs:complexType>
+  </xs:element>
+  <xs:element name="s">
+    <xs:complexType>
+      <xs:attribute name="n" type="xs:int"/>
+      <xs:anyAttribute namespace="##local urn:x" processContents="strict"/>
+    </xs:complexType>
+  </xs:element>
+  <xs:attribute name="ga" type="xs:int"/>
+  <xs:attribute name="gid" type="xs:ID"/>
+  <xs:attribute name="gf" type="xs:string" fixed="F"/>
+</xs:schema>"###;
+
+/// Element wildcards by namespace and process contents, xs:anyType, and
+/// attribute wildcards: what the plan answers `Valid`, and what it leaves
+/// to the dynamic validator.
+#[test]
+fn wildcards_take_what_the_runtime_takes() {
+    for v11 in [false, true] {
+        let set = if v11 { load11(WILD) } else { load(WILD) };
+        let (plan, report) = build(&set);
+        let types_left: Vec<&String> = report
+            .uncovered
+            .iter()
+            .filter(|l| l.starts_with("type"))
+            .collect();
+        assert!(types_left.is_empty(), "{types_left:?}");
+        let root = |body: &str, attrs: &str| {
+            format!(r#"<root xmlns="urn:w" xmlns:o="urn:o" {attrs}><a>1</a>{body}</root>"#)
+        };
+        for doc in [
+            root("<b>x</b>", ""),
+            // skip: anything well-formed, other namespaces only.
+            root(
+                r#"<o:x z="1"><o:y>t<![CDATA[<c>]]>&amp;<!-- c --><n/></o:y></o:x><o:x/><b/>"#,
+                "",
+            ),
+            root(r#"<o:x xml:lang="en" o:q="1"/><b/>"#, ""),
+            // lax: a global element is validated, an undeclared one is
+            // xs:anyType's.
+            root("<b/><g>5</g><g> 6 </g>", ""),
+            root(
+                r#"<b/><u any="1" o:a="2">text<v><g>7</g></v><o:z/><![CDATA[x]]></u>"#,
+                "",
+            ),
+            root("<b/>", r#"o:x="1" o:y="anything""#),
+            r#"<strict xmlns="urn:w"><g>1</g><g>2</g></strict>"#.to_string(),
+            r#"<free xmlns="urn:w" p="1" xmlns:q="urn:q" q:r="2">t<g>1</g><q:x><y/></q:x>&lt;</free>"#
+                .to_string(),
+            r#"<k xmlns="urn:w" xmlns:w="urn:w" id="a" w:ga="3"><k id="b" w:gf="F" o:x="1" xmlns:o="urn:o"/></k>"#
+                .to_string(),
+            r#"<s xmlns="urn:w" n="1"/>"#.to_string(),
+        ] {
+            assert_eq!(
+                verdicts(&set, &plan, &doc),
+                (true, true),
+                "{doc}: {}",
+                why(&plan, &doc)
+            );
+        }
+        // Each of these is invalid, or uses what the plan leaves out: no
+        // tier may answer `Valid` (asserted by `verdicts`).
+        for doc in [
+            // skip takes other namespaces only, and no more than two.
+            root("<x/><b/>", ""),
+            root("<a>2</a><b/>", ""),
+            root(r#"<o:x/><o:x/><o:x/><b/>"#, ""),
+            // xsi: inside skipped content is still validated.
+            root(
+                r#"<o:x xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="xs:nope"/><b/>"#,
+                "",
+            ),
+            root(
+                r#"<o:x><o:y xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="maybe"/></o:x><b/>"#,
+                "",
+            ),
+            // lax: a global element must be valid, also deep in anyType.
+            root("<b/><g>x</g>", ""),
+            root("<b/><u><v><g>no</g></v></u>", ""),
+            root("<b/><o:u/>", ""),
+            // ##other attributes: not the target namespace, not absent.
+            root("<b/>", r#"x="1""#),
+            root("<b/>", r#"xmlns:w="urn:w" w:ga="1""#),
+            // strict: a declaration is needed, in a namespace it lists.
+            r#"<strict xmlns="urn:w"><zz/></strict>"#.to_string(),
+            r#"<strict xmlns="urn:w"><y xmlns=""/></strict>"#.to_string(),
+            r#"<strict xmlns="urn:w"><y xmlns="urn:y"/></strict>"#.to_string(),
+            r#"<strict xmlns="urn:w"><g>z</g></strict>"#.to_string(),
+            // xs:anyType: children and attributes laxly, globals strictly.
+            r#"<free xmlns="urn:w"><g>no</g></free>"#.to_string(),
+            r#"<free xmlns="urn:w" xmlns:w="urn:w" w:ga="x"/>"#.to_string(),
+            r#"<free xmlns="urn:w" xmlns:w="urn:w" w:gf="G"/>"#.to_string(),
+            r#"<free xmlns="urn:w" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><xsi:x/></free>"#
+                .to_string(),
+            // IDs through a lax attribute wildcard count with the others.
+            r#"<k xmlns="urn:w" xmlns:w="urn:w" w:gid="a"><k w:gid="a"/></k>"#.to_string(),
+            r#"<k xmlns="urn:w" xmlns:w="urn:w" id="a"><k w:gid="a"/></k>"#.to_string(),
+            r#"<k xmlns="urn:w" xmlns:w="urn:w" id="a" w:gid="b"/>"#.to_string(),
+            r#"<k xmlns="urn:w" xmlns:w="urn:w" w:gid="1a"/>"#.to_string(),
+            // strict attribute wildcard: no declaration, or not allowed.
+            r#"<s xmlns="urn:w" m="1"/>"#.to_string(),
+            r#"<s xmlns="urn:w" xmlns:x="urn:x" x:m="1"/>"#.to_string(),
+            r#"<s xmlns="urn:w" xmlns:w="urn:w" w:ga="1"/>"#.to_string(),
+        ] {
+            let _ = verdicts(&set, &plan, &doc);
+        }
+        // An ID through the wildcard, once: XSD 1.1 counts it with the plan;
+        // XSD 1.0's one-ID rule leaves it to the dynamic validator.
+        let doc = r#"<k xmlns="urn:w" xmlns:w="urn:w" w:gid="a"><k w:gid="b"/></k>"#;
+        assert_eq!(verdicts(&set, &plan, doc), (v11, v11), "{doc}");
+    }
+}
+
+/// A name the content model also declares, at a place where only a
+/// wildcard takes it: its global declaration governs it (XSD 1.0), and XSD
+/// 1.1 checks it against the local one (dynamic EDC).
+#[test]
+fn a_declared_name_a_wildcard_takes() {
+    let xsd = r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        xmlns:w="urn:w" targetNamespace="urn:w" elementFormDefault="qualified">
+      <xs:element name="r">
+        <xs:complexType><xs:sequence>
+          <xs:element name="e" type="xs:int"/>
+          <xs:any namespace="##targetNamespace" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+        </xs:sequence></xs:complexType>
+      </xs:element>
+      <xs:element name="e" type="xs:string"/>
+    </xs:schema>"###;
+    for v11 in [false, true] {
+        let set = if v11 { load11(xsd) } else { load(xsd) };
+        let (plan, _) = build(&set);
+        // XSD 1.0: the second `e` is the global's (a string). XSD 1.1
+        // refuses it whatever its value: xs:string is not derived from the
+        // local declaration's xs:int (Structures §3.4.4.2 clause 5). A build
+        // without `xsd11` does not check that clause, and neither do its
+        // tables.
+        let refused = v11 && cfg!(feature = "xsd11");
+        let validator = SchemaValidator::new(&set, ValidationFlags::default());
+        for doc in [
+            r#"<r xmlns="urn:w"><e>1</e><e>1</e></r>"#,
+            r#"<r xmlns="urn:w"><e>1</e><e>x</e></r>"#,
+        ] {
+            assert_eq!(dynamic_valid(&validator, doc.as_bytes()), !refused, "{doc}");
+            assert_eq!(
+                verdicts(&set, &plan, doc),
+                (!refused, !refused),
+                "v11 {v11} {doc}: {}",
+                why(&plan, doc)
+            );
+        }
+        let _ = verdicts(&set, &plan, r#"<r xmlns="urn:w"><e>x</e></r>"#);
+    }
+}
+
+/// XSD 1.1 wildcards that exclude names (`notQName`, `##defined`,
+/// `##definedSibling`): an excluded name never reaches the wildcard.
+#[test]
+fn excluded_names_never_reach_the_wildcard() {
+    let xsd = r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        xmlns:w="urn:w" targetNamespace="urn:w" elementFormDefault="qualified">
+      <xs:element name="r">
+        <xs:complexType><xs:sequence>
+          <xs:element name="a" type="xs:int" minOccurs="0"/>
+          <xs:any namespace="##targetNamespace" notQName="w:a" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+        </xs:sequence></xs:complexType>
+      </xs:element>
+      <xs:element name="d">
+        <xs:complexType><xs:sequence>
+          <xs:any notQName="##defined" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+        </xs:sequence></xs:complexType>
+      </xs:element>
+      <xs:element name="s">
+        <xs:complexType><xs:sequence>
+          <xs:element name="t" type="xs:int" minOccurs="0"/>
+          <xs:any notQName="##definedSibling" processContents="skip" minOccurs="0" maxOccurs="unbounded"/>
+        </xs:sequence></xs:complexType>
+      </xs:element>
+    </xs:schema>"###;
+    let set = load11(xsd);
+    let (plan, _) = build(&set);
+    for doc in [
+        r#"<r xmlns="urn:w"><a>1</a><b/><c>x</c></r>"#,
+        r#"<d xmlns="urn:w"><x/><o xmlns="urn:o"/></d>"#,
+        r#"<s xmlns="urn:w"><t>1</t><u/></s>"#,
+    ] {
+        assert_eq!(verdicts(&set, &plan, doc), (true, true), "{doc}");
+    }
+    for doc in [
+        r#"<r xmlns="urn:w"><a>1</a><a>2</a></r>"#,
+        r#"<r xmlns="urn:w"><b/><a>2</a></r>"#,
+        r#"<d xmlns="urn:w"><r/></d>"#,
+        r#"<d xmlns="urn:w"><d/></d>"#,
+        r#"<s xmlns="urn:w"><t>1</t><t>2</t></s>"#,
+    ] {
+        let _ = verdicts(&set, &plan, doc);
+    }
+}
+
+/// A narrow `xs:unique` whose children a wildcard may take, or whose
+/// children's types have an attribute wildcard, is not covered: the field's
+/// attribute may come through the wildcard.
+#[test]
+fn a_unique_over_wildcard_children_is_uncovered() {
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r">
+        <xs:complexType><xs:sequence>
+          <xs:any processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+        </xs:sequence></xs:complexType>
+        <xs:unique name="u"><xs:selector xpath="./*"/><xs:field xpath="@k"/></xs:unique>
+      </xs:element>
+      <xs:element name="q">
+        <xs:complexType><xs:sequence>
+          <xs:element name="c" minOccurs="0" maxOccurs="unbounded">
+            <xs:complexType><xs:anyAttribute processContents="lax"/></xs:complexType>
+          </xs:element>
+        </xs:sequence></xs:complexType>
+        <xs:unique name="v"><xs:selector xpath="./*"/><xs:field xpath="@k"/></xs:unique>
+      </xs:element>
+      <xs:attribute name="k" type="xs:string"/>
+    </xs:schema>"#;
+    let set = load(xsd);
+    let (plan, _) = build(&set);
+    for doc in [
+        r#"<r><x k="1"/><y k="1"/></r>"#,
+        r#"<r><x k="1"/><y k="2"/></r>"#,
+        r#"<q><c k="1"/><c k="1"/></q>"#,
+        r#"<q><c k="1"/><c k="2"/></q>"#,
+    ] {
+        assert!(!verdicts(&set, &plan, doc).0, "{doc}");
+    }
+}
+
+/// A narrow `xs:unique` on an element of type `xs:anyType` (declared, or a
+/// declaration without a type): its children are a `lax` wildcard's, so the
+/// element is uncovered (a regression: the plan once answered `Valid` for
+/// duplicate keys there, the dynamic validator `cvc-identity-constraint.4.2.2`).
+#[test]
+fn a_unique_on_any_type_content_is_uncovered() {
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r">
+        <xs:unique name="u"><xs:selector xpath="./*"/><xs:field xpath="@k"/></xs:unique>
+      </xs:element>
+      <xs:element name="t" type="xs:anyType">
+        <xs:unique name="v"><xs:selector xpath="./*"/><xs:field xpath="@k"/></xs:unique>
+      </xs:element>
+      <xs:element name="s" type="xs:anyType"/>
+    </xs:schema>"#;
+    for v11 in [false, true] {
+        let set = if v11 { load11(xsd) } else { load(xsd) };
+        let (plan, _) = build(&set);
+        for doc in [
+            r#"<r><x k="1"/><x k="1"/></r>"#,
+            r#"<r><x k="1"/><y k="1"/></r>"#,
+            r#"<r><r k="1"/><r k="1"/></r>"#,
+            r#"<t><x k="1"/><x k="1"/></t>"#,
+            r#"<r><x k="1"/><y k="2"/></r>"#,
+        ] {
+            assert!(!verdicts(&set, &plan, doc).0, "v11 {v11}: {doc}");
+        }
+        // anyType without a constraint stays covered.
+        assert!(verdicts(&set, &plan, r#"<s><x k="1"/><x k="1"/></s>"#).0);
+    }
+}
+
+/// A declaration without a type is xs:anyType's (Structures §3.3.2, the
+/// mapping of {type definition}, clause 4). The dynamic validator leaves a
+/// local declaration without a type inside a named model group with none
+/// and refuses child elements in it: the plan leaves that declaration
+/// `Unknown`. One directly in a complex type has xs:anyType and is covered.
+#[test]
+fn a_declaration_without_a_type_is_any_type_or_unknown() {
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:group name="g"><xs:sequence><xs:element name="r1"/></xs:sequence></xs:group>
+      <xs:element name="doc"><xs:complexType><xs:sequence>
+        <xs:group ref="g"/><xs:element name="r2"/>
+      </xs:sequence></xs:complexType></xs:element>
+      <xs:element name="top"/>
+    </xs:schema>"#;
+    for v11 in [false, true] {
+        let set = if v11 { load11(xsd) } else { load(xsd) };
+        let (plan, _) = build(&set);
+        for doc in ["<top><y a='1'>t<z/></y></top>", "<top/>"] {
+            assert_eq!(
+                verdicts(&set, &plan, doc),
+                (true, true),
+                "{doc}: {}",
+                why(&plan, doc)
+            );
+        }
+        for doc in [
+            "<doc><r1>t</r1><r2>u</r2></doc>",
+            "<doc><r1/><r2><y/></r2></doc>",
+            "<doc><r1><x/></r1><r2/></doc>",
+        ] {
+            assert_eq!(verdicts(&set, &plan, doc), (false, false), "{doc}");
         }
     }
 }

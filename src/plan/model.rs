@@ -24,6 +24,15 @@ pub enum Content {
     Simple,
     /// Empty content: no character or element children.
     Empty,
+    /// The content of an element a `skip` wildcard took: not assessed, any
+    /// character and element content (the plan reads no `xsi:` attribute in
+    /// it, which the dynamic validator still validates).
+    Skip,
+    /// `xs:anyType`, the type of an element a `lax` wildcard took without a
+    /// global declaration of its name: mixed content whose children a `lax`
+    /// wildcard takes (a global element's plan, or this one), attributes a
+    /// `lax` attribute wildcard takes (the type plan's `awild`).
+    Lax,
 }
 
 /// The plan of one type (as reached through one declaration context).
@@ -41,6 +50,8 @@ pub struct TypePlan {
     pub attr_end: u32,
     /// The bits of the required attribute uses.
     pub required: u64,
+    /// The attribute wildcard: `attr_wilds[awild]` (`NONE` without one).
+    pub awild: u32,
 }
 
 /// One DFA state of an element-only content model.
@@ -61,8 +72,66 @@ pub struct Transition {
     pub name: u32,
     /// The next state.
     pub next: u32,
-    /// The child's plan: its type plan specialized by its declaration.
+    /// The child's plan: its type plan specialized by its declaration
+    /// (`NONE`: the content model does not take the name here; in a state
+    /// with wildcards, so that the name never reaches them).
     pub child: u32,
+}
+
+/// [`Wild::process`] and [`AttrWild::process`]: `skip`.
+pub const PROCESS_SKIP: u8 = 0;
+/// See [`PROCESS_SKIP`]: `lax`.
+pub const PROCESS_LAX: u8 = 1;
+/// See [`PROCESS_SKIP`]: `strict`.
+pub const PROCESS_STRICT: u8 = 2;
+/// [`Wild::process`]: no wildcard of the state takes a name of this
+/// namespace.
+pub const PROCESS_NONE: u8 = 3;
+
+/// What the wildcards of a DFA state do with a child element whose name no
+/// transition of the state names, by the child's namespace: found by the
+/// runtime's content model with a name of each namespace the model's
+/// wildcards tell apart. A state without wildcards has no entry, so that a
+/// plan without wildcards holds nothing for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wild {
+    /// The DFA state the entry belongs to (entries are sorted by state).
+    pub state: u32,
+    /// The namespace id, or `UNKNOWN_NS` for every namespace no other entry
+    /// of the state names.
+    pub ns: u32,
+    /// The next state (`NONE` with `PROCESS_NONE`).
+    pub next: u32,
+    /// `PROCESS_*`.
+    pub process: u8,
+}
+
+/// The attribute wildcard of a type plan, as the runtime's effective
+/// wildcard has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttrWild {
+    /// `PROCESS_SKIP`, `PROCESS_LAX` or `PROCESS_STRICT`.
+    pub process: u8,
+    /// Whether the namespaces listed are those it excludes (`##any`: an
+    /// empty list it excludes) rather than those it takes.
+    pub negated: bool,
+    /// The namespaces: `wild_ns[ns_start..ns_end]`, namespace ids (0: no
+    /// namespace).
+    pub ns_start: u32,
+    /// See `ns_start`.
+    pub ns_end: u32,
+}
+
+/// A global attribute declaration, for the attributes a `lax` or `strict`
+/// attribute wildcard takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalAttr {
+    /// Its name id.
+    pub name: u32,
+    /// The value check of its type (`NONE`: no simple type).
+    pub check: u32,
+    /// Its `fixed` literal (`NONE` without one).
+    pub fixed: u32,
 }
 
 /// [`ChildPlan::flags`]: the declaration has a `default` value.
@@ -397,6 +466,15 @@ pub struct PlanData {
     /// Global elements, sorted by name id.
     #[doc(hidden)]
     pub roots: Vec<Root>,
+    /// The global elements a `lax` or `strict` wildcard may take, sorted by
+    /// name id: every one whose namespace such a wildcard of the plan
+    /// allows (empty without one).
+    #[doc(hidden)]
+    pub globals: Vec<Root>,
+    /// The global attribute declarations, sorted by name id, when a `lax` or
+    /// `strict` attribute wildcard is in the plan (empty otherwise).
+    #[doc(hidden)]
+    pub global_attrs: Vec<GlobalAttr>,
     /// Type plans.
     #[doc(hidden)]
     pub types: Vec<TypePlan>,
@@ -409,6 +487,15 @@ pub struct PlanData {
     /// DFA transitions.
     #[doc(hidden)]
     pub transitions: Vec<Transition>,
+    /// The wildcard entries of DFA states, sorted by state.
+    #[doc(hidden)]
+    pub wilds: Vec<Wild>,
+    /// Attribute wildcards.
+    #[doc(hidden)]
+    pub attr_wilds: Vec<AttrWild>,
+    /// The namespace ids of the attribute wildcards.
+    #[doc(hidden)]
+    pub wild_ns: Vec<u32>,
     /// Attribute uses.
     #[doc(hidden)]
     pub attrs: Vec<AttrUse>,
@@ -449,6 +536,14 @@ pub struct PlanData {
     /// (`NONE` without one).
     #[doc(hidden)]
     pub hint_check: u32,
+    /// The child plan of an element a `skip` wildcard took (`NONE` without
+    /// one).
+    #[doc(hidden)]
+    pub skip_child: u32,
+    /// The child plan of an element a `lax` wildcard took without a global
+    /// declaration of its name: `xs:anyType` (`NONE` without one).
+    #[doc(hidden)]
+    pub lax_child: u32,
     /// For the harness's delegating tier only: the type each delegated
     /// check stands for. Not part of [`PlanRef`]: an emitted plan has no
     /// such tier.
@@ -474,6 +569,12 @@ pub struct PlanRef<'a> {
     /// See [`PlanData::roots`].
     #[doc(hidden)]
     pub roots: &'a [Root],
+    /// See [`PlanData::globals`].
+    #[doc(hidden)]
+    pub globals: &'a [Root],
+    /// See [`PlanData::global_attrs`].
+    #[doc(hidden)]
+    pub global_attrs: &'a [GlobalAttr],
     /// See [`PlanData::types`].
     #[doc(hidden)]
     pub types: &'a [TypePlan],
@@ -486,6 +587,15 @@ pub struct PlanRef<'a> {
     /// See [`PlanData::transitions`].
     #[doc(hidden)]
     pub transitions: &'a [Transition],
+    /// See [`PlanData::wilds`].
+    #[doc(hidden)]
+    pub wilds: &'a [Wild],
+    /// See [`PlanData::attr_wilds`].
+    #[doc(hidden)]
+    pub attr_wilds: &'a [AttrWild],
+    /// See [`PlanData::wild_ns`].
+    #[doc(hidden)]
+    pub wild_ns: &'a [u32],
     /// See [`PlanData::attrs`].
     #[doc(hidden)]
     pub attrs: &'a [AttrUse],
@@ -525,6 +635,12 @@ pub struct PlanRef<'a> {
     /// See [`PlanData::hint_check`].
     #[doc(hidden)]
     pub hint_check: u32,
+    /// See [`PlanData::skip_child`].
+    #[doc(hidden)]
+    pub skip_child: u32,
+    /// See [`PlanData::lax_child`].
+    #[doc(hidden)]
+    pub lax_child: u32,
 }
 
 impl PlanData {
@@ -535,10 +651,15 @@ impl PlanData {
             names: &self.names,
             name_table: &self.name_table,
             roots: &self.roots,
+            globals: &self.globals,
+            global_attrs: &self.global_attrs,
             types: &self.types,
             children: &self.children,
             states: &self.states,
             transitions: &self.transitions,
+            wilds: &self.wilds,
+            attr_wilds: &self.attr_wilds,
+            wild_ns: &self.wild_ns,
             attrs: &self.attrs,
             uniques: &self.uniques,
             checks: &self.checks,
@@ -552,6 +673,8 @@ impl PlanData {
             excluded: &self.excluded,
             bytes: &self.bytes,
             hint_check: self.hint_check,
+            skip_child: self.skip_child,
+            lax_child: self.lax_child,
         }
     }
 }
@@ -675,5 +798,32 @@ impl<'a> PlanRef<'a> {
             Ok(i) => self.roots[i].child,
             Err(_) => NONE,
         }
+    }
+
+    /// The child plan of the global element (`ns`, `local`) a `lax` or
+    /// `strict` wildcard took, or `NONE` when there is no such declaration.
+    #[inline]
+    pub fn global(&self, ns: u32, local: &[u8]) -> u32 {
+        let name = self.lookup(ns, local);
+        if name == NONE {
+            return NONE;
+        }
+        match self.globals.binary_search_by_key(&name, |r| r.name) {
+            Ok(i) => self.globals[i].child,
+            Err(_) => NONE,
+        }
+    }
+
+    /// The global attribute declaration (`ns`, `local`), if any.
+    #[inline]
+    pub fn global_attr(&self, ns: u32, local: &[u8]) -> Option<GlobalAttr> {
+        let name = self.lookup(ns, local);
+        if name == NONE {
+            return None;
+        }
+        self.global_attrs
+            .binary_search_by_key(&name, |a| a.name)
+            .ok()
+            .map(|i| self.global_attrs[i])
     }
 }

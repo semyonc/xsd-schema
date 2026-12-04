@@ -627,14 +627,33 @@ before it wrote the module, so the fallback compiles there.
 
 ## Coverage
 
+The tables answer `Valid` only where the dynamic validator accepts; where a
+document needs what they do not cover, `check` answers `Unknown` and
+`validate` asks the dynamic validator. Coverage changes speed, never the
+verdict.
+
+Besides content models, attribute uses and simple types, the tables cover:
+
+- element wildcards (`xs:any`) with `skip`, `lax` and `strict` processing and
+  every namespace constraint, and in XSD 1.1 the names a wildcard excludes
+  (`notQName`, `##defined`, `##definedSibling`). An element a `skip` wildcard
+  takes is read to its end and not validated; one a `lax` or `strict`
+  wildcard takes is validated against the global declaration of its name; a
+  `lax` one without such a declaration as `xs:anyType`;
+- attribute wildcards (`xs:anyAttribute`) without `notQName`, with the same
+  three kinds of processing;
+- `xs:anyType` content: any attributes, text and children, a child with a
+  global declaration validated against it.
+
 In this release the tables leave a document to the dynamic validator when it
-meets, among others: `xsi:type` and `xsi:nil`, substitution groups, wildcards,
-`xs:all`, mixed content, list and union types, `xs:ID` references
-(`xs:IDREF`), `xs:QName` values, identity constraints other than an
-`xs:unique` over one attribute of the selected children, abstract types and
-elements, and the XSD 1.1 assertions and type alternatives. Such a document is
-still validated, by the dynamic validator: coverage changes speed, never the
-verdict. `Configuration::emit_report(true)` lists what a schema uses of these.
+meets, among others: `xsi:type` and `xsi:nil` (inside wildcard content too),
+substitution groups, `xs:all`, mixed content, list and union types, `xs:ID`
+references (`xs:IDREF`), `xs:QName` values, identity constraints other than an
+`xs:unique` over one attribute of the selected children (and such an
+`xs:unique` where a wildcard may take a child), an attribute wildcard with
+`notQName`, abstract types and elements, and the XSD 1.1 assertions and type
+alternatives. `Configuration::emit_report(true)` lists what a schema uses of
+these.
 
 ## The embedded schema documents
 

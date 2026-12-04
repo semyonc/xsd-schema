@@ -19,6 +19,7 @@ use crate::parser::frames::{AttributeUseKind, IdentityKind, SimpleTypeVariety};
 use crate::schema::attribute_uses::AttributeLookup;
 use crate::schema::model::{RegexCompat, XsdVersion};
 use crate::schema::SchemaSet;
+use crate::types::complex::{NamespaceConstraint, ProcessContents};
 use crate::types::facets::{FacetSet, WhitespaceMode};
 use crate::types::XmlTypeCode;
 use crate::validation::content::{CompiledContentModel, ContentValidatorState};
@@ -90,7 +91,13 @@ pub fn build_roots(
         valued_attrs: BTreeSet::new(),
         literal_valued: BTreeSet::new(),
         building: HashSet::new(),
+        lax_globals: false,
+        strict_wilds: Vec::new(),
+        global_attrs_needed: false,
+        probe: None,
     };
+    b.plan.skip_child = NONE;
+    b.plan.lax_child = NONE;
     b.plan.namespaces.push(Span { start: 0, len: 0 });
     b.ns_ids.insert(None, 0);
 
@@ -106,6 +113,7 @@ pub fn build_roots(
         }
     }
     globals.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let every_global: Vec<(Option<NameId>, NameId)> = globals.iter().map(|g| (g.2, g.3)).collect();
     if !roots.is_empty() {
         let missing: Vec<String> = roots
             .iter()
@@ -131,6 +139,10 @@ pub fn build_roots(
         b.plan.roots.push(Root { name, child });
     }
     b.plan.roots.sort_by_key(|r| r.name);
+    b.complete_globals(&every_global);
+    if b.global_attrs_needed {
+        b.global_attributes();
+    }
     b.plan.hint_check = b.check(TypeKey::Simple(set.builtin_types().any_uri));
     b.check_uniques();
     b.finish_name_table();
@@ -164,6 +176,19 @@ struct Builder<'a> {
     /// (the string family and `xs:anyURI`): value equality is equality of
     /// normalized literals.
     literal_valued: BTreeSet<u32>,
+    /// Whether a `lax` element wildcard is in the plan: an element it takes
+    /// without a declaration is `xs:anyType`'s, whose children a `lax`
+    /// wildcard of every namespace takes, so every global element is one a
+    /// wildcard may take.
+    lax_globals: bool,
+    /// The namespace constraints of the `strict` element wildcards in the
+    /// plan, with the target namespace they are read against.
+    strict_wilds: Vec<(NamespaceConstraint, Option<NameId>)>,
+    /// Whether a `lax` or `strict` attribute wildcard is in the plan.
+    global_attrs_needed: bool,
+    /// A local name and a namespace URI no schema has (they are no XML
+    /// names): a child of "any other" name, for the content-model oracle.
+    probe: Option<(NameId, NameId)>,
 }
 
 impl<'a> Builder<'a> {
@@ -361,6 +386,134 @@ impl<'a> Builder<'a> {
         id
     }
 
+    /// The child plan of an element a `skip` wildcard took.
+    fn skip_child(&mut self) -> u32 {
+        if self.plan.skip_child == NONE {
+            let ty = self.plan.types.len() as u32;
+            self.plan.types.push(TypePlan {
+                content: Content::Skip,
+                start: NONE,
+                check: NONE,
+                attr_start: 0,
+                attr_end: 0,
+                required: 0,
+                awild: NONE,
+            });
+            self.report
+                .type_keys
+                .push(TypeKey::Complex(self.set.any_type_key()));
+            self.plan.children.push(ChildPlan {
+                ty,
+                flags: 0,
+                value: NONE,
+                unique: NONE,
+            });
+            self.plan.skip_child = self.plan.children.len() as u32 - 1;
+        }
+        self.plan.skip_child
+    }
+
+    /// The child plan of an element a `lax` wildcard took without a global
+    /// declaration of its name: laxly assessed, with `xs:anyType`'s content
+    /// model and attribute wildcard (Structures §3.3.4.6 clause 3; the
+    /// runtime's `lax_assessment_content_model`).
+    fn lax_child(&mut self) -> u32 {
+        if self.plan.lax_child == NONE {
+            let ty = self.type_plan(TypeKey::Complex(self.set.any_type_key()));
+            self.plan.children.push(ChildPlan {
+                ty,
+                flags: 0,
+                value: NONE,
+                unique: NONE,
+            });
+            self.plan.lax_child = self.plan.children.len() as u32 - 1;
+        }
+        self.plan.lax_child
+    }
+
+    /// The global elements a `lax` or `strict` wildcard of the plan may
+    /// take, by the rule a wildcard's child finds its declaration
+    /// (`governing_element_declaration`): every global element when a `lax`
+    /// wildcard is in the plan, else those in a `strict` wildcard's
+    /// namespaces. Their plans may hold wildcards of their own, so this
+    /// runs until no global is added.
+    fn complete_globals(&mut self, every_global: &[(Option<NameId>, NameId)]) {
+        let mut done = vec![false; every_global.len()];
+        loop {
+            let mut added = false;
+            for (i, &(ns, local)) in every_global.iter().enumerate() {
+                if done[i] {
+                    continue;
+                }
+                let wanted = self.lax_globals
+                    || self.strict_wilds.iter().any(|(c, tns)| c.matches(ns, *tns));
+                if !wanted {
+                    continue;
+                }
+                done[i] = true;
+                added = true;
+                let Some(decl) = self
+                    .set
+                    .governing_element_declaration(local, ns, None, false)
+                else {
+                    continue;
+                };
+                let name = self.intern_name(ns, local);
+                let child = self.child_plan(decl);
+                self.plan.globals.push(Root { name, child });
+            }
+            if !added {
+                break;
+            }
+        }
+        self.plan.globals.sort_by_key(|r| r.name);
+    }
+
+    /// Every global attribute declaration, for the attributes a `lax` or
+    /// `strict` attribute wildcard takes (`lookup_attribute`).
+    fn global_attributes(&mut self) {
+        let set = self.set;
+        let mut all: Vec<(String, String, Option<NameId>, NameId)> = Vec::new();
+        for (ns, table) in &set.namespaces {
+            for &local in table.attributes.keys() {
+                let uri = ns.map(|n| self.name(n).to_string()).unwrap_or_default();
+                all.push((uri, self.name(local).to_string(), *ns, local));
+            }
+        }
+        all.sort_by(|a, b| (a.2.is_some(), &a.0, &a.1).cmp(&(b.2.is_some(), &b.0, &b.1)));
+        for (_, _, ns, local) in all {
+            let Some(key) = set.lookup_attribute(ns, local) else {
+                continue;
+            };
+            let name = self.intern_name(ns, local);
+            let d = &set.arenas.attributes[key];
+            let check = match d.resolved_type {
+                Some(tk @ TypeKey::Simple(_)) => self.check(tk),
+                _ => NONE,
+            };
+            let fixed = match &d.fixed_value {
+                Some(v) => self.literal(v),
+                None => NONE,
+            };
+            self.plan
+                .global_attrs
+                .push(GlobalAttr { name, check, fixed });
+        }
+        self.plan.global_attrs.sort_by_key(|a| a.name);
+    }
+
+    /// The probe names: a local name and a namespace no schema document
+    /// can have (they hold a control character and a space).
+    fn probe(&mut self) -> (NameId, NameId) {
+        *self.probe.get_or_insert_with(|| {
+            let table = &self.set.name_table;
+            (
+                table.add("\u{1}plan probe"),
+                table.add("\u{1}plan probe namespace"),
+            )
+        })
+    }
+
     /// The attribute name id of an `xs:unique` with selector `./*` and one
     /// field `@attr` (unqualified), declared in place.
     fn narrow_unique(&mut self, ic: crate::ids::IdentityConstraintKey) -> Option<u32> {
@@ -397,18 +550,41 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let attr = self.plan.uniques[child.unique as usize].attr;
-            let Some(&(s0, s1)) = self.type_states.get(&child.ty) else {
-                continue; // no element children: the selector selects nothing
-            };
             let mut bad: Option<String> = None;
+            let (s0, s1) = match self.type_states.get(&child.ty) {
+                Some(&states) => states,
+                // `xs:anyType` content: its children are a wildcard's, whose
+                // attributes no type plan lists (and the interpreter compares
+                // no field there).
+                None if matches!(
+                    self.plan.types[child.ty as usize].content,
+                    Content::Skip | Content::Lax
+                ) =>
+                {
+                    bad = Some("a wildcard child".into());
+                    (0, 0)
+                }
+                None => continue, // no element children: the selector selects nothing
+            };
             for s in s0..s1 {
                 let st = self.plan.states[s as usize];
+                if self.has_wilds(s) {
+                    // A child a wildcard takes: its attributes are not the
+                    // ones a type plan lists.
+                    bad = Some("a wildcard child".into());
+                }
                 for t in &self.plan.transitions[st.t_start as usize..st.t_end as usize] {
+                    if t.child == NONE {
+                        continue; // a refusal
+                    }
                     let ty = self.plan.children[t.child as usize].ty;
                     if ty == NONE {
                         continue;
                     }
                     let tp = self.plan.types[ty as usize];
+                    if matches!(tp.content, Content::Skip | Content::Lax) || tp.awild != NONE {
+                        bad = Some("a wildcard child or attribute".into());
+                    }
                     for u in &self.plan.attrs[tp.attr_start as usize..tp.attr_end as usize] {
                         if u.name != attr {
                             continue;
@@ -457,6 +633,7 @@ impl<'a> Builder<'a> {
             attr_start: 0,
             attr_end: 0,
             required: 0,
+            awild: NONE,
         });
         self.report.type_keys.push(tk);
         self.type_memo.insert(tk, id);
@@ -473,8 +650,22 @@ impl<'a> Builder<'a> {
         let label = self.type_label(tk);
         let set = self.set;
         let ct = &set.arenas.complex_types[ck];
-        if ck == set.any_type_key() || ct.target_namespace == self.xs {
-            self.type_uncovered(id, &label, "xs:anyType");
+        if ck == set.any_type_key() {
+            match self.any_type() {
+                Ok(awild) => {
+                    let t = &mut self.plan.types[id as usize];
+                    t.content = Content::Lax;
+                    t.awild = awild;
+                    // A child of `Lax` content with no global declaration
+                    // of its name takes the lax child plan.
+                    self.lax_child();
+                }
+                Err(why) => self.type_uncovered(id, &label, why),
+            }
+            return id;
+        }
+        if ct.target_namespace == self.xs {
+            self.type_uncovered(id, &label, "a complex type in the XML Schema namespace");
             return id;
         }
         if ct.is_abstract {
@@ -492,11 +683,19 @@ impl<'a> Builder<'a> {
                 return id;
             }
         };
+        let awild = match self.attribute_wildcard(ck, a0, a1) {
+            Ok(w) => w,
+            Err(why) => {
+                self.type_uncovered(id, &label, why);
+                return id;
+            }
+        };
         {
             let t = &mut self.plan.types[id as usize];
             t.attr_start = a0;
             t.attr_end = a1;
             t.required = required;
+            t.awild = awild;
         }
         match determine_content_type(set, ct) {
             ContentType::Empty => self.plan.types[id as usize].content = Content::Empty,
@@ -521,6 +720,165 @@ impl<'a> Builder<'a> {
             },
         }
         id
+    }
+
+    /// `xs:anyType` as the plan's `Lax` content: its content model must be
+    /// one `lax` wildcard of every namespace, its content mixed, and its
+    /// attribute wildcard `lax` over every namespace, as the runtime has
+    /// them; returns the attribute wildcard.
+    fn any_type(&mut self) -> Result<u32, &'static str> {
+        let set = self.set;
+        let ck = set.any_type_key();
+        let lax_any = |nc: &NamespaceConstraint, pc: ProcessContents, not: bool| {
+            matches!(nc, NamespaceConstraint::Any) && pc == ProcessContents::Lax && !not
+        };
+        let model_ok = match self.validator.content_models.models.get(&ck) {
+            Some(CompiledContentModel::Nfa { nfa, .. }) => {
+                let mut wild = false;
+                let mut other = false;
+                for st in &nfa.states {
+                    match &st.term {
+                        Some(NfaTerm::Wildcard {
+                            namespace_constraint,
+                            process_contents,
+                            not_qnames,
+                        }) => {
+                            wild = true;
+                            other |= !lax_any(
+                                namespace_constraint,
+                                *process_contents,
+                                !not_qnames.is_empty(),
+                            );
+                        }
+                        Some(NfaTerm::Element { .. }) => other = true,
+                        None => {}
+                    }
+                }
+                wild && !other
+            }
+            _ => false,
+        };
+        if !model_ok
+            || determine_content_type(set, &set.arenas.complex_types[ck]) != ContentType::Mixed
+        {
+            return Err("xs:anyType as the runtime prepares it is not one lax wildcard");
+        }
+        match crate::schema::derivation::compute_runtime_attribute_wildcard(set, ck) {
+            Some(w)
+                if w.process_contents == crate::parser::frames::ProcessContents::Lax
+                    && w.not_qname.is_empty()
+                    && matches!(w.namespace, crate::schema::derivation::CanonicalNs::Any) => {}
+            _ => return Err("xs:anyType's attribute wildcard as the runtime has it is not lax"),
+        }
+        self.lax_globals = true;
+        self.global_attrs_needed = true;
+        let start = self.plan.wild_ns.len() as u32;
+        self.plan.attr_wilds.push(AttrWild {
+            process: PROCESS_LAX,
+            negated: true,
+            ns_start: start,
+            ns_end: start,
+        });
+        Ok(self.plan.attr_wilds.len() as u32 - 1)
+    }
+
+    /// The type's attribute wildcard, as the runtime computes it for an
+    /// attribute no use names (`compute_runtime_attribute_wildcard`):
+    /// `NONE` without one. Such an attribute reaches the wildcard only if
+    /// the runtime's per-name lookup finds no use for it either, so every
+    /// name the type's derivation chain mentions and the walk (`uses`) left
+    /// out must be one the lookup does not find.
+    fn attribute_wildcard(
+        &mut self,
+        ck: ComplexTypeKey,
+        a0: u32,
+        a1: u32,
+    ) -> Result<u32, &'static str> {
+        use crate::schema::derivation::{compute_runtime_attribute_wildcard, CanonicalNs};
+        let set = self.set;
+        let Some(w) = compute_runtime_attribute_wildcard(set, ck) else {
+            return Ok(NONE);
+        };
+        if !w.not_qname.is_empty() {
+            return Err("an attribute wildcard with notQName");
+        }
+        let used: HashSet<u32> = self.plan.attrs[a0 as usize..a1 as usize]
+            .iter()
+            .map(|u| u.name)
+            .collect();
+        let any_type = set.any_type_key();
+        let mut cur = Some(ck);
+        for _ in 0..100 {
+            let Some(k) = cur.filter(|&k| k != any_type) else {
+                break;
+            };
+            let ct = &set.arenas.complex_types[k];
+            let mut names: Vec<(Option<NameId>, NameId)> = Vec::new();
+            for (i, attr_use) in ct.attributes.iter().enumerate() {
+                let resolved = ct.resolved_attributes.get(i);
+                let (name, ns) =
+                    set.resolve_attr_use_name_ns(attr_use, resolved, ct.target_namespace);
+                names.push((ns, name));
+            }
+            for ga in set.collect_group_attributes(ct) {
+                names.push((ga.namespace, ga.name));
+            }
+            for (ns, local) in names {
+                if self
+                    .name_ids
+                    .get(&(ns, local))
+                    .is_some_and(|id| used.contains(id))
+                {
+                    continue;
+                }
+                let top = &set.arenas.complex_types[ck];
+                if matches!(
+                    set.find_attribute_in_type(top, local, ns),
+                    AttributeLookup::Found(..)
+                ) {
+                    return Err("an attribute the per-name lookup finds and the walk does not");
+                }
+            }
+            cur = match ct.resolved_base_type {
+                Some(TypeKey::Complex(b)) if b != k => Some(b),
+                _ => None,
+            };
+        }
+        let (negated, list): (bool, Vec<Option<NameId>>) = match &w.namespace {
+            CanonicalNs::Any => (true, Vec::new()),
+            CanonicalNs::Enum(set) => (false, set.iter().copied().collect()),
+            CanonicalNs::Not(set) => (true, set.iter().copied().collect()),
+        };
+        // Interned in the order of their URIs: the tables do not depend on a
+        // hash set's order.
+        let mut list: Vec<(String, Option<NameId>)> = list
+            .into_iter()
+            .map(|ns| (ns.map(|n| self.name(n).to_string()).unwrap_or_default(), ns))
+            .collect();
+        list.sort_by(|a, b| (a.1.is_some(), &a.0).cmp(&(b.1.is_some(), &b.0)));
+        let mut ids: Vec<u32> = list.into_iter().map(|(_, ns)| self.intern_ns(ns)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let process = {
+            use crate::parser::frames::ProcessContents as P;
+            match w.process_contents {
+                P::Skip => PROCESS_SKIP,
+                P::Lax => PROCESS_LAX,
+                P::Strict => PROCESS_STRICT,
+            }
+        };
+        if process != PROCESS_SKIP {
+            self.global_attrs_needed = true;
+        }
+        let ns_start = self.plan.wild_ns.len() as u32;
+        self.plan.wild_ns.extend(ids);
+        self.plan.attr_wilds.push(AttrWild {
+            process,
+            negated,
+            ns_start,
+            ns_end: self.plan.wild_ns.len() as u32,
+        });
+        Ok(self.plan.attr_wilds.len() as u32 - 1)
     }
 
     /// Whether the type or a base type has `xs:assert` (XSD 1.1).
@@ -647,11 +1005,18 @@ impl<'a> Builder<'a> {
             CompiledContentModel::AllGroup(_) => return Err("xs:all".into()),
         };
         let subst = self.validator.subst_groups.as_ref();
+        let tns = ct.target_namespace;
 
         // The alphabet: every element term's name. A name several terms carry
         // must lead to one child plan, whichever term the runtime matches.
         let mut symbols: Vec<(Option<NameId>, NameId)> = Vec::new();
         let mut decls: HashMap<(Option<NameId>, NameId), Vec<ElementKey>> = HashMap::new();
+        // The namespaces the model's wildcards tell apart: no namespace, the
+        // target namespace, every namespace a wildcard lists; every other
+        // one is "any other namespace".
+        let mut classes: Vec<Option<NameId>> = vec![None, tns];
+        let mut wild = false;
+        let mut extra: Vec<(Option<NameId>, NameId)> = Vec::new();
         for st in &nfa.states {
             match &st.term {
                 Some(NfaTerm::Element {
@@ -681,13 +1046,93 @@ impl<'a> Builder<'a> {
                         entry.push(decl);
                     }
                 }
-                Some(NfaTerm::Wildcard { .. }) => return Err("wildcard".into()),
+                Some(NfaTerm::Wildcard {
+                    namespace_constraint,
+                    process_contents,
+                    not_qnames,
+                }) => {
+                    wild = true;
+                    match namespace_constraint {
+                        NamespaceConstraint::List(l) | NamespaceConstraint::Not(l) => {
+                            classes.extend(l.iter().copied());
+                        }
+                        NamespaceConstraint::Any
+                        | NamespaceConstraint::Other
+                        | NamespaceConstraint::TargetNamespace
+                        | NamespaceConstraint::Local => {}
+                    }
+                    // The names a wildcard excludes are told apart by name.
+                    extra.extend(not_qnames.iter().copied());
+                    match process_contents {
+                        ProcessContents::Skip => {}
+                        ProcessContents::Lax => self.lax_globals = true,
+                        ProcessContents::Strict => {
+                            self.strict_wilds.push((namespace_constraint.clone(), tns))
+                        }
+                    }
+                }
                 None => {}
             }
         }
+        // XSD 1.1 checks a child a wildcard takes against a local
+        // declaration of its name in the parent's type (§3.4.4.2 clause 5,
+        // dynamic EDC): such names are told apart by name. (A build without
+        // `xsd11` has no XSD 1.1 set.)
+        #[cfg(feature = "xsd11")]
+        if wild && self.version == XsdVersion::V1_1 {
+            let mut local: Vec<(String, String, Option<NameId>, NameId)> =
+                crate::schema::edc::collect_local_bindings(set, subst, ck)
+                    .keys()
+                    .map(|&(ns, n)| {
+                        let uri = ns.map(|u| self.name(u).to_string()).unwrap_or_default();
+                        (uri, self.name(n).to_string(), ns, n)
+                    })
+                    .collect();
+            local.sort_by(|a, b| (a.2.is_some(), &a.0, &a.1).cmp(&(b.2.is_some(), &b.0, &b.1)));
+            extra.extend(local.into_iter().map(|(_, _, ns, n)| (ns, n)));
+        }
+        let element_symbols = symbols.len();
+        // The names a wildcard excludes come in the order the set lists them
+        // (`##defined`: as its documents were read). Ordered by namespace
+        // name and local name, as the classes and the substitution members
+        // are, the tables are the same however the documents were read: a
+        // generated module's fallback set reads them in an order of its own.
+        let mut extra: Vec<(String, String, Option<NameId>, NameId)> = extra
+            .into_iter()
+            .map(|(ns, n)| {
+                let uri = ns.map(|u| self.name(u).to_string()).unwrap_or_default();
+                (uri, self.name(n).to_string(), ns, n)
+            })
+            .collect();
+        extra.sort_by(|a, b| (a.2.is_some(), &a.0, &a.1).cmp(&(b.2.is_some(), &b.0, &b.1)));
+        for (_, _, ns, n) in extra {
+            if !symbols.contains(&(ns, n)) {
+                symbols.push((ns, n));
+            }
+        }
+        let mut class_ids: Vec<(Option<NameId>, u32)> = Vec::new();
+        if wild {
+            let mut named: Vec<(String, Option<NameId>)> = classes
+                .into_iter()
+                .map(|ns| (ns.map(|n| self.name(n).to_string()).unwrap_or_default(), ns))
+                .collect();
+            named.sort_by(|a, b| (a.1.is_some(), &a.0).cmp(&(b.1.is_some(), &b.0)));
+            named.dedup_by(|a, b| a.1 == b.1);
+            for (_, ns) in named {
+                let id = self.intern_ns(ns);
+                class_ids.push((ns, id));
+            }
+            let (_, other) = self.probe();
+            class_ids.push((Some(other), UNKNOWN_NS));
+        }
         let mut sym_child = Vec::with_capacity(symbols.len());
         let mut sym_name = Vec::with_capacity(symbols.len());
-        for &(ns, local) in &symbols {
+        for (si, &(ns, local)) in symbols.iter().enumerate() {
+            sym_name.push(self.intern_name(ns, local));
+            if si >= element_symbols {
+                sym_child.push(NONE);
+                continue;
+            }
             let keys = decls[&(ns, local)].clone();
             let plans: Vec<u32> = keys.iter().map(|&k| self.child_plan(k)).collect();
             let first = plans[0];
@@ -701,14 +1146,16 @@ impl<'a> Builder<'a> {
                 return Err("one name, declarations that differ".into());
             }
             sym_child.push(first);
-            sym_name.push(self.intern_name(ns, local));
         }
 
         let initial = ContentValidatorState::from_compiled(model);
         let mut keys: HashMap<String, u32> = HashMap::new();
         keys.insert(state_key(&initial)?, 0);
         let mut frontiers = vec![initial];
-        let mut rows: Vec<Vec<(usize, u32)>> = Vec::new();
+        // Per state: (symbol, next state or NONE, child or NONE), and the
+        // wildcard entries (namespace id, next, process).
+        let mut rows: Vec<Vec<(usize, u32, u32)>> = Vec::new();
+        let mut wild_rows: Vec<Vec<Wild>> = Vec::new();
         let mut accept = Vec::new();
         let mut i = 0;
         while i < frontiers.len() {
@@ -719,43 +1166,107 @@ impl<'a> Builder<'a> {
             let mut row = Vec::new();
             for (si, &(ns, local)) in symbols.iter().enumerate() {
                 let mut next = frontiers[i].clone();
-                match next.try_advance_element(local, ns, ct.target_namespace, self.version, subst)
-                {
+                match next.try_advance_element(local, ns, tns, self.version, subst) {
                     Ok(Some(info)) => {
-                        if info.process_contents.is_some() {
-                            return Err("a wildcard match".into());
-                        }
-                        let decl = set.governing_element_declaration(local, ns, Some(info), false);
-                        if decl.is_none_or(|d| !decls[&(ns, local)].contains(&d)) {
-                            return Err("a match the alphabet does not explain".into());
-                        }
-                        let key = state_key(&next)?;
-                        let id = match keys.get(&key) {
-                            Some(&id) => id,
+                        let child = match info.process_contents {
                             None => {
-                                let id = frontiers.len() as u32;
-                                keys.insert(key, id);
-                                frontiers.push(next);
-                                id
+                                let decl =
+                                    set.governing_element_declaration(local, ns, Some(info), false);
+                                if si >= element_symbols
+                                    || decl.is_none_or(|d| !decls[&(ns, local)].contains(&d))
+                                {
+                                    return Err("a match the alphabet does not explain".into());
+                                }
+                                sym_child[si]
                             }
+                            Some(pc) => self.wildcard_child(ck, ns, local, info, pc),
                         };
-                        row.push((si, id));
+                        let id = Self::frontier(&mut keys, &mut frontiers, next)?;
+                        row.push((si, id, child));
                     }
-                    Ok(None) => {}
+                    Ok(None) => row.push((si, NONE, NONE)),
                     Err(e) => return Err(format!("content-model limit: {e}")),
                 }
             }
+            // A child of any other name: by its namespace class.
+            let mut wild_row = Vec::new();
+            if wild {
+                let (probe, _) = self.probe();
+                for &(ns, id) in &class_ids {
+                    let mut next = frontiers[i].clone();
+                    match next.try_advance_element(probe, ns, tns, self.version, subst) {
+                        Ok(Some(info)) => {
+                            let Some(pc) = info.process_contents else {
+                                return Err("a match the alphabet does not explain".into());
+                            };
+                            // The child plans the interpreter gives a name
+                            // the entry takes (a global's comes from
+                            // `complete_globals`).
+                            match pc {
+                                ProcessContents::Skip => {
+                                    self.skip_child();
+                                }
+                                ProcessContents::Lax => {
+                                    self.lax_child();
+                                }
+                                ProcessContents::Strict => {}
+                            }
+                            let next = Self::frontier(&mut keys, &mut frontiers, next)?;
+                            wild_row.push(Wild {
+                                state: NONE,
+                                ns: id,
+                                next,
+                                process: process_of(pc),
+                            });
+                        }
+                        Ok(None) => wild_row.push(Wild {
+                            state: NONE,
+                            ns: id,
+                            next: NONE,
+                            process: PROCESS_NONE,
+                        }),
+                        Err(e) => return Err(format!("content-model limit: {e}")),
+                    }
+                }
+                if wild_row.iter().all(|w| w.process == PROCESS_NONE) {
+                    wild_row.clear();
+                }
+            }
+            // A name with no transition is refused: by the entry of its
+            // namespace when that takes no name, else by a transition of its
+            // own (a refusal), so that it never reaches the entry. The
+            // interpreter finds the entry of a namespace no class names under
+            // `UNKNOWN_NS`, the probe's (the last class).
+            row.retain(|&(si, _, child)| {
+                child != NONE
+                    || !wild_row.is_empty() && {
+                        let ns = symbols[si].0;
+                        let k = class_ids
+                            .iter()
+                            .position(|&(c, _)| c == ns)
+                            .unwrap_or(class_ids.len() - 1);
+                        wild_row.get(k).is_some_and(|w| w.process != PROCESS_NONE)
+                    }
+            });
             rows.push(row);
+            wild_rows.push(wild_row);
             i += 1;
         }
         let base = self.plan.states.len() as u32;
-        for (row, acc) in rows.into_iter().zip(accept) {
+        for (i, ((row, wild_row), acc)) in rows.into_iter().zip(wild_rows).zip(accept).enumerate() {
             let t_start = self.plan.transitions.len() as u32;
-            for (si, next) in row {
+            for (si, next, child) in row {
                 self.plan.transitions.push(Transition {
                     name: sym_name[si],
-                    next: base + next,
-                    child: sym_child[si],
+                    next: if child == NONE { NONE } else { base + next },
+                    child,
+                });
+            }
+            for w in wild_row {
+                self.plan.wilds.push(Wild {
+                    state: base + i as u32,
+                    next: if w.next == NONE { NONE } else { base + w.next },
+                    ..w
                 });
             }
             self.plan.states.push(StatePlan {
@@ -765,6 +1276,73 @@ impl<'a> Builder<'a> {
             });
         }
         Ok(base)
+    }
+
+    /// Whether DFA state `s` has wildcard entries.
+    fn has_wilds(&self, s: u32) -> bool {
+        let i = self.plan.wilds.partition_point(|w| w.state < s);
+        self.plan.wilds.get(i).is_some_and(|w| w.state == s)
+    }
+
+    /// The id of the DFA state `next`, added to the frontier when new.
+    fn frontier(
+        keys: &mut HashMap<String, u32>,
+        frontiers: &mut Vec<ContentValidatorState>,
+        next: ContentValidatorState,
+    ) -> Result<u32, String> {
+        let key = state_key(&next)?;
+        Ok(match keys.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = frontiers.len() as u32;
+                keys.insert(key, id);
+                frontiers.push(next);
+                id
+            }
+        })
+    }
+
+    /// The child plan of a child named (`ns`, `local`) that a wildcard of
+    /// the type `ck` took with `pc` (`NONE`: the runtime refuses it), as the
+    /// runtime decides it: `skip`, not assessed; otherwise its global
+    /// declaration (`governing_element_declaration`), checked in XSD 1.1
+    /// against a local declaration of its name (dynamic EDC), and without
+    /// one `xs:anyType` for `lax`, a refusal for `strict`.
+    fn wildcard_child(
+        &mut self,
+        ck: ComplexTypeKey,
+        ns: Option<NameId>,
+        local: NameId,
+        info: crate::validation::content::ElementMatchInfo,
+        pc: ProcessContents,
+    ) -> u32 {
+        let set = self.set;
+        if pc == ProcessContents::Skip {
+            return self.skip_child();
+        }
+        match set.governing_element_declaration(local, ns, Some(info), false) {
+            Some(decl) => {
+                #[cfg(not(feature = "xsd11"))]
+                let _ = ck;
+                #[cfg(feature = "xsd11")]
+                if self.version == XsdVersion::V1_1 {
+                    let outcome = crate::schema::edc::check_dynamic_edc(
+                        set,
+                        self.validator.subst_groups.as_ref(),
+                        ck,
+                        (ns, local),
+                        set.declared_element_type(decl),
+                        Some(decl),
+                    );
+                    if matches!(outcome, crate::schema::edc::EdcOutcome::Mismatch { .. }) {
+                        return NONE;
+                    }
+                }
+                self.child_plan(decl)
+            }
+            None if pc == ProcessContents::Lax => self.lax_child(),
+            None => NONE,
+        }
     }
 
     /// Whether two child plans are the same in everything the interpreter
@@ -1427,6 +2005,15 @@ impl<'a> Builder<'a> {
         let id = self.plan.alphabets.len() as u32 - 1;
         self.alphabet_memo.insert(key, id);
         id
+    }
+}
+
+/// The `PROCESS_*` of a wildcard's process contents.
+fn process_of(pc: ProcessContents) -> u8 {
+    match pc {
+        ProcessContents::Skip => PROCESS_SKIP,
+        ProcessContents::Lax => PROCESS_LAX,
+        ProcessContents::Strict => PROCESS_STRICT,
     }
 }
 
