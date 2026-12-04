@@ -664,7 +664,9 @@ Besides content models, attribute uses and simple types, the tables cover:
   `xs:nonNegativeInteger` and the like on their open side), with
   `totalDigits` and the bounds; decimals of any length where no range or
   digit facet applies; years of five to nine digits in `xs:dateTime`,
-  `xs:date`, `xs:gYearMonth` and `xs:gYear`.
+  `xs:date`, `xs:gYearMonth` and `xs:gYear`;
+- attributes declared without a type, which are `xs:anySimpleType`'s: any
+  value, and a `fixed` value as written.
 
 In this release the tables leave a document to the dynamic validator when it
 meets, among others: `xsi:type` or `xsi:nil` on an element a wildcard takes
@@ -676,8 +678,8 @@ groups, `xs:all`, `xs:ID` values in lists and unions, `xs:ID` references
 union members, union types with an `enumeration` of their own, a restriction
 of a complex type whose simple content is a list or a union, identity
 constraints other than an `xs:unique` over one attribute of the selected
-children (and such an `xs:unique` where a wildcard may take a child, or on an
-element of type `xs:anyType`), an attribute wildcard with `notQName`,
+children (and such an `xs:unique` where a wildcard may take a child, on an
+element of type `xs:anyType`, or over an attribute declared without a type), an attribute wildcard with `notQName`,
 abstract element declarations, in XSD 1.1 an element a wildcard takes whose
 name the type also declares locally (with no global declaration of it, or with
 `xsi:type`), and the XSD 1.1 assertions and type alternatives.

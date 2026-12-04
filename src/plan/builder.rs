@@ -91,6 +91,7 @@ pub fn build_roots(
         type_states: HashMap::new(),
         valued_attrs: BTreeSet::new(),
         literal_valued: BTreeSet::new(),
+        untyped_check: None,
         building: HashSet::new(),
         lax_globals: false,
         strict_wilds: Vec::new(),
@@ -198,6 +199,9 @@ struct Builder<'a> {
     /// (the string family and `xs:anyURI`): value equality is equality of
     /// normalized literals.
     literal_valued: BTreeSet<u32>,
+    /// The check of an attribute declared without a type (`xs:anySimpleType`
+    /// by Structures §3.2.2.1, which the runtime does not validate).
+    untyped_check: Option<u32>,
     /// Whether a `lax` element wildcard is in the plan: an element it takes
     /// without a declaration is `xs:anyType`'s, whose children a `lax`
     /// wildcard of every namespace takes, so every global element is one a
@@ -827,9 +831,13 @@ impl<'a> Builder<'a> {
                         }
                         let ch = self.plan.checks[u.check as usize];
                         // An `Any` check's value is its literal (never a
-                        // list's or a union's: see `CheckKind::Any`).
-                        let literal_is_value =
-                            ch.kind == CheckKind::Any || self.literal_valued.contains(&u.check);
+                        // list's or a union's: see `CheckKind::Any`). An
+                        // attribute without a type has no typed value, and
+                        // the runtime compares it with a typed field by
+                        // strings: it is left to the runtime.
+                        let literal_is_value = (ch.kind == CheckKind::Any
+                            || self.literal_valued.contains(&u.check))
+                            && Some(u.check) != self.untyped_check;
                         if !literal_is_value || self.valued_attrs.contains(&(ty, attr)) {
                             bad = Some(format!("{:?} {:?}", ch.kind, ch.ws));
                         }
@@ -1195,8 +1203,12 @@ impl<'a> Builder<'a> {
             }
             let name = self.intern_name(ns, local);
             let (check, tk) = match ty {
-                Some(tk @ TypeKey::Simple(_)) => (self.check(tk), tk),
-                _ => return Err("an attribute without a simple type"),
+                Some(tk @ TypeKey::Simple(_)) => (self.check(tk), Some(tk)),
+                // A declaration without a type has `xs:anySimpleType`
+                // (Structures §3.2.2.1); the runtime validates no value
+                // against it and compares a `fixed` value as written.
+                None => (self.untyped_check(), None),
+                Some(TypeKey::Complex(_)) => return Err("an attribute without a simple type"),
             };
             if let Some(v) = &value {
                 // An absent attribute with a value constraint is still there
@@ -1207,7 +1219,10 @@ impl<'a> Builder<'a> {
                 let c = self.plan.checks[check as usize];
                 if c.kind == CheckKind::Uncovered
                     || c.flags & CHECK_ID != 0
-                    || crate::validation::simple::validate_schema_literal(v, tk, set, None).is_err()
+                    || tk.is_some_and(|tk| {
+                        crate::validation::simple::validate_schema_literal(v, tk, set, None)
+                            .is_err()
+                    })
                 {
                     return Err("a value constraint the plan cannot count or check");
                 }
@@ -1700,6 +1715,17 @@ impl<'a> Builder<'a> {
         }
         self.check_memo.insert(tk, id);
         id
+    }
+
+    /// The check of an attribute declared without a type: every value, as
+    /// written (one check for all of them).
+    fn untyped_check(&mut self) -> u32 {
+        if let Some(c) = self.untyped_check {
+            return c;
+        }
+        let c = self.push_check(Self::simple_check(CheckKind::Any, NONE));
+        self.untyped_check = Some(c);
+        c
     }
 
     /// The value check of a complex type with simple content, as the

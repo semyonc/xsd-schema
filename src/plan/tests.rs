@@ -2618,3 +2618,74 @@ fn long_values_take_what_the_runtime_takes() {
         }
     }
 }
+
+/// Attributes declared without a type: `xs:anySimpleType` (Structures
+/// §3.2.2.1), whose every value is valid and whose `fixed` value the runtime
+/// compares as written: (body, the dynamic validator accepts, the plan answers
+/// `Valid`), under XSD 1.0 and 1.1.
+#[test]
+fn untyped_attributes_take_every_value() {
+    const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:attribute name="ga"/>
+  <xs:attributeGroup name="G"><xs:attribute name="g"/><xs:attribute name="gf" fixed="x y"/></xs:attributeGroup>
+  <xs:complexType name="C"><xs:simpleContent><xs:extension base="xs:int">
+    <xs:attribute name="u"/><xs:attribute name="ud" default=" d "/><xs:attributeGroup ref="G"/>
+  </xs:extension></xs:simpleContent></xs:complexType>
+  <xs:element name="r"><xs:complexType><xs:choice maxOccurs="3">
+    <xs:element name="c" type="C"/>
+    <xs:element name="w"><xs:complexType>
+      <xs:attribute name="u"/><xs:attribute name="uf" fixed="1"/><xs:attribute ref="ga"/>
+      <xs:attribute name="req" use="optional"/><xs:attributeGroup ref="G"/>
+    </xs:complexType></xs:element>
+    <xs:element name="k"><xs:complexType><xs:sequence>
+      <xs:element name="i" maxOccurs="unbounded"><xs:complexType><xs:attribute name="n"/></xs:complexType></xs:element>
+    </xs:sequence></xs:complexType>
+    <xs:unique name="u"><xs:selector xpath="i"/><xs:field xpath="@n"/></xs:unique></xs:element>
+  </xs:choice></xs:complexType></xs:element>
+</xs:schema>"#;
+    let cases: &[(&str, bool, bool)] = &[
+        (
+            r#"<w u="anything at all" ga="&#9;" g="" req="日本"/>"#,
+            true,
+            true,
+        ),
+        (r#"<w uf="1"/><w/>"#, true, true),
+        (r#"<w uf="01"/>"#, false, false),
+        (r#"<w uf=" 1"/>"#, false, false),
+        (r#"<w gf="x y"/>"#, true, true),
+        (r#"<w gf="x  y"/>"#, false, false),
+        (r#"<w x="1"/>"#, false, false),
+        (r#"<c u="a&#10;b" g="1">5</c><c>6</c>"#, true, true),
+        (r#"<c u="a">five</c>"#, false, false),
+        (r#"<k><i n="1"/><i n="2"/></k>"#, true, false),
+        (r#"<k><i n="1"/><i n="1"/></k>"#, false, false),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(SCHEMA) } else { load(SCHEMA) };
+        let (plan, report) = build(&set);
+        assert!(
+            !report
+                .uncovered
+                .iter()
+                .any(|u| u.contains("an attribute without a simple type")),
+            "v11 {v11}: {:?}",
+            report.uncovered
+        );
+        assert!(
+            report.uncovered.iter().any(|u| u.contains("unique")),
+            "v11 {v11}: the unique over an untyped attribute is reported: {:?}",
+            report.uncovered
+        );
+        for &(body, dynamic, valid) in cases {
+            let doc = format!("<r>{body}</r>");
+            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            let (shipped, _) = verdicts(&set, &plan, &doc);
+            assert_eq!(
+                (dynamic_valid(&validator, doc.as_bytes()), shipped),
+                (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, &doc)
+            );
+        }
+    }
+}

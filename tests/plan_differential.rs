@@ -159,6 +159,15 @@ fn main() {
             .unwrap_or(1500);
         failed |= values::run_unions(count);
     }
+    if args.iter().any(|a| a == "--untyped") {
+        let count = args
+            .iter()
+            .position(|a| a == "--count")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1500);
+        failed |= values::run_untyped(count);
+    }
     let workspace = args
         .iter()
         .position(|a| a == "--workspace")
@@ -3617,6 +3626,166 @@ mod values {
             }
             println!(
                 "union values, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
+                if v11 { "1.1" } else { "1.0" },
+                t.elapsed().as_secs_f64()
+            );
+            failed |= unsound > 0;
+        }
+        failed
+    }
+
+    /// A schema for `--untyped`: attributes declared without a type
+    /// (`xs:anySimpleType`, Structures §3.2.2.1) in every position: a
+    /// type's own, an attribute group's, a global one referenced, on simple
+    /// content (an extension and a restriction of it), with `fixed` and
+    /// `default` values; beside them an attribute of the same name with a
+    /// type, and now and then an `xs:unique` over that name. The simple
+    /// content's type and the value pool come from one family of `--values`.
+    fn untyped_schema(r: &mut Rng, constraints: bool) -> (String, Vec<String>) {
+        let f = &FAMILIES[r.below(FAMILIES.len())];
+        let base = *r.pick(f.bases);
+        let mut pool: Vec<String> = f.values.iter().map(|v| v.to_string()).collect();
+        pool.extend(STRINGS.iter().map(|v| v.to_string()));
+        let vc = |kind: &str, r: &mut Rng| {
+            if !constraints || !r.chance(50) {
+                String::new()
+            } else {
+                format!(" {kind}=\"{}\"", esc(r.pick(&pool)))
+            }
+        };
+        let (gf, uf, ud, wf, wd) = (
+            vc("fixed", r),
+            vc("fixed", r),
+            vc("default", r),
+            vc("fixed", r),
+            vc("default", r),
+        );
+        let unique = if r.chance(40) {
+            "<xs:unique name=\"k\"><xs:selector xpath=\"./*\"/><xs:field xpath=\"@u\"/></xs:unique>"
+        } else {
+            ""
+        };
+        let xsd = format!(
+            "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">\
+             <xs:attribute name=\"ga\"/>\
+             <xs:attributeGroup name=\"G\"><xs:attribute name=\"g\"/><xs:attribute name=\"gf\"{gf}/></xs:attributeGroup>\
+             <xs:complexType name=\"C\"><xs:simpleContent><xs:extension base=\"{base}\">\
+             <xs:attribute name=\"u\"/><xs:attribute name=\"uf\"{uf}/><xs:attribute name=\"ud\"{ud}/>\
+             <xs:attributeGroup ref=\"G\"/></xs:extension></xs:simpleContent></xs:complexType>\
+             <xs:complexType name=\"R\"><xs:simpleContent><xs:restriction base=\"C\"/></xs:simpleContent></xs:complexType>\
+             <xs:element name=\"r\"><xs:complexType><xs:choice maxOccurs=\"3\">\
+             <xs:element name=\"c\" type=\"C\"/>\
+             <xs:element name=\"s\" type=\"R\"/>\
+             <xs:element name=\"w\"><xs:complexType><xs:attribute name=\"u\"/>\
+             <xs:attribute name=\"uf\"{wf}/><xs:attribute name=\"ud\"{wd}/><xs:attribute ref=\"ga\"/>\
+             <xs:attributeGroup ref=\"G\"/></xs:complexType></xs:element>\
+             <xs:element name=\"t\"><xs:complexType><xs:attribute name=\"u\" type=\"{base}\"/></xs:complexType></xs:element>\
+             </xs:choice></xs:complexType>{unique}</xs:element></xs:schema>"
+        );
+        (xsd, pool)
+    }
+
+    /// The documents for one value `v` (and another, `o`) of `--untyped`.
+    fn untyped_documents(v: &str, o: &str) -> Vec<String> {
+        let e = esc(v);
+        let oe = esc(o);
+        let raw: String = v
+            .chars()
+            .map(|c| match c {
+                '&' => "&amp;".to_string(),
+                '<' => "&lt;".to_string(),
+                c => c.to_string(),
+            })
+            .collect();
+        let attr_raw = raw.replace('"', "&quot;");
+        vec![
+            format!("<r><w u=\"{e}\"/></r>"),
+            format!("<r><w u=\"{attr_raw}\"/></r>"),
+            format!("<r><w uf=\"{e}\"/></r>"),
+            format!("<r><w ud=\"{e}\" g=\"{e}\" gf=\"{e}\" ga=\"{e}\"/></r>"),
+            "<r><w/></r>".to_string(),
+            format!("<r><c u=\"{e}\">{raw}</c></r>"),
+            format!("<r><c uf=\"{e}\" gf=\"{e}\">{oe}</c></r>"),
+            format!("<r><c>{raw}</c></r>"),
+            format!("<r><s u=\"{e}\" uf=\"{e}\" ud=\"{oe}\">{raw}</s></r>"),
+            format!("<r><w u=\"{e}\"/><w u=\"{e}\"/></r>"),
+            format!("<r><w u=\"{e}\"/><w u=\"{oe}\"/></r>"),
+            format!("<r><w u=\"{e}\"/><t u=\"{e}\"/></r>"),
+            format!("<r><w u=\"{e}\"/><t u=\"{oe}\"/><c u=\"{e}\">{oe}</c></r>"),
+            format!("<r><w u=\"{e}\" x=\"1\"/></r>"),
+        ]
+    }
+
+    /// `--untyped`: attributes declared without a type, as [`run`] does for
+    /// atomic values.
+    pub fn run_untyped(count: usize) -> bool {
+        let mut failed = false;
+        for (v11, seed) in [
+            (false, 0x9E37_79B9_7F4A_7C15u64),
+            (true, 0x9E37_79B9_7F4A_7C51),
+        ] {
+            let t = Instant::now();
+            let mut r = Rng(seed);
+            let (mut schemas, mut refused, mut docs, mut dynamic_valid) = (0usize, 0, 0, 0);
+            let (mut shipped_valid, mut delegating_valid, mut unsound) = (0usize, 0, 0);
+            while schemas < count {
+                let saved = r.0;
+                let (mut xsd, mut pool) = untyped_schema(&mut r, true);
+                let mut set = load(&xsd, v11);
+                if set.is_none() {
+                    refused += 1;
+                    r.0 = saved;
+                    (xsd, pool) = untyped_schema(&mut r, false);
+                    set = load(&xsd, v11);
+                }
+                let Some(set) = set else {
+                    refused += 1;
+                    continue;
+                };
+                schemas += 1;
+                let (data, _) = build_plan(&set);
+                let validator =
+                    SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
+                let mut scratch = plan::Scratch::new();
+                let mut vals: Vec<String> = Vec::new();
+                for _ in 0..20 {
+                    let v = r.pick(&pool).to_string();
+                    let v = match r.below(6) {
+                        0 => format!(" {v} "),
+                        1 => format!("\t{v}\n"),
+                        _ => v,
+                    };
+                    vals.push(v);
+                }
+                vals.push(String::new());
+                vals.sort();
+                vals.dedup();
+                for v in &vals {
+                    let other = r.pick(&pool).to_string();
+                    for d in untyped_documents(v, &other) {
+                        docs += 1;
+                        let bytes = d.as_bytes();
+                        let dynamic = plan::dynamic_valid(&validator, bytes);
+                        let shipped = plan::check(data.as_ref(), bytes, &mut scratch);
+                        let mut tier = plan::Delegating::new(&set, &data);
+                        let delegating =
+                            plan::check_with(data.as_ref(), bytes, &mut scratch, &mut tier);
+                        dynamic_valid += usize::from(dynamic);
+                        shipped_valid += usize::from(shipped == Verdict::Valid);
+                        delegating_valid += usize::from(delegating == Verdict::Valid);
+                        for (run, verdict) in [("shipped", shipped), ("delegating", delegating)] {
+                            if verdict == Verdict::Valid && !dynamic {
+                                unsound += 1;
+                                if unsound <= 25 {
+                                    println!("  UNSOUND [{run}] {d:?}\n    schema: {xsd}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "untyped attributes, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
                 if v11 { "1.1" } else { "1.0" },
                 t.elapsed().as_secs_f64()
             );
