@@ -388,6 +388,12 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     pub(crate) schema_set: &'a SchemaSet,
     /// Pre-built substitution group map (borrowed from SchemaValidator)
     pub(crate) subst_groups: &'a Option<SubstitutionGroupMap>,
+    /// XSD 1.1: the local bindings of complex types' content models, as the
+    /// run needs them ([`Self::local_bindings`]).
+    #[cfg(feature = "xsd11")]
+    local_bindings: std::cell::RefCell<
+        std::collections::HashMap<ComplexTypeKey, std::rc::Rc<crate::schema::edc::LocalBindings>>,
+    >,
     /// Validation flags controlling behaviour (copied from SchemaValidator)
     pub(crate) flags: ValidationFlags,
     /// Sink for errors and warnings
@@ -1129,6 +1135,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         ValidationRuntime {
             schema_set,
             subst_groups,
+            #[cfg(feature = "xsd11")]
+            local_bindings: std::cell::RefCell::new(std::collections::HashMap::new()),
             content_models,
             flags,
             sink,
@@ -1899,10 +1907,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             Some(TypeKey::Complex(ct_key)) => ct_key,
             _ => return None,
         };
-        match crate::schema::edc::check_dynamic_edc(
+        let bindings = self.local_bindings(parent_ct);
+        match crate::schema::edc::check_dynamic_edc_in(
             self.schema_set,
-            self.subst_groups.as_ref(),
-            parent_ct,
+            &bindings,
             (namespace, local_name),
             governing_type,
             governing_decl,
@@ -2444,10 +2452,35 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         ev_state.process_contents = process_contents;
         ev_state.is_nil = is_nil;
 
+        // XSD 1.1: an element a lax or strict wildcard takes without a
+        // governing element declaration has a governing type all the same
+        // when the parent's type declares its name locally: Structures
+        // §3.3.4.6, the ·governing type definition· is "6 An
+        // ·instance-specified type definition· which ·overrides· the
+        // ·locally declared type·. 7 The ·locally declared type·." — and with
+        // one the element is ·strictly assessed· (Schema-Validity Assessment
+        // (Element) clause 1). The locally declared type is that of an element
+        // declaration of the same name "·contained· by CTD's content model,
+        // whether ·directly·, ·indirectly·, or ·implicitly·", else the base
+        // type's (§3.4.4.1); `xs:anyType` has none. XSD 1.0 has no such type:
+        // the element stays laxly assessed (lax) or undeclared (strict).
+        #[cfg(feature = "xsd11")]
+        let locally_declared = if governing.matched_type.is_none()
+            && governing.matched_via_wildcard
+            && process_contents != ContentProcessing::Skip
+        {
+            self.locally_declared_type(local_name, namespace)
+        } else {
+            None
+        };
+        #[cfg(feature = "xsd11")]
+        let matched_type = governing.matched_type.or(locally_declared);
+        #[cfg(not(feature = "xsd11"))]
+        let matched_type = governing.matched_type;
         let mut wildcard_xsi_type_errors = Vec::new();
         self.apply_wildcard_child_type(
             &mut ev_state,
-            governing.matched_type,
+            matched_type,
             xsi_type,
             process_contents,
             ns_context,
@@ -2457,6 +2490,24 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         ev_state.strictly_assessed = (ev_state.element_decl.is_some()
             || ev_state.schema_type.is_some())
             && ev_state.process_contents != ContentProcessing::Skip;
+        // Strictly assessed against its locally declared type (or the type
+        // an `xsi:type` gives instead): Element Locally Valid (Type) clause 2,
+        // "If T is a complex type definition, then T.{abstract} = false."
+        #[cfg(feature = "xsd11")]
+        let abstract_local = match (locally_declared, ev_state.schema_type) {
+            (Some(_), Some(TypeKey::Complex(k))) => self
+                .schema_set
+                .arenas
+                .complex_types
+                .get(k)
+                .filter(|ct| ct.is_abstract)
+                .map(|ct| (ct.name, ct.target_namespace)),
+            _ => None,
+        };
+        #[cfg(feature = "xsd11")]
+        if abstract_local.is_some() {
+            ev_state.validity = SchemaValidity::Invalid;
+        }
         // Laxly assessed (no governing declaration or type, Schema-Validity
         // Assessment (Element) §3.3.4.6 clause 3): §3.3.5.1 `[validity]` "2
         // otherwise notKnown", whatever its attributes and children — an
@@ -2504,6 +2555,18 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         }
         // Emit deferred xsi:type errors now that the child is on the stack
         self.emit_deferred_xsi_type_errors(wildcard_xsi_type_errors);
+        #[cfg(feature = "xsd11")]
+        if let Some((ct_name, ct_ns)) = abstract_local {
+            let type_name =
+                crate::schema::derivation::format_type_name(self.schema_set, ct_name, ct_ns);
+            self.report_error(
+                "cvc-type.2",
+                format!(
+                    "Type '{}' is abstract and cannot be used to validate an element",
+                    type_name
+                ),
+            );
+        }
         if needs_undeclared_error {
             let elem_name = self.schema_set.name_table.resolve(local_name);
             self.report_error(
@@ -2522,6 +2585,54 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             content_type,
             type_source,
         }
+    }
+
+    /// The ·locally declared type· (Structures §3.4.4.1) of an element named
+    /// (`namespace`, `local_name`) within the governing type of the element
+    /// on top of the stack (its parent): the type of an element declaration
+    /// of that name its content model contains, directly, through model
+    /// groups or as a substitution group's member, else in a base type's;
+    /// `None` in XSD 1.0, for `xs:anyType`, a simple type, or no such
+    /// declaration.
+    #[cfg(feature = "xsd11")]
+    fn locally_declared_type(
+        &self,
+        local_name: NameId,
+        namespace: Option<NameId>,
+    ) -> Option<TypeKey> {
+        if !self.schema_set.is_xsd11() {
+            return None;
+        }
+        let parent_ct = match self.validation_stack.last().and_then(|p| p.schema_type) {
+            Some(TypeKey::Complex(ct)) if ct != self.schema_set.any_type_key() => ct,
+            _ => return None,
+        };
+        let bindings = self.local_bindings(parent_ct);
+        match bindings.get(&(namespace, local_name)) {
+            Some(crate::schema::edc::DefaultBinding::Element { resolved_type, .. }) => {
+                *resolved_type
+            }
+            _ => None,
+        }
+    }
+
+    /// The local bindings of the content model of `ct` (and its base
+    /// types), collected once per run and type: both the locally declared
+    /// type and the dynamic EDC read them for every element a wildcard takes.
+    #[cfg(feature = "xsd11")]
+    fn local_bindings(&self, ct: ComplexTypeKey) -> std::rc::Rc<crate::schema::edc::LocalBindings> {
+        if let Some(b) = self.local_bindings.borrow().get(&ct) {
+            return std::rc::Rc::clone(b);
+        }
+        let b = std::rc::Rc::new(crate::schema::edc::collect_local_bindings(
+            self.schema_set,
+            self.subst_groups.as_ref(),
+            ct,
+        ));
+        self.local_bindings
+            .borrow_mut()
+            .insert(ct, std::rc::Rc::clone(&b));
+        b
     }
 
     /// Element-start step 4a (i): the governing type of a wildcard-matched

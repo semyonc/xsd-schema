@@ -192,6 +192,32 @@ corpora give the same results.
 
 ### Fixed
 
+- Under XSD 1.1 (with the `xsd11` feature), an element that a `lax` or
+  `strict` wildcard takes and that has no global declaration, while the
+  wildcard's complex type declares an element of its expanded name, is
+  assessed against that declaration's type. In
+  `<xs:sequence><xs:element name="a" type="xs:int"/><xs:any
+  processContents="lax" maxOccurs="unbounded"/></xs:sequence>`, the content
+  `<a>1</a><a>x</a>` was valid and is now invalid, and under a `strict`
+  wildcard `<a>1</a><a>2</a>` was refused as undeclared and is now valid.
+  Structures 1.1 §3.3.4.6 gives such an element a governing type: "6 An
+  ·instance-specified type definition· which ·overrides· the ·locally
+  declared type·. 7 The ·locally declared type·.", the type of an element
+  declaration of that name "·contained· by CTD's content model, whether
+  ·directly·, ·indirectly·, or ·implicitly·", else the base type's
+  (§3.4.4.1); with one the element is strictly assessed, and an abstract
+  type cannot validate it (`cvc-type.2`). XSD 1.0, which has no locally
+  declared type, is unchanged, and so are `skip` wildcards and names with a
+  global declaration. Every earlier release has the defect.
+- Under XSD 1.1, the dynamic check of Element Declarations Consistent
+  (Structures §3.4.4.2 clause 5) took a local element declaration to be in
+  the schema's target namespace whatever its `form`: with
+  `elementFormDefault="unqualified"`, an element `t:a` that a wildcard takes
+  was compared with the type of a local, unqualified `a` and refused with
+  `cvc-complex-type.5`. A local declaration is in the target namespace only
+  when it is qualified; the check now compares the element with the
+  declarations of its own expanded name. Every earlier release has the
+  defect.
 - Without the `xsd11` feature, a pattern facet accepted a value when one
   branch of a `|` outside parentheses matched its start or its end, and read
   `^` and `$` as anchors: `\d{5}|\d{5}-\d{4}` accepted `12345-67`, `123456`

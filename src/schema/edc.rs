@@ -56,6 +56,10 @@ pub enum EdcOutcome {
     Mismatch { reason: String },
 }
 
+/// The local bindings of a complex type's content model, by expanded name
+/// ([`collect_local_bindings`]).
+pub type LocalBindings = HashMap<(Option<NameId>, NameId), DefaultBinding>;
+
 /// Dynamic EDC check for a wildcard-matched element.
 pub fn check_dynamic_edc(
     schema_set: &SchemaSet,
@@ -66,6 +70,18 @@ pub fn check_dynamic_edc(
     governing_decl: Option<ElementKey>,
 ) -> EdcOutcome {
     let bindings = collect_local_bindings(schema_set, subst_groups, parent_ct);
+    check_dynamic_edc_in(schema_set, &bindings, qname, governing_type, governing_decl)
+}
+
+/// [`check_dynamic_edc`] over the parent type's local bindings, already
+/// collected.
+pub fn check_dynamic_edc_in(
+    schema_set: &SchemaSet,
+    bindings: &LocalBindings,
+    qname: (Option<NameId>, NameId),
+    governing_type: Option<TypeKey>,
+    governing_decl: Option<ElementKey>,
+) -> EdcOutcome {
     let Some(local) = bindings.get(&qname).copied() else {
         return EdcOutcome::NoLocalBinding;
     };
@@ -168,10 +184,15 @@ fn walk_particle(
                 let _ = idx; // ref slot is None in local_keys; ignore
                 (ref_qn.namespace, ref_qn.local_name, key, ty)
             } else if let Some(name) = elem.name {
-                let ns = elem.target_namespace.or(target_ns);
                 let idx = *flat_idx;
                 *flat_idx += 1;
                 let key = local_keys.get(idx).copied().flatten();
+                // The declaration's own {target namespace}: a local
+                // declaration is in the schema's target namespace only when
+                // it is qualified (`form`, `elementFormDefault`).
+                let ns = key.map_or(elem.target_namespace.or(target_ns), |k| {
+                    schema_set.arenas.elements[k].target_namespace
+                });
                 let ty = local_types
                     .get(idx)
                     .copied()
