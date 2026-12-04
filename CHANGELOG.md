@@ -236,6 +236,38 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- `block="restriction"` (also `#all`, and through `blockDefault`) did not
+  block an `xsi:type` naming a list or union type, a restriction of a list
+  or union type, or a member of a union: for an element of a list type `I`
+  with `block="restriction"`, `<i xsi:type="I2">1 2</i>` with `I2` a
+  restriction of `I` was valid, and so was `<u xsi:type="xs:int">1</u>` for
+  an element of a union type. The same held in substitution groups (a
+  member of type `xs:int` for a head of a union type with
+  `final="restriction"` was accepted). Structures §3.16.6.3, Type Derivation
+  OK (Simple): of the blocking keywords "only restriction is actually
+  relevant", and with restriction in the set no simple type is validly
+  derived from another (clause 2.1 governs every alternative of clause 2.2,
+  a union's membership included). Such `xsi:type`s are now refused with
+  `cvc-elt.4.3` and such substitution groups with `e-props-correct.4`;
+  `list`, `union` and `extension` in a blocking set no longer stop a simple
+  type's derivation. The same holds for a complex type with simple content
+  toward `xs:anyType` (its simple base must be derived given the same set,
+  §3.4.6.5 clause 2.3.2.2): `xsi:type` naming one on an element declared
+  without a type and with `block="restriction"` was valid. And the
+  membership clause's "{facets} … is empty" (clause 2.2.4.3) now reads a
+  union restriction's {facets} with those it inherits: `xsi:type="xs:int"`
+  on an element whose type restricts a patterned union without adding a
+  facet of its own was valid. Every earlier release has the defect.
+- A member of a member of a substitution group was kept out of the head's
+  place by the head's `final`: with a head `h` of type `TB` and
+  `final="extension"`, `m1` of type `TB` in `h`'s group and `m2` of type `TE`
+  (an extension of `TB`) in `m1`'s, `<m2/>` was refused where `h` is
+  expected. A head's {substitution group exclusions} limit its direct
+  members (Structures §3.3.6.1 e-props-correct.4); Substitution Group OK
+  (Transitive) (§3.3.6.3 clause 2.3) is decided by the head's {disallowed
+  substitutions} and the types' {prohibited substitutions} only. Such
+  members are now accepted, in the validator and in the tables. Every
+  earlier release has the defect.
 - The literals of an `xs:enumeration` on a type derived from `xs:QName` were
   not checked when the schema was compiled, except for the empty literal: a
   schema with `<xs:enumeration value="1abc"/>`, `"a:b:c"`, `":b"` or `"zz:b"`

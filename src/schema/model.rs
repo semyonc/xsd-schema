@@ -856,17 +856,18 @@ impl SchemaSet {
         // Everything derives from anyType. With no method exclusions we can
         // short-circuit, but with a non-empty exclusion mask we must walk the
         // chain to verify no step uses a blocked method (§3.4.6.5 / §3.16.6).
-        // For Simple→AnyType the chain *always* terminates with the
-        // anySimpleType→anyType restriction step, so an exclusion containing
-        // RESTRICTION (or matching the simple's variety method) blocks it
+        // A simple type is validly derived from anyType unless restriction is
+        // excluded: §3.16.6.3 clause 2.1, "restriction is not in S" (of the
+        // blocking keywords "only restriction is actually relevant"), blocks
+        // every derivation of a simple type, whatever its variety
         // (cvc-elt.4.3 with `block="restriction"` / `block="#all"` and
         // declared anyType: elemT026/27/28/29, elemT054/55/56/57).
         if self.is_any_type(base) {
             if exclude_methods.is_empty() {
                 return true;
             }
-            if let TypeKey::Simple(d) = derived {
-                return self.is_simple_chain_to_any_type_ok(d, exclude_methods);
+            if let TypeKey::Simple(_) = derived {
+                return !exclude_methods.contains(DerivationSet::RESTRICTION);
             }
             // Complex→AnyType falls through to is_complex_type_derived_from below.
         }
@@ -894,43 +895,6 @@ impl SchemaSet {
         }
     }
 
-    /// Whether the simple→anyType derivation chain rooted at `derived` avoids
-    /// every method in `exclude_methods`. Used by `is_type_derived_from` when
-    /// `base = anyType` and `exclude_methods` is non-empty (§3.16.6 + the
-    /// implicit anySimpleType→anyType restriction step).
-    fn is_simple_chain_to_any_type_ok(
-        &self,
-        derived: SimpleTypeKey,
-        exclude_methods: DerivationSet,
-    ) -> bool {
-        use crate::parser::frames::SimpleTypeVariety;
-
-        let mut current = derived;
-        let mut visited = std::collections::HashSet::new();
-
-        while visited.insert(current) {
-            if let Some(type_def) = self.arenas.simple_types.get(current) {
-                let method_flag = match type_def.variety {
-                    SimpleTypeVariety::Atomic => DerivationSet::RESTRICTION,
-                    SimpleTypeVariety::List => DerivationSet::LIST,
-                    SimpleTypeVariety::Union => DerivationSet::UNION,
-                };
-                if exclude_methods.contains(method_flag) {
-                    return false;
-                }
-                if let Some(TypeKey::Simple(simple_base)) = type_def.resolved_base_type {
-                    current = simple_base;
-                    continue;
-                }
-            }
-            // Fell off the user-defined simple chain — the next step is the
-            // anySimpleType→anyType restriction in the built-in hierarchy.
-            return !exclude_methods.contains(DerivationSet::RESTRICTION);
-        }
-        // Cycle detected (shouldn't happen for resolved schemas).
-        false
-    }
-
     /// Check if simple type `derived` is derived from simple type `base` with method filtering.
     ///
     /// Implements XSD spec §3.16.6.3 "Type Derivation OK (Simple)":
@@ -951,6 +915,17 @@ impl SchemaSet {
             return true;
         }
 
+        // Clause 2.1: "restriction is not in S" — of the blocking keywords
+        // "only restriction is actually relevant", and every other clause is
+        // under clause 2: with restriction in S no simple type is validly
+        // derived from another, whatever its variety (a list or union type's
+        // step counts as restriction too) and through a union's membership
+        // (clause 2.2.4) as well. `list`, `union` and `extension` in S block
+        // nothing here.
+        if exclude_methods.contains(DerivationSet::RESTRICTION) {
+            return false;
+        }
+
         // Clause 2.2.1/2.2.2: Walk the base type chain
         let builtin = self.builtin_types();
 
@@ -962,8 +937,7 @@ impl SchemaSet {
         // restriction steps only (a list or union type does not, nor does
         // `xs:anySimpleType`).
         if builtin.is_detached_any_atomic_type(base) {
-            return !exclude_methods.contains(DerivationSet::RESTRICTION)
-                && self.is_atomic_simple_type(derived);
+            return self.is_atomic_simple_type(derived);
         }
 
         let mut current = derived;
@@ -972,18 +946,6 @@ impl SchemaSet {
         while visited.insert(current) {
             // Get type definition
             if let Some(type_def) = self.arenas.simple_types.get(current) {
-                // Determine derivation method based on variety
-                let method_flag = match type_def.variety {
-                    SimpleTypeVariety::Atomic => DerivationSet::RESTRICTION,
-                    SimpleTypeVariety::List => DerivationSet::LIST,
-                    SimpleTypeVariety::Union => DerivationSet::UNION,
-                };
-
-                // If this derivation method is excluded, stop traversal
-                if exclude_methods.contains(method_flag) {
-                    break;
-                }
-
                 // Check resolved base type
                 if let Some(TypeKey::Simple(simple_base)) = type_def.resolved_base_type {
                     if simple_base == base {
@@ -996,10 +958,6 @@ impl SchemaSet {
 
             // Fallback to built-in derivation
             if builtin.is_builtin(current) {
-                // For built-in types, derivation is always by restriction
-                if exclude_methods.contains(DerivationSet::RESTRICTION) {
-                    break;
-                }
                 if let Some(parent) = builtin.get_base_type(current) {
                     if parent == base {
                         return true;
@@ -1018,7 +976,13 @@ impl SchemaSet {
             return false;
         }
         if let Some(base_def) = self.arenas.simple_types.get(base) {
-            if base_def.variety == SimpleTypeVariety::Union && base_def.facets.is_empty() {
+            // Clause 2.2.4.3: "The {facets} property of B and of any
+            // intervening union datatypes is empty" — the {facets} property,
+            // which overlays the base type's (§3.16.2), not only the facets
+            // written on the type itself.
+            if base_def.variety == SimpleTypeVariety::Union
+                && self.effective_facets(base).is_empty()
+            {
                 for &member_type_key in &base_def.resolved_member_types {
                     if let TypeKey::Simple(member_key) = member_type_key {
                         if self.is_simple_type_derived_from(
@@ -1090,8 +1054,13 @@ impl SchemaSet {
 
                 // resolved_base_type is None (shorthand complex type) or
                 // Some(TypeKey::Simple(_)) (simpleContent). Both ultimately
-                // derive from xs:anyType — check if that is the target.
-                return base == self.any_type_key();
+                // derive from xs:anyType — check if that is the target. A
+                // simple base must itself be validly derived from it given the
+                // same set (§3.4.6.5 clause 2.3.2.2), which restriction blocks
+                // (§3.16.6.3 clause 2.1).
+                return base == self.any_type_key()
+                    && !(matches!(type_def.resolved_base_type, Some(TypeKey::Simple(_)))
+                        && exclude_methods.contains(DerivationSet::RESTRICTION));
             }
 
             break;
@@ -1851,12 +1820,25 @@ mod tests {
             DerivationSet::empty()
         ));
 
-        // With LIST excluded, xs:NMTOKENS should not derive from xs:anySimpleType
-        assert!(!set.is_type_derived_from(
+        // Structures §3.16.6.3 clause 2.1: of the blocking keywords "only
+        // restriction is actually relevant". `list` blocks nothing ...
+        assert!(set.is_type_derived_from(
             TypeKey::Simple(builtin.nmtokens),
             TypeKey::Simple(builtin.any_simple_type),
-            DerivationSet::LIST
+            DerivationSet::LIST | DerivationSet::UNION | DerivationSet::EXTENSION
         ));
+        // ... and `restriction` blocks a list type's derivation too, also
+        // from `xs:anyType`.
+        for base in [
+            TypeKey::Simple(builtin.any_simple_type),
+            TypeKey::Complex(set.any_type_key()),
+        ] {
+            assert!(!set.is_type_derived_from(
+                TypeKey::Simple(builtin.nmtokens),
+                base,
+                DerivationSet::RESTRICTION
+            ));
+        }
     }
 
     /// Clause 2.2.4: D is derived from union B if D is derived from a
