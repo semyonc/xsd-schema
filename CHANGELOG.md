@@ -144,6 +144,19 @@ with the same failures by name as 0.3.2, the XSD 1.1 suite 2,314 of 2,319
   exactly as before. `TypedBuilderHandler` asks, so a typed document is the
   same whether `build_typed_document_with` or the caller's own
   `drive_quick_xml_with` drives it.
+- `document::BufferDocumentBuilder::empty_text` (`xsd11`) adds a text node
+  whose value is the zero-length string. `text` never makes one (text that is
+  empty becomes no node, as content requires), so a host could not keep such
+  a node as an item of a sequence: a text node without a parent may be empty
+  (Data Model §6.7.1: "If the parent of a text node is not empty, the Text
+  Node must not contain the zero-length string as its content"), and a
+  language's constructors can make one. The host builds the
+  node under a holder element and hands it out with
+  `BufferDocNavigator::new_orphan`. It is one item to XPath, matched by
+  `text()`, with the zero-length string as its value; the serializer writes
+  nothing for it, a copy of it into content is no node, and a tree that holds
+  one gets the verdict of the tree without it. Documents read from XML, and
+  `text`, are unchanged.
 
 ### Changed
 

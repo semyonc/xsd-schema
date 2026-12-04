@@ -460,6 +460,62 @@ impl<'a> BufferDocumentBuilder<'a> {
         self.note_child_appended();
     }
 
+    /// Adds a text node whose value is the zero-length string.
+    ///
+    /// [`text`](Self::text) never makes such a node: text is collected until
+    /// the next structural event, and collected text that is empty becomes no
+    /// node, as the content of an element or a document requires (XDM §6.7.1:
+    /// "If the resulting Text Node is empty, it must never be placed among
+    /// the children of its parent, it is simply discarded"). A text node
+    /// without a parent may be empty ("If the parent of a text node is not
+    /// empty, the Text Node must not contain the zero-length string as its
+    /// content"), and a language's constructors can make one as an item of a
+    /// sequence. This method is for a host that keeps such an item: it builds
+    /// the node under a holder element of a document of its own and hands the
+    /// node out with
+    /// [`BufferDocNavigator::new_orphan`](super::BufferDocNavigator::new_orphan),
+    /// which hides the holder.
+    ///
+    /// Text collected before the call becomes a node of its own first, and
+    /// the new node is merged with no text before or after it. It is a text
+    /// node as any other to the navigator and to XPath: one item, matched by
+    /// `text()`, with the zero-length string as its string value and its
+    /// typed value. The serializer writes nothing for it, and a copy of it
+    /// into content ([`copy`](super::copy)) is no node, as for `text("")`.
+    ///
+    /// ```
+    /// use bumpalo::Bump;
+    /// use xsd_schema::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    /// use xsd_schema::namespace::NameTable;
+    /// use xsd_schema::navigator::{DomNavigator, DomNodeType};
+    ///
+    /// let (arena, names) = (Bump::new(), NameTable::new());
+    /// let mut builder =
+    ///     BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::fragment())?;
+    /// builder.start_element("holder", "", "", &[])?;
+    /// builder.end_of_attributes();
+    /// builder.empty_text()?;
+    /// builder.end_element()?;
+    /// let doc = builder.finalize()?;
+    ///
+    /// let mut holder = doc.create_navigator();
+    /// assert!(holder.move_to_first_child());
+    /// let mut text = holder.clone();
+    /// assert!(text.move_to_first_child());
+    /// // The node on its own, without the holder.
+    /// let mut text = BufferDocNavigator::new_orphan(&doc, text.current_ref());
+    /// assert_eq!(text.node_type(), DomNodeType::Text);
+    /// assert_eq!(text.value(), "");
+    /// assert!(!text.move_to_parent());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn empty_text(&mut self) -> Result<(), BufferDocumentError> {
+        self.flush_text()?;
+        self.note_child_appended();
+        self.add_content_node(NodeType::Text, "")?;
+        Ok(())
+    }
+
     /// Whether the open element has no content node yet, so that all its
     /// content so far is the text still pending (not yet a node).
     pub(crate) fn has_only_pending_text(&self) -> bool {
