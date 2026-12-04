@@ -672,22 +672,28 @@ Besides content models, attribute uses and simple types, the tables cover:
   `block`), validated against its own declaration;
 - in XSD 1.1, an element a `lax` or `strict` wildcard takes without a global
   declaration of its name while the type declares that name locally:
-  validated against the local declaration's type.
+  validated against the local declaration's type;
+- `xs:QName` values in elements and attributes, with `pattern` facets: the
+  lexical form, and its prefix bound where the value occurs.
 
 In this release the tables leave a document to the dynamic validator when it
 meets, among others: `xsi:type` or `xsi:nil` on an element a wildcard takes
 without a global declaration (and in skipped content), `xsi:type` on an
 element with a `default` or `fixed` value or inside an `xs:unique`, a
-`default` or `fixed` value on an element of mixed content, `xs:all`, `xs:ID` values in lists and unions, `xs:ID` references
-(`xs:IDREF`, `xs:IDREFS`) and `xs:QName` values, also as list items and
-union members, union types with an `enumeration` of their own, a restriction
-of a complex type whose simple content is a list or a union, identity
-constraints other than an `xs:unique` over one attribute of the selected
-children (and such an `xs:unique` where a wildcard may take a child, on an
-element of type `xs:anyType`, or over an attribute declared without a type), an attribute wildcard with `notQName`,
-abstract element declarations, in XSD 1.1 an element a wildcard takes whose
-name the type also declares locally with `xsi:type` on it, and the XSD 1.1
-assertions and type alternatives.
+`default` or `fixed` value on an element of mixed content, `xs:all`, `xs:ID`
+values in lists and unions, `xs:ID` references (`xs:IDREF`, `xs:IDREFS`),
+`xs:QName` values with a facet other than `pattern`, with a `default` or
+`fixed` value, in simple content, as list items or union members (and in an
+element's content when only that element declares the prefix), `xs:NOTATION`,
+union types with an `enumeration` of their own, a restriction of a complex
+type whose simple content is a list or a union, identity constraints other
+than an `xs:unique` over one attribute of the selected children (and such an
+`xs:unique` where a wildcard may take a child, on an element of type
+`xs:anyType`, or over an attribute declared without a type or of type
+`xs:QName`), an attribute wildcard with `notQName`, abstract element
+declarations, in XSD 1.1 an element a wildcard takes whose name the type also
+declares locally with `xsi:type` on it, and the XSD 1.1 assertions and type
+alternatives.
 Values the tables do not read also stay with the dynamic validator: decimals
 of more than 36 digits under a range or digit facet, years of ten digits or
 more, negative years and the year 0000 (which XSD 1.0 and 1.1 read

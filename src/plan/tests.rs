@@ -2795,3 +2795,108 @@ fn substitution_group_members_take_the_heads_place() {
         }
     }
 }
+
+/// `xs:QName` values (Datatypes §3.3.18): the lexical form, and the prefix
+/// bound in the namespaces in scope where the value occurs. Covered without
+/// facets other than `pattern`; enumerations, lists, unions, simple content
+/// and value constraints of QNames stay with the runtime: (body, the dynamic
+/// validator accepts, the plan answers `Valid`), XSD 1.0 and 1.1.
+#[test]
+fn qname_values_need_a_bound_prefix() {
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:a="urn:a">
+  <xs:simpleType name="P"><xs:restriction base="xs:QName"><xs:pattern value="a:.*|[^:]*"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="E"><xs:restriction base="xs:QName"><xs:enumeration value="a:x"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="L"><xs:list itemType="xs:QName"/></xs:simpleType>
+  <xs:simpleType name="U"><xs:union memberTypes="xs:QName xs:int"/></xs:simpleType>
+  <xs:complexType name="C"><xs:simpleContent><xs:extension base="xs:QName"/></xs:simpleContent></xs:complexType>
+  <xs:element name="r"><xs:complexType><xs:choice maxOccurs="unbounded">
+    <xs:element name="q" type="xs:QName"/>
+    <xs:element name="p" type="P"/>
+    <xs:element name="e" type="E"/>
+    <xs:element name="l" type="L"/>
+    <xs:element name="u" type="U"/>
+    <xs:element name="c" type="C"/>
+    <xs:element name="f" type="xs:QName" fixed="a:x"/>
+    <xs:element name="w"><xs:complexType><xs:attribute name="a" type="xs:QName"/></xs:complexType></xs:element>
+    <xs:element name="wd"><xs:complexType><xs:attribute name="d" type="xs:QName" default="a:x"/></xs:complexType></xs:element>
+  </xs:choice></xs:complexType></xs:element>
+</xs:schema>"#;
+    let cases: &[(&str, bool, bool)] = &[
+        ("<q>a:b</q><q> a:b&#10;</q><q>b</q>", true, true),
+        ("<q>z:b</q>", false, false),
+        ("<q>a:b:c</q>", false, false),
+        ("<q>:b</q>", false, false),
+        ("<q>a:</q>", false, false),
+        ("<q></q>", false, false),
+        ("<q>1a:b</q>", false, false),
+        (r#"<q xmlns:z="urn:z">z:b</q>"#, true, false),
+        ("<q>xml:lang</q>", true, false),
+        ("<p>a:b</p><p>c</p>", true, true),
+        (r#"<p xmlns:b="urn:b">b:c</p>"#, false, false),
+        ("<e>a:x</e>", true, false),
+        ("<l>a:b a:c</l>", true, false),
+        ("<u>a:b</u>", true, false),
+        ("<c>a:b</c>", true, false),
+        ("<f>a:x</f>", true, false),
+        (r#"<w a="a:b"/><w a=" b "/>"#, true, true),
+        (r#"<w a="z:b"/>"#, false, false),
+        (r#"<w xmlns:z="urn:z" a="z:b"/>"#, true, true),
+        (r#"<wd/>"#, true, false),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(xsd) } else { load(xsd) };
+        let (plan, _) = build(&set);
+        for &(body, dynamic, valid) in cases {
+            let doc = format!(r#"<r xmlns:a="urn:a">{body}</r>"#);
+            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            let (shipped, _) = verdicts(&set, &plan, &doc);
+            assert_eq!(
+                (dynamic_valid(&validator, doc.as_bytes()), shipped),
+                (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, &doc)
+            );
+        }
+    }
+}
+
+/// QName values the runtime reads otherwise than their collapsed form says
+/// (review of step 22): white space outside ASCII, which the runtime trims
+/// before it reads the prefix (U+1680 is also a name character, so it can
+/// begin a declared prefix); and a global QName attribute with a `fixed`
+/// value that an attribute wildcard takes, whose value is compared by
+/// expanded name. The tables answer `Unknown` for both.
+#[test]
+fn qname_values_the_runtime_reads_otherwise() {
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:a="urn:a">
+  <xs:attribute name="g" type="xs:QName" fixed="a:x"/>
+  <xs:attribute name="h" type="xs:QName"/>
+  <xs:element name="r"><xs:complexType><xs:choice maxOccurs="3">
+    <xs:element name="q" type="xs:QName"/>
+    <xs:element name="w"><xs:complexType><xs:attribute name="a" type="xs:QName"/></xs:complexType></xs:element>
+    <xs:element name="z"><xs:complexType><xs:anyAttribute processContents="lax"/></xs:complexType></xs:element>
+  </xs:choice></xs:complexType></xs:element>
+</xs:schema>"#;
+    // (root's declarations, body, the plan answers `Valid`).
+    let cases: &[(&str, &str, bool)] = &[
+        ("xmlns:\u{1680}z=\"urn:z\"", "<q>\u{1680}z:b</q>", false),
+        ("xmlns:\u{1680}z=\"urn:z\"", "<q>&#x1680;z:b</q>", false),
+        ("xmlns:\u{1680}=\"urn:z\"", "<q>\u{1680}:b</q>", false),
+        ("xmlns:a=\"urn:a\"", "<q>\u{1680}a:b</q>", false),
+        ("xmlns:\u{1680}z=\"urn:z\"", "<w a=\"\u{1680}z:b\"/>", false),
+        ("xmlns:a=\"urn:a\"", "<q>a:b</q><w a=\"a:b\"/>", true),
+        ("xmlns:a=\"urn:other\"", "<z g=\"a:x\"/>", false),
+        ("xmlns:a=\"urn:a\"", "<z g=\"a:x\"/>", false),
+        ("xmlns:a=\"urn:a\"", "<z h=\"a:x\"/>", true),
+        ("xmlns:a=\"urn:a\"", "<z h=\"y:x\"/>", false),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(xsd) } else { load(xsd) };
+        let (plan, _) = build(&set);
+        for &(decls, body, valid) in cases {
+            let doc = format!("<r {decls}>{body}</r>");
+            let (shipped, _) = verdicts(&set, &plan, &doc);
+            assert_eq!(shipped, valid, "v11 {v11}: {doc}: {}", why(&plan, &doc));
+        }
+    }
+}

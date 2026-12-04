@@ -308,6 +308,10 @@ pub enum Lex {
     HexBinary,
     /// `xs:base64Binary` (lengths in octets).
     Base64Binary,
+    /// `xs:QName`: `(NCName ':')? NCName`, its prefix bound in scope
+    /// ([`CHECK_QNAME`]). (Last, so that the other variants keep their
+    /// values.)
+    QName,
 }
 
 /// [`CheckPlan::flags`]: the value is an `xs:ID`, unique in the document.
@@ -322,6 +326,9 @@ pub const CHECK_XSD10: u8 = 4;
 pub const CHECK_TZ_REQUIRED: u8 = 8;
 /// [`CheckPlan::flags`]: a time zone is prohibited (`explicitTimezone`).
 pub const CHECK_TZ_PROHIBITED: u8 = 16;
+/// [`CheckPlan::flags`]: an `xs:QName` value, whose prefix must be bound in
+/// the namespaces in scope where it occurs (Datatypes §3.3.18).
+pub const CHECK_QNAME: u8 = 32;
 
 /// One value check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

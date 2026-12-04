@@ -163,6 +163,7 @@ fn lex(l: Lex) -> &'static str {
         Lex::DayTimeDuration => "Lex::DayTimeDuration",
         Lex::HexBinary => "Lex::HexBinary",
         Lex::Base64Binary => "Lex::Base64Binary",
+        Lex::QName => "Lex::QName",
     }
 }
 

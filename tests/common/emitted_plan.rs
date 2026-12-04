@@ -394,6 +394,7 @@ fn lex(w: &str) -> Result<Lex, String> {
             ("DayTimeDuration", DayTimeDuration),
             ("HexBinary", HexBinary),
             ("Base64Binary", Base64Binary),
+            ("QName", QName),
         ],
     )
 }

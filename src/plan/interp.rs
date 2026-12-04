@@ -1250,12 +1250,16 @@ fn run_check<T: ValueTier>(
             }
             CheckKind::Value => match check_value(plan, c, value, clean, &mut s.norm) {
                 Ok(v) => {
-                    if c.flags & CHECK_ID != 0 {
-                        // The ID's value is its collapsed literal; a hash
-                        // collision reads as a duplicate.
-                        let h = s.hasher.hash_one(v.as_bytes());
-                        if !s.ids.insert(h) {
-                            return Err(Value);
+                    if c.flags & (CHECK_ID | CHECK_QNAME) != 0 {
+                        if c.flags & CHECK_QNAME != 0 {
+                            qname_bound(v, &s.scope, &s.scope_bytes)?;
+                        } else {
+                            // The ID's value is its collapsed literal; a hash
+                            // collision reads as a duplicate.
+                            let h = s.hasher.hash_one(v.as_bytes());
+                            if !s.ids.insert(h) {
+                                return Err(Value);
+                            }
                         }
                     }
                 }
@@ -1265,12 +1269,18 @@ fn run_check<T: ValueTier>(
                 }
                 Err(_) => {
                     fallback(tier)?;
-                    if c.flags & CHECK_ID != 0 {
+                    if c.flags & (CHECK_ID | CHECK_QNAME) != 0 {
                         let v =
                             value.trim_matches(|ch: char| ch.is_ascii() && is_xml_space(ch as u8));
-                        let h = s.hasher.hash_one(v.as_bytes());
-                        if !s.ids.insert(h) {
-                            return Err(Value);
+                        if c.flags & CHECK_QNAME != 0 {
+                            // The delegating tier reads a QName without the
+                            // bindings in scope.
+                            qname_bound(v, &s.scope, &s.scope_bytes)?;
+                        } else {
+                            let h = s.hasher.hash_one(v.as_bytes());
+                            if !s.ids.insert(h) {
+                                return Err(Value);
+                            }
                         }
                     }
                     return Ok(());
@@ -1281,6 +1291,37 @@ fn run_check<T: ValueTier>(
             return Ok(());
         }
         c = plan.checks.get(c.next as usize).ok_or(Construct)?;
+    }
+}
+
+/// An `xs:QName` value's prefix is bound in the namespaces in scope
+/// (Datatypes §3.3.18: "The mapping from lexical space to value space for a
+/// particular QName ·literal· depends on the namespace bindings in scope
+/// where the literal occurs"; the runtime's `cvc-datatype-valid.1.2.1`). An
+/// unprefixed one needs no binding. `xml` is not looked up: `Unknown`. For
+/// an element's character content the scope no longer holds the element's
+/// own declarations: a prefix only they bind answers `Unknown` too. A value
+/// with white space outside ASCII answers `Unknown`: the runtime trims
+/// Unicode white space before it reads the prefix (U+1680 is also a name
+/// character), so it may read another prefix than the collapsed value has.
+#[cold]
+#[inline(never)]
+fn qname_bound(v: &str, scope: &[(u32, u32, u32)], bytes: &[u8]) -> Step {
+    if v.chars().any(|c| !c.is_ascii() && c.is_whitespace()) {
+        return Err(UnknownReason::Value);
+    }
+    let Some((prefix, _)) = v.split_once(':') else {
+        return Ok(());
+    };
+    let prefix = prefix.as_bytes();
+    if prefix != b"xml"
+        && scope
+            .iter()
+            .any(|&(a, b, _)| bytes.get(a as usize..b as usize) == Some(prefix))
+    {
+        Ok(())
+    } else {
+        Err(UnknownReason::Value)
     }
 }
 

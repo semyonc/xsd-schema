@@ -440,7 +440,7 @@ impl<'a> Builder<'a> {
                     .plan
                     .checks
                     .get(tp.check as usize)
-                    .is_some_and(|c| c.flags & CHECK_ID == 0);
+                    .is_some_and(|c| c.flags & (CHECK_ID | CHECK_QNAME) == 0);
             if !checkable {
                 self.child_uncovered(
                     id,
@@ -760,10 +760,21 @@ impl<'a> Builder<'a> {
             };
             let name = self.intern_name(ns, local);
             let d = &set.arenas.attributes[key];
-            let check = match d.resolved_type {
+            let mut check = match d.resolved_type {
                 Some(tk @ TypeKey::Simple(_)) => self.check(tk),
                 _ => NONE,
             };
+            // A `fixed` QName compares expanded names, each spelling with its
+            // own bindings: equal bytes are no equal values. Not covered.
+            if d.fixed_value.is_some()
+                && self
+                    .plan
+                    .checks
+                    .get(check as usize)
+                    .is_some_and(|c| c.flags & CHECK_QNAME != 0)
+            {
+                check = NONE;
+            }
             let fixed = match &d.fixed_value {
                 Some(v) => self.literal(v),
                 None => NONE,
@@ -1251,7 +1262,7 @@ impl<'a> Builder<'a> {
                 // that its type accepts.
                 let c = self.plan.checks[check as usize];
                 if c.kind == CheckKind::Uncovered
-                    || c.flags & CHECK_ID != 0
+                    || c.flags & (CHECK_ID | CHECK_QNAME) != 0
                     || tk.is_some_and(|tk| {
                         crate::validation::simple::validate_schema_literal(v, tk, set, None)
                             .is_err()
@@ -1884,7 +1895,7 @@ impl<'a> Builder<'a> {
             // whole content.
             return head;
         }
-        if head.flags & CHECK_ID != 0 {
+        if head.flags & (CHECK_ID | CHECK_QNAME) != 0 {
             return Self::simple_check(CheckKind::Uncovered, delegate);
         }
         let Some(code) = crate::validation::simple::resolve_type_code(sk, set) else {
@@ -1949,7 +1960,7 @@ impl<'a> Builder<'a> {
         };
         if matches!(
             builtin.as_str(),
-            "IDREF" | "IDREFS" | "ENTITY" | "ENTITIES" | "NOTATION" | "QName"
+            "IDREF" | "IDREFS" | "ENTITY" | "ENTITIES" | "NOTATION"
         ) {
             return Self::simple_check(CheckKind::Uncovered, delegate);
         }
@@ -1966,12 +1977,31 @@ impl<'a> Builder<'a> {
                 | XmlTypeCode::Entity
                 | XmlTypeCode::Entities
                 | XmlTypeCode::Notation
-                | XmlTypeCode::QName
                 | XmlTypeCode::NmTokens
         ) {
             return Self::simple_check(CheckKind::Uncovered, delegate);
         }
         let facets = set.effective_facets(sk);
+        if code == XmlTypeCode::QName {
+            // Datatypes §3.3.18: the lexical form, and its prefix bound
+            // where the value occurs (`CHECK_QNAME`, the interpreter). Of the
+            // facets only `pattern` reads the lexical form: an enumeration
+            // compares expanded names, and the delegating tier would read
+            // the value without the bindings in scope. Not covered with any
+            // other facet.
+            let mut rest = (*facets).clone();
+            rest.patterns.clear();
+            rest.whitespace = None;
+            if !rest.is_empty() {
+                return Self::simple_check(CheckKind::Uncovered, delegate);
+            }
+            let c = self.value_check(code, &facets, Ws::Collapse, self.version, false, delegate);
+            return if c.kind == CheckKind::Value {
+                c
+            } else {
+                Self::simple_check(CheckKind::Uncovered, delegate)
+            };
+        }
         if matches!(
             code,
             XmlTypeCode::AnySimpleType | XmlTypeCode::AnyAtomicType
@@ -2018,7 +2048,8 @@ impl<'a> Builder<'a> {
         let item = self.check(item_tk);
         let ic = self.plan.checks[item as usize];
         match ic.kind {
-            CheckKind::Value | CheckKind::Any if ic.flags & CHECK_ID == 0 && ic.next == NONE => {}
+            CheckKind::Value | CheckKind::Any
+                if ic.flags & (CHECK_ID | CHECK_QNAME) == 0 && ic.next == NONE => {}
             // A union of atomic types (Datatypes §2.4.1.2: its basic members
             // are atomic), no list among them.
             CheckKind::Union if !self.union_has_list(&ic) => {}
@@ -2098,7 +2129,7 @@ impl<'a> Builder<'a> {
             let mc = self.plan.checks[id as usize];
             match mc.kind {
                 CheckKind::Value | CheckKind::Any
-                    if mc.flags & CHECK_ID == 0 && mc.next == NONE =>
+                    if mc.flags & (CHECK_ID | CHECK_QNAME) == 0 && mc.next == NONE =>
                 {
                     decided = true;
                     members.push(id);
@@ -2228,6 +2259,7 @@ impl<'a> Builder<'a> {
             C::DayTimeDuration => (Lex::DayTimeDuration, CHECK_RAW_PATTERNS),
             C::HexBinary => (Lex::HexBinary, 0),
             C::Base64Binary => (Lex::Base64Binary, 0),
+            C::QName => (Lex::QName, CHECK_QNAME),
             _ => return fallback,
         };
         if id {
@@ -2478,7 +2510,7 @@ impl<'a> Builder<'a> {
                         .and_then(|&c| self.plan.checks.get(c as usize))
                         .is_some_and(|c| {
                             matches!(c.kind, CheckKind::Value | CheckKind::Any | CheckKind::Union)
-                                && c.flags & CHECK_ID == 0
+                                && c.flags & (CHECK_ID | CHECK_QNAME) == 0
                         });
                     // The item type keeps the list out, or else the list's
                     // own facets, or a restriction of simple content over it.
@@ -2504,7 +2536,8 @@ impl<'a> Builder<'a> {
                             .and_then(|&c| self.plan.checks.get(c as usize));
                         match mc {
                             Some(c)
-                                if c.flags & CHECK_ID == 0 && c.kind != CheckKind::Uncovered =>
+                                if c.flags & (CHECK_ID | CHECK_QNAME) == 0
+                                    && c.kind != CheckKind::Uncovered =>
                             {
                                 decided |= c.kind != CheckKind::Delegate;
                             }

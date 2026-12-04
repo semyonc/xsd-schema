@@ -159,6 +159,15 @@ fn main() {
             .unwrap_or(1500);
         failed |= values::run_unions(count);
     }
+    if args.iter().any(|a| a == "--qnames") {
+        let count = args
+            .iter()
+            .position(|a| a == "--count")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1500);
+        failed |= values::run_qnames(count);
+    }
     if args.iter().any(|a| a == "--subst") {
         let count = args
             .iter()
@@ -4106,6 +4115,172 @@ mod values {
             }
             println!(
                 "substitution groups, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
+                if v11 { "1.1" } else { "1.0" },
+                t.elapsed().as_secs_f64()
+            );
+            failed |= unsound > 0;
+        }
+        failed
+    }
+
+    const QNAMES: &[&str] = &[
+        "a:b",
+        "p:x",
+        "p:abc",
+        "z:b",
+        "b",
+        "x",
+        "xml:lang",
+        "xmlns:a",
+        ":b",
+        "a:",
+        "a:b:c",
+        "1a:b",
+        "a: b",
+        "a :b",
+        " a:b ",
+        "\ta:b\n",
+        "日本:語",
+        "é:x",
+        "_:x",
+        "a.b:c-d",
+        "",
+        "a:b c",
+        "A:B",
+        "a:日本",
+        "p:1",
+        "p:_",
+        "\u{1680}a:b",
+        "\u{1680}:b",
+        "a:b\u{1680}",
+    ];
+    const QNAME_PATTERNS: &[&str] = &["a:.*", "[^:]*", "a:.*|[^:]*", "\\i\\c*", ".*:x", "p:[a-z]+"];
+
+    /// A schema for `--qnames`: a restriction of `xs:QName` with random
+    /// patterns (now and then a facet the tables leave to the runtime), in
+    /// element content and in attributes, beside plain `xs:QName`; the schema
+    /// binds `a` and `p`; now and then an `xs:unique` over the attribute.
+    fn qname_schema(r: &mut Rng) -> String {
+        let mut facets = String::new();
+        for _ in 0..r.below(3) {
+            facets.push_str(&format!(
+                "<xs:pattern value=\"{}\"/>",
+                esc(r.pick::<&str>(QNAME_PATTERNS))
+            ));
+        }
+        if r.chance(15) {
+            facets.push_str(match r.below(3) {
+                0 => "<xs:enumeration value=\"a:b\"/><xs:enumeration value=\"p:x\"/>",
+                1 => "<xs:maxLength value=\"3\"/>",
+                _ => "<xs:length value=\"3\"/>",
+            });
+        }
+        // A global QName attribute an attribute wildcard takes, now and then
+        // with a `fixed` value (compared by expanded name).
+        let fixed = if r.chance(50) {
+            format!(" fixed=\"{}\"", r.pick(&["a:x", "p:x", "x"]))
+        } else {
+            String::new()
+        };
+        let unique = if r.chance(30) {
+            "<xs:unique name=\"k\"><xs:selector xpath=\"w\"/><xs:field xpath=\"@a\"/></xs:unique>"
+        } else {
+            ""
+        };
+        format!(
+            "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:a=\"urn:a\" xmlns:p=\"urn:p\">\
+             <xs:simpleType name=\"T\"><xs:restriction base=\"xs:QName\">{facets}</xs:restriction></xs:simpleType>\
+             <xs:attribute name=\"g\" type=\"T\"{fixed}/>\
+             <xs:element name=\"r\"><xs:complexType><xs:choice maxOccurs=\"3\">\
+             <xs:element name=\"v\" type=\"T\"/>\
+             <xs:element name=\"w\"><xs:complexType><xs:attribute name=\"a\" type=\"T\"/>\
+             <xs:attribute name=\"b\" type=\"xs:QName\"/></xs:complexType></xs:element>\
+             <xs:element name=\"x\" type=\"xs:QName\" nillable=\"true\"/>\
+             <xs:element name=\"z\"><xs:complexType><xs:anyAttribute processContents=\"lax\"/></xs:complexType></xs:element>\
+             </xs:choice></xs:complexType>{unique}</xs:element></xs:schema>"
+        )
+    }
+
+    /// The documents for one value `v` (and another, `o`) of `--qnames`.
+    fn qname_documents(v: &str, o: &str) -> Vec<String> {
+        let e = esc(v);
+        let oe = esc(o);
+        let raw: String = v
+            .chars()
+            .map(|c| match c {
+                '&' => "&amp;".to_string(),
+                '<' => "&lt;".to_string(),
+                c => c.to_string(),
+            })
+            .collect();
+        let ns = "xmlns:a=\"urn:a\" xmlns:p=\"urn:p\"";
+        let xsi = "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
+        vec![
+            format!("<r {ns}><v>{raw}</v></r>"),
+            format!("<r><v>{raw}</v></r>"),
+            format!("<r><v xmlns:a=\"urn:a\">{raw}</v></r>"),
+            format!("<r xmlns:a=\"urn:a\"><w a=\"{e}\" b=\"{oe}\"/></r>"),
+            format!("<r><w xmlns:p=\"urn:p\" a=\"{e}\"/></r>"),
+            format!("<r {ns}><w a=\"{e}\"/><w a=\"{oe}\"/></r>"),
+            format!("<r {ns}><w a=\"{e}\"/><w a=\"{e}\"/></r>"),
+            format!("<r xmlns:z=\"urn:z\"><x>{raw}</x><v>{raw}</v></r>"),
+            format!("<r {ns} {xsi}><x xsi:nil=\"true\"/><x>{raw}</x></r>"),
+            format!(
+                "<r xmlns:\u{1680}a=\"urn:a\" xmlns:a=\"urn:z\"><v>{raw}</v><w a=\"{e}\"/></r>"
+            ),
+            format!("<r {ns}><z g=\"{e}\"/></r>"),
+            format!("<r xmlns:a=\"urn:other\" xmlns:p=\"urn:other\"><z g=\"{e}\"/></r>"),
+        ]
+    }
+
+    /// `--qnames`: `xs:QName` values, as [`run`] does for atomic values.
+    pub fn run_qnames(count: usize) -> bool {
+        let mut failed = false;
+        for (v11, seed) in [
+            (false, 0xBB67_AE85_84CA_A73Bu64),
+            (true, 0xBB67_AE85_84CA_A7B3),
+        ] {
+            let t = Instant::now();
+            let mut r = Rng(seed);
+            let (mut schemas, mut refused, mut docs, mut dynamic_valid) = (0usize, 0, 0, 0);
+            let (mut shipped_valid, mut delegating_valid, mut unsound) = (0usize, 0, 0);
+            while schemas < count {
+                let xsd = qname_schema(&mut r);
+                let Some(set) = load(&xsd, v11) else {
+                    refused += 1;
+                    continue;
+                };
+                schemas += 1;
+                let (data, _) = build_plan(&set);
+                let validator =
+                    SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
+                let mut scratch = plan::Scratch::new();
+                for v in QNAMES {
+                    let other = r.pick(QNAMES).to_string();
+                    for d in qname_documents(v, &other) {
+                        docs += 1;
+                        let bytes = d.as_bytes();
+                        let dynamic = plan::dynamic_valid(&validator, bytes);
+                        let shipped = plan::check(data.as_ref(), bytes, &mut scratch);
+                        let mut tier = plan::Delegating::new(&set, &data);
+                        let delegating =
+                            plan::check_with(data.as_ref(), bytes, &mut scratch, &mut tier);
+                        dynamic_valid += usize::from(dynamic);
+                        shipped_valid += usize::from(shipped == Verdict::Valid);
+                        delegating_valid += usize::from(delegating == Verdict::Valid);
+                        for (run, verdict) in [("shipped", shipped), ("delegating", delegating)] {
+                            if verdict == Verdict::Valid && !dynamic {
+                                unsound += 1;
+                                if unsound <= 25 {
+                                    println!("  UNSOUND [{run}] {d:?}\n    schema: {xsd}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "qname values, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
                 if v11 { "1.1" } else { "1.0" },
                 t.elapsed().as_secs_f64()
             );

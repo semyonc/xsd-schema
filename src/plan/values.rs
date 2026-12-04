@@ -302,6 +302,8 @@ pub(crate) fn check_value<'a>(
         }
         Lex::HexBinary => Read::Octets(hex_octets(v).ok_or(Bad)?),
         Lex::Base64Binary => Read::Octets(base64_octets(v).ok_or(Bad)?),
+        // The prefix's binding is the interpreter's (`CHECK_QNAME`).
+        Lex::QName => ok(is_valid_qname(v), Read::Plain)?,
     };
 
     // explicitTimezone.
@@ -512,6 +514,16 @@ fn read_beyond<'v>(plan: &PlanRef<'_>, c: &CheckPlan, v: &str) -> Result<Read<'v
         negative,
         total: u32::try_from(total).map_err(|_| UnknownReason::Value)?,
     })
+}
+
+/// An `xs:QName` lexical form, as `QNameValidator` reads a collapsed one:
+/// an optional prefix and a local part, each an NCName, split at the first
+/// colon.
+fn is_valid_qname(v: &str) -> bool {
+    match v.split_once(':') {
+        Some((prefix, local)) => is_valid_ncname(prefix) && is_valid_ncname(local),
+        None => is_valid_ncname(v),
+    }
 }
 
 /// The number of decimal digits of `n`, at least one (`totalDigits` of an
