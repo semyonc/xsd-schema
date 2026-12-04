@@ -89,18 +89,18 @@ strategy runs in its own subprocess (so RSS deltas are clean), timing is average
 over 10 iterations, and the schema is compiled **once, off the clock**.
 
 - **streaming** — push-based, no DOM (`drive_quick_xml` + `SchemaValidator`)
-- **DOM (roxmltree)** — third-party tree via the `DomNavigator` trait
-- **DOM (BufferDoc)** — built-in compact 16-byte-node document
 - **streaming (compiled)** — validation tables generated at build time, no
   schema at run time: a generated module's `check`
   ([Generated Validation](doc/GENERATED_VALIDATION.md))
+- **DOM (roxmltree)** — third-party tree via the `DomNavigator` trait
+- **DOM (BufferDoc)** — built-in compact 16-byte-node document
 
 | Strategy | Parser | Time | Throughput | RSS delta |
 | --- | --- | ---: | ---: | ---: | 
 | streaming | quick-xml | 227 ms | 68.6 MB/s | **640 KB** |
+| streaming (compiled) | quick-xml | 61 ms | 257.2 MB/s | 256 KB |
 | DOM (roxmltree) | roxmltree | 224 ms | 69.5 MB/s | 88.5 MB |
 | DOM (BufferDoc) | quick-xml | 290 ms | 53.6 MB/s | 50.0 MB |
-| streaming (compiled) | quick-xml | 61 ms | 257.2 MB/s | 256 KB |
 
 The compiled row is for a document the tables answer fully: this dataset is
 valid, and they answered `Valid` in every run; the comparison with other
@@ -108,14 +108,16 @@ engines is in the next table.
 
 Re-measured 2026-11-29 with Rust 1.99.1 for 0.4.0, on quick-xml 0.42 and
 regexml-fork 0.4 (eight runs per strategy, alternating with the engines of the
-next table, medians, spread under 6 %). On 2026-11-10 the first three rows
+next table, medians, spread under 6 %). On 2026-11-10 the three rows of dynamic
+validation (streaming, roxmltree, BufferDoc, in that order here and below)
 measured 237 / 214 / 297 ms, alternating with a build of 0.3.1, which measured
 229 / 214 / 293 ms in the same session. All three rows were within what two
 builds differ by on this machine without doing different work, so the times did
 not separate 0.4.0 from 0.3.1. Counted in executed instructions, which repeat
-to a few tenths of a percent, the two quick-xml rows do about 2 % more work and the roxmltree row
-the same: quick-xml 0.42 checks every event for UTF-8 as it reads, which makes
-reading alone about a quarter slower than with 0.41
+to a few tenths of a percent, the streaming and BufferDoc rows do about 2 %
+more work and the roxmltree row the same: quick-xml 0.42 checks every event
+for UTF-8 as it reads, which makes reading alone about a quarter slower than
+with 0.41
 ([quick-xml issue 1039](https://github.com/tafia/quick-xml/issues/1039)), and
 reading is a small part of validation. regexml-fork 0.4 does not show
 here, as this schema has no patterns; a 990-item NF-e document, whose schema
