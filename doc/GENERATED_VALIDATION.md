@@ -650,9 +650,11 @@ meets, among others: `xsi:type` and `xsi:nil` (inside wildcard content too),
 substitution groups, `xs:all`, mixed content, list and union types, `xs:ID`
 references (`xs:IDREF`), `xs:QName` values, identity constraints other than an
 `xs:unique` over one attribute of the selected children (and such an
-`xs:unique` where a wildcard may take a child), an attribute wildcard with
-`notQName`, abstract types and elements, and the XSD 1.1 assertions and type
-alternatives. `Configuration::emit_report(true)` lists what a schema uses of
+`xs:unique` where a wildcard may take a child, or on an element of type
+`xs:anyType`), an attribute wildcard with `notQName`, abstract types and
+elements, in XSD 1.1 an element a wildcard takes whose name the type also
+declares locally (with no global declaration of it), and the XSD 1.1
+assertions and type alternatives. `Configuration::emit_report(true)` lists what a schema uses of
 these.
 
 ## The embedded schema documents

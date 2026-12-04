@@ -1558,6 +1558,46 @@ fn a_unique_on_any_type_content_is_uncovered() {
     }
 }
 
+/// XSD 1.1: an element a wildcard takes, with no global declaration of its
+/// name, whose name the type declares locally is governed by that
+/// ·locally declared type· (Structures §3.3.4, governing type definition,
+/// clause 7) and strictly assessed; the dynamic validator assesses it laxly
+/// (or refuses it under a strict wildcard), so the plan leaves it `Unknown`.
+/// XSD 1.0 has no such rule: there the lax wildcard's element is covered.
+#[test]
+fn a_wildcard_element_with_a_locally_declared_type_is_unknown_in_1_1() {
+    for pc in ["lax", "strict"] {
+        let xsd = format!(
+            r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="r"><xs:complexType><xs:sequence>
+            <xs:element name="a" type="xs:int"/>
+            <xs:any namespace="##any" processContents="{pc}" minOccurs="0" maxOccurs="unbounded"/>
+          </xs:sequence></xs:complexType></xs:element>
+        </xs:schema>"###
+        );
+        let docs = [r#"<r><a>1</a><a>x</a></r>"#, r#"<r><a>1</a><a>2</a></r>"#];
+        if cfg!(feature = "xsd11") {
+            let set = load11(&xsd);
+            let (plan, _) = build(&set);
+            for doc in docs {
+                assert!(!verdicts(&set, &plan, doc).0, "{pc}: {doc}");
+                if pc == "lax" {
+                    assert!(why(&plan, doc).contains("Child"), "{pc}: {doc}");
+                }
+            }
+            // A name the type does not declare is still the wildcard's.
+            if pc == "lax" {
+                assert!(verdicts(&set, &plan, r#"<r><a>1</a><b>x</b></r>"#).0);
+            }
+        }
+        let set = load(&xsd);
+        let (plan, _) = build(&set);
+        for doc in docs {
+            assert_eq!(verdicts(&set, &plan, doc).0, pc == "lax", "1.0 {pc}: {doc}");
+        }
+    }
+}
+
 /// A declaration without a type is xs:anyType's (Structures §3.3.2, the
 /// mapping of {type definition}, clause 4). The dynamic validator leaves a
 /// local declaration without a type inside a named model group with none

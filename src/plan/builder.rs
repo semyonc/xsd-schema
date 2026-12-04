@@ -95,6 +95,10 @@ pub fn build_roots(
         strict_wilds: Vec::new(),
         global_attrs_needed: false,
         probe: None,
+        #[cfg(feature = "xsd11")]
+        local_names: HashMap::new(),
+        #[cfg(feature = "xsd11")]
+        local_type_child: NONE,
     };
     b.plan.skip_child = NONE;
     b.plan.lax_child = NONE;
@@ -189,6 +193,15 @@ struct Builder<'a> {
     /// A local name and a namespace URI no schema has (they are no XML
     /// names): a child of "any other" name, for the content-model oracle.
     probe: Option<(NameId, NameId)>,
+    /// XSD 1.1: the names each complex type with a wildcard declares
+    /// locally (`collect_local_bindings`).
+    #[cfg(feature = "xsd11")]
+    local_names: HashMap<ComplexTypeKey, HashSet<(Option<NameId>, NameId)>>,
+    /// The uncovered child plan of an element a wildcard takes without a
+    /// global declaration whose name its parent's type declares locally
+    /// (`NONE` without one).
+    #[cfg(feature = "xsd11")]
+    local_type_child: u32,
 }
 
 impl<'a> Builder<'a> {
@@ -411,6 +424,29 @@ impl<'a> Builder<'a> {
             self.plan.skip_child = self.plan.children.len() as u32 - 1;
         }
         self.plan.skip_child
+    }
+
+    /// The uncovered child plan of an element a wildcard takes without a
+    /// global declaration of its name where its parent's type declares the
+    /// name locally (XSD 1.1).
+    #[cfg(feature = "xsd11")]
+    fn local_type_child(&mut self) -> u32 {
+        if self.local_type_child == NONE {
+            let id = self.plan.children.len() as u32;
+            self.plan.children.push(ChildPlan {
+                ty: NONE,
+                flags: CHILD_UNCOVERED,
+                value: NONE,
+                unique: NONE,
+            });
+            self.child_uncovered(
+                id,
+                "(a wildcard's)",
+                "XSD 1.1: a wildcard's element whose name the type declares locally",
+            );
+            self.local_type_child = id;
+        }
+        self.local_type_child
     }
 
     /// The child plan of an element a `lax` wildcard took without a global
@@ -1080,16 +1116,20 @@ impl<'a> Builder<'a> {
         // `xsd11` has no XSD 1.1 set.)
         #[cfg(feature = "xsd11")]
         if wild && self.version == XsdVersion::V1_1 {
-            let mut local: Vec<(String, String, Option<NameId>, NameId)> =
+            let names: HashSet<(Option<NameId>, NameId)> =
                 crate::schema::edc::collect_local_bindings(set, subst, ck)
-                    .keys()
-                    .map(|&(ns, n)| {
-                        let uri = ns.map(|u| self.name(u).to_string()).unwrap_or_default();
-                        (uri, self.name(n).to_string(), ns, n)
-                    })
+                    .into_keys()
                     .collect();
+            let mut local: Vec<(String, String, Option<NameId>, NameId)> = names
+                .iter()
+                .map(|&(ns, n)| {
+                    let uri = ns.map(|u| self.name(u).to_string()).unwrap_or_default();
+                    (uri, self.name(n).to_string(), ns, n)
+                })
+                .collect();
             local.sort_by(|a, b| (a.2.is_some(), &a.0, &a.1).cmp(&(b.2.is_some(), &b.0, &b.1)));
             extra.extend(local.into_iter().map(|(_, _, ns, n)| (ns, n)));
+            self.local_names.insert(ck, names);
         }
         let element_symbols = symbols.len();
         // The names a wildcard excludes come in the order the set lists them
@@ -1307,7 +1347,8 @@ impl<'a> Builder<'a> {
     /// runtime decides it: `skip`, not assessed; otherwise its global
     /// declaration (`governing_element_declaration`), checked in XSD 1.1
     /// against a local declaration of its name (dynamic EDC), and without
-    /// one `xs:anyType` for `lax`, a refusal for `strict`.
+    /// one `xs:anyType` for `lax`, a refusal for `strict` — but in XSD 1.1
+    /// not where the type declares the name locally (below).
     fn wildcard_child(
         &mut self,
         ck: ComplexTypeKey,
@@ -1320,7 +1361,22 @@ impl<'a> Builder<'a> {
         if pc == ProcessContents::Skip {
             return self.skip_child();
         }
-        match set.governing_element_declaration(local, ns, Some(info), false) {
+        let decl = set.governing_element_declaration(local, ns, Some(info), false);
+        // XSD 1.1: without a governing declaration, the governing type of
+        // such an element is its ·locally declared type· (Structures §3.3.4,
+        // governing type definition, clauses 6 and 7), and the element is
+        // strictly assessed against it; the dynamic validator assesses it
+        // laxly (lax) or refuses it (strict). Not covered.
+        #[cfg(feature = "xsd11")]
+        if decl.is_none()
+            && self
+                .local_names
+                .get(&ck)
+                .is_some_and(|names| names.contains(&(ns, local)))
+        {
+            return self.local_type_child();
+        }
+        match decl {
             Some(decl) => {
                 #[cfg(not(feature = "xsd11"))]
                 let _ = ck;
