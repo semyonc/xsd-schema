@@ -88,6 +88,13 @@ allowed to overflow the stack: an `xs:pattern` facet is an invalid pattern
 `fn:tokenize` raise `FORX0002`. Real expressions nest a few levels; the
 deepest in the W3C XML Schema test suite nests 15.
 
+In an XSD 1.0 schema, in either build, a character outside the Basic
+Multilingual Plane (beyond U+FFFF) matches neither `\d` nor `\D`, and neither
+`\w` nor `\W`; an unassigned character of the plane matches neither `\w` nor
+`\W`. The four escapes read the Unicode 3.0 categories of the plane, as the
+W3C XSD 1.0 tests expect, while Datatypes 1.0 defines `\D` as `[^\d]` and `\W`
+as `[^\w]`, which hold every character the other leaves out.
+
 ### Without the `xsd11` feature
 
 The build without `xsd11` has no checker for the syntax of XSD regular
@@ -105,6 +112,22 @@ class, such as `\w{1000}`, or `\c{1,5000}` (XML's name characters are some
 hundreds of ranges, so a few thousand repetitions of `\i` or `\c` reach
 it). For conformance-grade patterns (the Recommendation's syntax and
 character classes), build with `xsd11`.
+
+An XSD 1.1 schema set (`SchemaSet::xsd11()`) in the build without `xsd11`
+refuses the schema components that need it (`xs:assert`, `xs:assertion`,
+`xs:alternative`, `xs:explicitTimezone`, `xs:openContent`,
+`xs:defaultOpenContent`, `xs:override`, `xpathDefaultNamespace`, and an
+`xs:all` extension of an `xs:all`). Two differences are silent there. It
+reads `notNamespace` and `notQName` on `xs:any` and `xs:anyAttribute` without
+error and ignores them, so the wildcard takes the names they exclude: with
+`<xs:any processContents="lax" notQName="t:a"/>`, `<t:r><t:a>1</t:a></t:r>`
+is valid there and invalid with `xsd11`. And it does not give an element a
+wildcard takes its ·locally declared type· (Structures 1.1 §3.4.4.1) nor
+check it against a declaration of its name in the content model (§3.4.4.2
+clause 5): with a local `a` of `xs:int` followed by a lax wildcard,
+`<r><a>1</a><a>x</a></r>` is valid there and invalid with `xsd11`. (An
+attribute's locally declared type is applied in both builds.) For XSD 1.1,
+build with `xsd11`.
 
 ## 4. XML input
 
