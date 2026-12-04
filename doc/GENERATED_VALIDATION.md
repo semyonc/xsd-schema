@@ -68,6 +68,9 @@ It is not for:
 - **input that is not in memory**: the tables read a byte slice, and a
   document they do not accept is read again, so a `Read` source must be read
   into memory first.
+- **a very large schema set that its documents reach almost whole** (through
+  `xsi:type`, say): its tables can run to tens of megabytes of source and
+  gigabytes of compiler memory ([large schema sets](#large-schema-sets)).
 
 ## What it gives and what it costs
 
@@ -103,6 +106,52 @@ What it does not cover yet matters as much: the tables leave a document to the
 dynamic validator when it uses a construct they do not cover (below). For such
 documents `validate` costs `check` up to where it stopped, plus the dynamic
 validation.
+
+### Large schema sets
+
+The tables grow with the content models, not with the schema documents. An
+element with a large `maxOccurs` takes one state per occurrence (a content
+model is covered up to 20,000 states; a larger one is left to the dynamic
+validator), and in a long sequence of optional elements each element may
+follow any earlier one, so its transitions grow with the square of its
+length. Three sets of web-service schemas, measured as above with a program
+that calls `check` alone (compiling its crate, the module included, with
+`CARGO_INCREMENTAL=0`: the time and the compiler's peak memory):
+
+| | Set A | Set B | Set C |
+| --- | ---: | ---: | ---: |
+| Schema documents (embedded) | 5, 0.20 MB | 46, 2.62 MB | 11, 3.03 MB |
+| Global elements | 62 | 429 | 3,963 |
+| What makes the tables large | 50 lists of `maxOccurs="10000"` | sequences of up to 364 optional elements | 7,657 types |
+| Generated module (Rust source) | 60.3 MB | 52.2 MB | 16.4 MB |
+| Compiling the crate, debug | 13.0 s, 3.0 GB | 14.3 s, 2.9 GB | 2.4 s, 0.8 GB |
+| Compiling the crate, release | 13.0 s, 3.0 GB | 11.1 s, 2.9 GB | 2.7 s, 0.8 GB |
+| Release binary calling `check` alone | 13.1 MB | 11.7 MB | 4.2 MB |
+| **With `root`: the requests one service receives** | 5 roots | 42 roots | 1,262 roots |
+| Generated module (Rust source) | 2.7 MB | 52.2 MB | 16.3 MB |
+| Compiling the crate, debug | 0.6 s, 0.2 GB | 12.2 s, 2.9 GB | 2.3 s, 0.8 GB |
+| Compiling the crate, release | 1.3 s, 0.2 GB | 11.9 s, 2.9 GB | 2.5 s, 0.8 GB |
+| Release binary calling `check` alone | 1.3 MB | 11.7 MB | 4.2 MB |
+
+Tables of the size of sets A and B cost more than most projects will want
+to pay: each compilation of the crate that includes the module takes about
+13 seconds and 3 GB of memory more, and the binary carries 12 to 13 MB of
+tables. Two remedies are at hand:
+
+- **Chosen roots.** `root` ([Two schemas, and chosen
+  roots](#two-schemas-and-chosen-roots)) keeps only the content models a
+  program's documents can reach: a service of set A that receives five of
+  its requests needs 2.7 MB of source and 1.3 MB of binary. It does not help when the documents a program receives
+  reach an abstract type, or a base type that the other types extend: an
+  `xsi:type` may name any type derived from it, so the tables keep them all.
+  The requests of sets B and C do, and `root` changes almost nothing there.
+- **A crate of its own.** The module is compiled with the crate that
+  includes it, at every change to that crate. In a small library crate of
+  its own, which the program depends on, it is compiled again only when the
+  schemas change.
+
+For a set like B, measure the build before adopting the tables; the dynamic
+validator alone costs nothing at build time.
 
 ## A project from start to end
 
