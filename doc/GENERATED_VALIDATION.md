@@ -666,7 +666,10 @@ Besides content models, attribute uses and simple types, the tables cover:
   digit facet applies; years of five to nine digits in `xs:dateTime`,
   `xs:date`, `xs:gYearMonth` and `xs:gYear`;
 - attributes declared without a type, which are `xs:anySimpleType`'s: any
-  value, and a `fixed` value as written.
+  value, and a `fixed` value as written;
+- in XSD 1.1, an element a `lax` or `strict` wildcard takes without a global
+  declaration of its name while the type declares that name locally:
+  validated against the local declaration's type.
 
 In this release the tables leave a document to the dynamic validator when it
 meets, among others: `xsi:type` or `xsi:nil` on an element a wildcard takes
@@ -681,8 +684,8 @@ constraints other than an `xs:unique` over one attribute of the selected
 children (and such an `xs:unique` where a wildcard may take a child, on an
 element of type `xs:anyType`, or over an attribute declared without a type), an attribute wildcard with `notQName`,
 abstract element declarations, in XSD 1.1 an element a wildcard takes whose
-name the type also declares locally (with no global declaration of it, or with
-`xsi:type`), and the XSD 1.1 assertions and type alternatives.
+name the type also declares locally with `xsi:type` on it, and the XSD 1.1
+assertions and type alternatives.
 Values the tables do not read also stay with the dynamic validator: decimals
 of more than 36 digits under a range or digit facet, years of ten digits or
 more, negative years and the year 0000 (which XSD 1.0 and 1.1 read

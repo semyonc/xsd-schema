@@ -100,6 +100,8 @@ pub fn build_roots(
         #[cfg(feature = "xsd11")]
         local_names: HashMap::new(),
         #[cfg(feature = "xsd11")]
+        local_typed_children: HashMap::new(),
+        #[cfg(feature = "xsd11")]
         local_type_child: NONE,
         xsi_memo: HashMap::new(),
         xsi_pending: Vec::new(),
@@ -175,6 +177,10 @@ pub fn build_roots(
 /// An alphabet as a map key: ASCII masks, past-ASCII flag, exclusions.
 type AlphabetKey = (u64, u64, bool, Vec<(u32, u32)>);
 
+/// XSD 1.1: the names a complex type declares locally, with their ·locally
+/// declared type· where the declaration carries one.
+#[cfg(feature = "xsd11")]
+type LocalTypes = HashMap<(Option<NameId>, NameId), Option<TypeKey>>;
 struct Builder<'a> {
     set: &'a SchemaSet,
     validator: &'a SchemaValidator<'a>,
@@ -216,9 +222,14 @@ struct Builder<'a> {
     /// names): a child of "any other" name, for the content-model oracle.
     probe: Option<(NameId, NameId)>,
     /// XSD 1.1: the names each complex type with a wildcard declares
-    /// locally (`collect_local_bindings`).
+    /// locally, with their ·locally declared type· where the declaration has
+    /// one (`collect_local_bindings`).
     #[cfg(feature = "xsd11")]
-    local_names: HashMap<ComplexTypeKey, HashSet<(Option<NameId>, NameId)>>,
+    local_names: HashMap<ComplexTypeKey, LocalTypes>,
+    /// XSD 1.1: the child plan of an element a wildcard takes without a
+    /// global declaration, by its locally declared type.
+    #[cfg(feature = "xsd11")]
+    local_typed_children: HashMap<TypeKey, u32>,
     /// The uncovered child plan of an element a wildcard takes without a
     /// global declaration whose name its parent's type declares locally
     /// (`NONE` without one).
@@ -630,9 +641,31 @@ impl<'a> Builder<'a> {
         self.plan.skip_child
     }
 
+    /// The child plan of an element a wildcard takes without a global
+    /// declaration of its name where its parent's type declares the name
+    /// locally with the type `t` (XSD 1.1): no declaration, so not nillable,
+    /// no value constraint, and an `xsi:type` on it answers `Unknown`.
+    #[cfg(feature = "xsd11")]
+    fn local_typed_child(&mut self, t: TypeKey) -> u32 {
+        if let Some(&c) = self.local_typed_children.get(&t) {
+            return c;
+        }
+        let ty = self.type_plan(t);
+        self.plan.children.push(ChildPlan {
+            ty,
+            flags: 0,
+            value: NONE,
+            unique: NONE,
+            xsi: NONE,
+        });
+        let c = self.plan.children.len() as u32 - 1;
+        self.local_typed_children.insert(t, c);
+        c
+    }
+
     /// The uncovered child plan of an element a wildcard takes without a
     /// global declaration of its name where its parent's type declares the
-    /// name locally (XSD 1.1).
+    /// name locally without a type the plan knows (XSD 1.1).
     #[cfg(feature = "xsd11")]
     fn local_type_child(&mut self) -> u32 {
         if self.local_type_child == NONE {
@@ -1343,15 +1376,23 @@ impl<'a> Builder<'a> {
         // XSD 1.1 checks a child a wildcard takes against a local
         // declaration of its name in the parent's type (§3.4.4.2 clause 5,
         // dynamic EDC): such names are told apart by name. (A build without
-        // `xsd11` has no XSD 1.1 set.)
+        // `xsd11` applies neither rule, in the tables as in the runtime.)
         #[cfg(feature = "xsd11")]
         if wild && self.version == XsdVersion::V1_1 {
-            let names: HashSet<(Option<NameId>, NameId)> =
-                crate::schema::edc::collect_local_bindings(set, subst, ck)
-                    .into_keys()
-                    .collect();
+            let names: LocalTypes = crate::schema::edc::collect_local_bindings(set, subst, ck)
+                .into_iter()
+                .map(|(name, binding)| {
+                    let ty = match binding {
+                        crate::schema::edc::DefaultBinding::Element { resolved_type, .. } => {
+                            resolved_type
+                        }
+                        _ => None,
+                    };
+                    (name, ty)
+                })
+                .collect();
             let mut local: Vec<(String, String, Option<NameId>, NameId)> = names
-                .iter()
+                .keys()
                 .map(|&(ns, n)| {
                     let uri = ns.map(|u| self.name(u).to_string()).unwrap_or_default();
                     (uri, self.name(n).to_string(), ns, n)
@@ -1593,18 +1634,19 @@ impl<'a> Builder<'a> {
         }
         let decl = set.governing_element_declaration(local, ns, Some(info), false);
         // XSD 1.1: without a governing declaration, the governing type of
-        // such an element is its ·locally declared type· (Structures §3.3.4,
-        // governing type definition, clauses 6 and 7), and the element is
-        // strictly assessed against it; the dynamic validator assesses it
-        // laxly (lax) or refuses it (strict). Not covered.
+        // such an element is its ·locally declared type· (Structures
+        // §3.3.4.6, governing type definition, clauses 6 and 7), and the
+        // element is strictly assessed against it, as the dynamic validator
+        // does (`locally_declared_type`). A declaration whose type the
+        // binding does not carry is not covered.
         #[cfg(feature = "xsd11")]
-        if decl.is_none()
-            && self
-                .local_names
-                .get(&ck)
-                .is_some_and(|names| names.contains(&(ns, local)))
-        {
-            return self.local_type_child();
+        if decl.is_none() {
+            if let Some(&local_type) = self.local_names.get(&ck).and_then(|m| m.get(&(ns, local))) {
+                return match local_type {
+                    Some(t) => self.local_typed_child(t),
+                    None => self.local_type_child(),
+                };
+            }
         }
         match decl {
             Some(decl) => {

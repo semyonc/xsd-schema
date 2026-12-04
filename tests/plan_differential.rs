@@ -159,6 +159,15 @@ fn main() {
             .unwrap_or(1500);
         failed |= values::run_unions(count);
     }
+    if args.iter().any(|a| a == "--local-types") {
+        let count = args
+            .iter()
+            .position(|a| a == "--count")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1500);
+        failed |= values::run_local_types(count);
+    }
     if args.iter().any(|a| a == "--untyped") {
         let count = args
             .iter()
@@ -3786,6 +3795,133 @@ mod values {
             }
             println!(
                 "untyped attributes, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
+                if v11 { "1.1" } else { "1.0" },
+                t.elapsed().as_secs_f64()
+            );
+            failed |= unsound > 0;
+        }
+        failed
+    }
+
+    /// A schema for `--local-types`: an element a `lax` or `strict` wildcard
+    /// takes without a global declaration, whose name the wildcard's type
+    /// declares locally (XSD 1.1: its ·locally declared type· governs it,
+    /// Structures §3.3.4.6 clauses 6 and 7): declared directly, in a
+    /// complex type of its own, through a model group, in a base type; next
+    /// to it a name with a global declaration and an undeclared one. The
+    /// local types come from two families of `--values`.
+    fn local_types_schema(r: &mut Rng) -> (String, Vec<String>) {
+        let f1 = &FAMILIES[r.below(FAMILIES.len())];
+        let f2 = &FAMILIES[r.below(FAMILIES.len())];
+        let (b1, b2) = (*r.pick(f1.bases), *r.pick(f2.bases));
+        let mut pool: Vec<String> = f1.values.iter().map(|v| v.to_string()).collect();
+        pool.extend(f2.values.iter().map(|v| v.to_string()));
+        let pc = if r.chance(50) { "lax" } else { "strict" };
+        let any =
+            format!("<xs:any processContents=\"{pc}\" minOccurs=\"0\" maxOccurs=\"unbounded\"/>");
+        let nillable = if r.chance(30) {
+            " nillable=\"true\""
+        } else {
+            ""
+        };
+        let xsd = format!(
+            "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">\
+             <xs:element name=\"glob\" type=\"{b2}\"/>\
+             <xs:complexType name=\"P\"><xs:sequence><xs:element name=\"x\" type=\"{b1}\"/>\
+             <xs:element name=\"y\" type=\"{b2}\" minOccurs=\"0\"/></xs:sequence>\
+             <xs:attribute name=\"k\" type=\"{b2}\"/></xs:complexType>\
+             <xs:group name=\"G\"><xs:sequence><xs:element name=\"g\" type=\"{b2}\"/></xs:sequence></xs:group>\
+             <xs:complexType name=\"B\"><xs:sequence><xs:element name=\"b\" type=\"{b1}\"/></xs:sequence></xs:complexType>\
+             <xs:complexType name=\"E\"><xs:complexContent><xs:extension base=\"B\"><xs:sequence>{any}\
+             </xs:sequence></xs:extension></xs:complexContent></xs:complexType>\
+             <xs:element name=\"r\"><xs:complexType><xs:choice>\
+             <xs:element name=\"ra\"><xs:complexType><xs:sequence><xs:element name=\"a\" type=\"{b1}\"{nillable}/>{any}\
+             </xs:sequence></xs:complexType></xs:element>\
+             <xs:element name=\"rp\"><xs:complexType><xs:sequence><xs:element name=\"p\" type=\"P\"/>{any}\
+             </xs:sequence></xs:complexType></xs:element>\
+             <xs:element name=\"rg\"><xs:complexType><xs:sequence><xs:group ref=\"G\"/>{any}\
+             </xs:sequence></xs:complexType></xs:element>\
+             <xs:element name=\"re\" type=\"E\"/>\
+             </xs:choice></xs:complexType></xs:element></xs:schema>"
+        );
+        (xsd, pool)
+    }
+
+    /// The documents for one value `v` (and another, `o`) of
+    /// `--local-types`.
+    fn local_types_documents(v: &str, o: &str) -> Vec<String> {
+        let e = esc(v);
+        let oe = esc(o);
+        let xsi = "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"";
+        vec![
+            format!("<r><ra><a>{e}</a><a>{oe}</a></ra></r>"),
+            format!("<r><ra><a>{oe}</a><a>{e}</a><a>{e}</a><glob>{e}</glob></ra></r>"),
+            format!("<r><ra><a>{e}</a><z>{e}</z></ra></r>"),
+            format!("<r><ra><a>{e}</a><a><a>{e}</a></a></ra></r>"),
+            format!("<r {xsi}><ra><a>{e}</a><a xsi:type=\"xs:string\">{e}</a></ra></r>"),
+            format!("<r {xsi}><ra><a>{e}</a><a xsi:nil=\"true\"/></ra></r>"),
+            format!("<r><rp><p k=\"{e}\"><x>{e}</x></p><p k=\"{oe}\"><x>{oe}</x><y>{e}</y></p></rp></r>"),
+            format!("<r><rp><p><x>{e}</x></p><p><y>{e}</y></p></rp></r>"),
+            format!("<r><rg><g>{e}</g><g>{oe}</g></rg></r>"),
+            format!("<r><re><b>{e}</b><b>{oe}</b><glob>{oe}</glob></re></r>"),
+        ]
+    }
+
+    /// `--local-types`: elements a wildcard takes whose name its type
+    /// declares locally, as [`run`] does for atomic values.
+    pub fn run_local_types(count: usize) -> bool {
+        let mut failed = false;
+        for (v11, seed) in [
+            (false, 0x2545_F491_4F6C_DD1Du64),
+            (true, 0x2545_F491_4F6C_DD7D),
+        ] {
+            let t = Instant::now();
+            let mut r = Rng(seed);
+            let (mut schemas, mut refused, mut docs, mut dynamic_valid) = (0usize, 0, 0, 0);
+            let (mut shipped_valid, mut delegating_valid, mut unsound) = (0usize, 0, 0);
+            while schemas < count {
+                let (xsd, pool) = local_types_schema(&mut r);
+                let Some(set) = load(&xsd, v11) else {
+                    refused += 1;
+                    continue;
+                };
+                schemas += 1;
+                let (data, _) = build_plan(&set);
+                let validator =
+                    SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
+                let mut scratch = plan::Scratch::new();
+                let mut vals: Vec<String> = Vec::new();
+                for _ in 0..12 {
+                    vals.push(r.pick(&pool).to_string());
+                }
+                vals.sort();
+                vals.dedup();
+                for v in &vals {
+                    let other = r.pick(&pool).to_string();
+                    for d in local_types_documents(v, &other) {
+                        docs += 1;
+                        let bytes = d.as_bytes();
+                        let dynamic = plan::dynamic_valid(&validator, bytes);
+                        let shipped = plan::check(data.as_ref(), bytes, &mut scratch);
+                        let mut tier = plan::Delegating::new(&set, &data);
+                        let delegating =
+                            plan::check_with(data.as_ref(), bytes, &mut scratch, &mut tier);
+                        dynamic_valid += usize::from(dynamic);
+                        shipped_valid += usize::from(shipped == Verdict::Valid);
+                        delegating_valid += usize::from(delegating == Verdict::Valid);
+                        for (run, verdict) in [("shipped", shipped), ("delegating", delegating)] {
+                            if verdict == Verdict::Valid && !dynamic {
+                                unsound += 1;
+                                if unsound <= 25 {
+                                    println!("  UNSOUND [{run}] {d:?}\n    schema: {xsd}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "locally declared types, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
                 if v11 { "1.1" } else { "1.0" },
                 t.elapsed().as_secs_f64()
             );

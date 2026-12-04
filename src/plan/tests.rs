@@ -1560,39 +1560,70 @@ fn a_unique_on_any_type_content_is_uncovered() {
 
 /// XSD 1.1: an element a wildcard takes, with no global declaration of its
 /// name, whose name the type declares locally is governed by that
-/// ·locally declared type· (Structures §3.3.4, governing type definition,
-/// clause 7) and strictly assessed; the dynamic validator assesses it laxly
-/// (or refuses it under a strict wildcard), so the plan leaves it `Unknown`.
-/// XSD 1.0 has no such rule: there the lax wildcard's element is covered.
+/// ·locally declared type· (Structures §3.3.4.6, governing type definition,
+/// clauses 6 and 7) and strictly assessed, by the dynamic validator and by
+/// the tables alike; an `xsi:type` on it answers `Unknown`. XSD 1.0 has no
+/// such rule: there the lax wildcard's element is laxly assessed and the
+/// strict wildcard's is undeclared. (Before the validator assessed such an
+/// element against its locally declared type, the tables left it `Unknown`.)
 #[test]
-fn a_wildcard_element_with_a_locally_declared_type_is_unknown_in_1_1() {
+fn a_wildcard_element_with_a_locally_declared_type() {
     for pc in ["lax", "strict"] {
         let xsd = format!(
             r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="P"><xs:sequence>
+            <xs:element name="x" type="xs:int"/><xs:element name="y" type="xs:string" minOccurs="0"/>
+          </xs:sequence></xs:complexType>
           <xs:element name="r"><xs:complexType><xs:sequence>
             <xs:element name="a" type="xs:int"/>
             <xs:any namespace="##any" processContents="{pc}" minOccurs="0" maxOccurs="unbounded"/>
           </xs:sequence></xs:complexType></xs:element>
+          <xs:element name="q"><xs:complexType><xs:sequence>
+            <xs:element name="p" type="P"/>
+            <xs:any namespace="##any" processContents="{pc}" minOccurs="0" maxOccurs="unbounded"/>
+          </xs:sequence></xs:complexType></xs:element>
         </xs:schema>"###
         );
-        let docs = [r#"<r><a>1</a><a>x</a></r>"#, r#"<r><a>1</a><a>2</a></r>"#];
+        // (document, valid in XSD 1.1, the 1.1 tables answer `Valid`).
+        let cases: &[(&str, bool, bool)] = &[
+            (r#"<r><a>1</a><a>x</a></r>"#, false, false),
+            (r#"<r><a>1</a><a>2</a><a>3</a></r>"#, true, true),
+            (
+                r#"<q><p><x>1</x></p><p><x>2</x><y>s</y></p></q>"#,
+                true,
+                true,
+            ),
+            (r#"<q><p><x>1</x></p><p><y>s</y></p></q>"#, false, false),
+            (
+                r#"<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema"><a>1</a><a xsi:type="xs:short">2</a></r>"#,
+                true,
+                false,
+            ),
+        ];
         if cfg!(feature = "xsd11") {
             let set = load11(&xsd);
             let (plan, _) = build(&set);
-            for doc in docs {
-                assert!(!verdicts(&set, &plan, doc).0, "{pc}: {doc}");
-                if pc == "lax" {
-                    assert!(why(&plan, doc).contains("Child"), "{pc}: {doc}");
-                }
+            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            for &(doc, dynamic, valid) in cases {
+                assert_eq!(
+                    (
+                        dynamic_valid(&validator, doc.as_bytes()),
+                        verdicts(&set, &plan, doc).0
+                    ),
+                    (dynamic, valid),
+                    "{pc}: {doc}: {}",
+                    why(&plan, doc)
+                );
             }
             // A name the type does not declare is still the wildcard's.
-            if pc == "lax" {
-                assert!(verdicts(&set, &plan, r#"<r><a>1</a><b>x</b></r>"#).0);
-            }
+            assert_eq!(
+                verdicts(&set, &plan, r#"<r><a>1</a><b>x</b></r>"#).0,
+                pc == "lax"
+            );
         }
         let set = load(&xsd);
         let (plan, _) = build(&set);
-        for doc in docs {
+        for doc in [r#"<r><a>1</a><a>x</a></r>"#, r#"<r><a>1</a><a>2</a></r>"#] {
             assert_eq!(verdicts(&set, &plan, doc).0, pc == "lax", "1.0 {pc}: {doc}");
         }
     }
