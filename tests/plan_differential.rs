@@ -93,6 +93,14 @@ fn build_plan(set: &SchemaSet) -> (PlanData, BuildReport) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // The mutator takes any document: text and attribute values whose first
+    // character is not ASCII (a mutation once split one inside a character).
+    let mut mutants = 0;
+    mutate(
+        "<r a=\"\u{e9}t\u{e9}\"><v>\u{e9}\u{20ac}x</v><v>\u{1f600}</v></r>",
+        |_, _| mutants += 1,
+    );
+    assert!(mutants > 0);
     if args.iter().any(|a| a == "--emitted") {
         EMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
         println!("(every plan through the generated tables' text)");
@@ -1051,17 +1059,27 @@ fn mutate(d: &str, mut f: impl FnMut(&str, &str)) {
             if let Some((idx, _)) = t.char_indices().last() {
                 f("value truncated", &splice(d, a, b, &t[..idx]));
             }
-            if t.len() > 1 {
+            // After the first character, which may take more than a byte.
+            if let Some(n) = t
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .filter(|&n| t.len() > n)
+            {
                 f(
                     "value split by a comment",
-                    &splice(d, a + 1, a + 1, "<!---->"),
+                    &splice(d, a + n, a + n, "<!---->"),
                 );
             }
         }
     }
     f("trailing text", &format!("{d}x"));
     f("trailing element", &format!("{d}<zzz/>"));
-    f("truncated", &d[..d.len() / 2]);
+    let mut half = d.len() / 2;
+    while !d.is_char_boundary(half) {
+        half -= 1;
+    }
+    f("truncated", &d[..half]);
 }
 
 // ---------------------------------------------------------------------------
