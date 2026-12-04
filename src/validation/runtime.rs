@@ -3533,8 +3533,18 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // `xsi:type` (which need not resolve) nor its `xsi:nil` (which need
         // not be a boolean) is checked, and its schema location hints are
         // not read; it is handled as its other attributes are below.
+        //
+        // An `xsi:` name other than those four is assessed as any other
+        // attribute is, against the governing type: with type alternatives
+        // that is the selected type (§3.3.4.6, governing type definition
+        // clauses 3 and 4), so it waits with the others below.
+        #[cfg(feature = "xsd11")]
+        let xsi_waits = ev_state.has_type_alternatives && !is_builtin_xsi_name(local_name);
+        #[cfg(not(feature = "xsd11"))]
+        let xsi_waits = false;
         if namespace == Some(well_known::XSI_NAMESPACE)
             && ev_state.process_contents != ContentProcessing::Skip
+            && !xsi_waits
         {
             // Among E's [attributes], which type alternatives see (§3.12.4
             // clause 1.1.2).
@@ -3807,20 +3817,41 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 // Anything reaching here is an undeclared attribute on a
                 // simple-typed element.
                 self.current_state = ValidatorState::Attribute;
-                let attr_name = self.schema_set.name_table.resolve(local_name);
-                self.report_error(
-                    "cvc-complex-type.3.2.1",
-                    format!(
-                        "Attribute '{}' is not allowed on a simple-typed element",
-                        attr_name
-                    ),
-                );
-                let mut result = SchemaInfo::invalid();
-                result.schema_error_codes = vec!["cvc-complex-type.3.2.1"];
+                let result = self.report_attribute_on_simple_type(local_name, namespace);
                 self.post_process_attribute(local_name, namespace, value, &result);
                 AttributeOwnerType::NotAllowed(result)
             }
         }
+    }
+
+    /// An attribute on an element whose governing type is simple: Structures
+    /// §3.3.4.4 Element Locally Valid (Type) clause 3.1.1, "E.\[attributes\]
+    /// is empty, except for attributes named xsi:type, xsi:nil,
+    /// xsi:schemaLocation, or xsi:noNamespaceSchemaLocation" — reported as
+    /// cvc-complex-type.3.2.1, no attribute use matching it.
+    fn report_attribute_on_simple_type(
+        &mut self,
+        local_name: NameId,
+        namespace: Option<NameId>,
+    ) -> SchemaInfo {
+        let attr_name = self.schema_set.name_table.resolve(local_name);
+        let message = if namespace == Some(well_known::XSI_NAMESPACE) {
+            format!(
+                "Attribute '{}' of the XML Schema instance namespace is not allowed on a \
+                 simple-typed element (only type, nil, schemaLocation and \
+                 noNamespaceSchemaLocation are)",
+                attr_name
+            )
+        } else {
+            format!(
+                "Attribute '{}' is not allowed on a simple-typed element",
+                attr_name
+            )
+        };
+        self.report_error("cvc-complex-type.3.2.1", message);
+        let mut result = SchemaInfo::invalid();
+        result.schema_error_codes = vec!["cvc-complex-type.3.2.1"];
+        result
     }
 
     /// Validate the attribute against the governing complex type, then fold the
@@ -4140,8 +4171,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// element's attributes — the collected ones, the `xsi:` (and accepted
     /// `xml:`) ones, and the CTA-visible inherited ones; when an alternative
     /// selects a different type, the governing type and content model on the
-    /// stack top are switched. Returns the (possibly switched) governing type,
-    /// whether it changed, and whether an alternative was selected at all.
+    /// stack top are switched — unless an `xsi:type` applied at element start
+    /// overrides the selected type, which then stays the governing type
+    /// (Structures 1.1 §3.3.4.1, governing type definition: "3 An
+    /// ·instance-specified type definition· which ·overrides· the ·selected
+    /// type definition· of E. 4 The ·selected type definition· of E.").
+    /// Returns the (possibly switched) governing type, whether it changed,
+    /// and whether an alternative was selected at all.
     #[cfg(feature = "xsd11")]
     fn evaluate_conditional_type_assignment(
         &mut self,
@@ -4150,9 +4186,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let mut st = schema_type;
         let mut switched = false;
         let mut selected = false;
+        let mut xsi_governs = false;
         let unlisted = std::mem::take(&mut self.cta_unlisted_attributes);
         if let Some(ev_state) = self.validation_stack.last() {
             if let Some(elem_key) = ev_state.element_decl {
+                let xsi_applied = ev_state.type_source == Some(TypeSource::XsiType);
                 // §3.12.4 clause 1.1.2: "E's [attributes]" — those
                 // collected for validation after the selection, and the
                 // `xsi:` (and accepted `xml:`) ones, validated already.
@@ -4185,7 +4223,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 self.report_expression_warnings(raised);
                 if let Some(new_type_key) = new_type {
                     selected = true;
-                    if Some(new_type_key) != st {
+                    xsi_governs = xsi_applied
+                        && st.is_some_and(|xsi| {
+                            self.xsi_type_overrides_selected(xsi, new_type_key, elem_key)
+                        });
+                    if !xsi_governs && Some(new_type_key) != st {
                         let (content_state, content_type) =
                             self.init_content_model(Some(new_type_key));
                         st = Some(new_type_key);
@@ -4199,18 +4241,68 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 }
             }
         }
-        // Track CTA selection on ev_state regardless of type change.
-        // Preserve XsiType as the governing source when xsi:type was
-        // applied — per spec xsi:type takes precedence over CTA.
+        // Track CTA selection on ev_state regardless of type change. The
+        // source stays XsiType only when the xsi:type overrides the selected
+        // type and so governs.
         if selected {
             if let Some(ev) = self.validation_stack.last_mut() {
                 ev.cta_selected = true;
-                if ev.type_source != Some(TypeSource::XsiType) {
+                if !xsi_governs {
                     ev.type_source = Some(TypeSource::TypeAlternative);
                 }
             }
         }
         (st, switched, selected)
+    }
+
+    /// Element Locally Valid (Element) clause 4 (Structures 1.1 §3.3.4.3): "If
+    /// E has an ·instance-specified type definition· T, then T ·overrides· the
+    /// ·selected type definition· of E" — T is ·validly substitutable· for it,
+    /// subject to the {disallowed substitutions} of the declaration
+    /// (§3.3.4.2). Checked as `resolve_xsi_type` checks `xsi:type` against the
+    /// declared type at element start; when T does not override, the error is
+    /// reported, the element is invalid, and `false` is returned.
+    #[cfg(feature = "xsd11")]
+    fn xsi_type_overrides_selected(
+        &mut self,
+        xsi: TypeKey,
+        selected: TypeKey,
+        elem_key: ElementKey,
+    ) -> bool {
+        let (block, _) = crate::compiler::substitution::effective_element_constraints(
+            self.schema_set,
+            &self.schema_set.arenas.elements[elem_key],
+        );
+        let mut combined_block = block.element_block_mask();
+        if let TypeKey::Complex(k) = selected {
+            if let Some(ct) = self.schema_set.arenas.complex_types.get(k) {
+                combined_block |= ct.block.element_block_mask();
+            }
+        }
+        let derived = self
+            .schema_set
+            .is_type_derived_from(xsi, selected, DerivationSet::empty());
+        let (constraint, message) = if !derived {
+            (
+                "cvc-elt.4.2",
+                "xsi:type does not derive from the type the type alternatives select",
+            )
+        } else if !combined_block.is_empty()
+            && !self
+                .schema_set
+                .is_type_derived_from(xsi, selected, combined_block)
+        {
+            (
+                "cvc-elt.4.3",
+                "xsi:type is not validly substitutable for the type the type alternatives \
+                 select (blocked by 'block' attribute)",
+            )
+        } else {
+            return true;
+        };
+        self.report_error(constraint, message);
+        self.mark_current_invalid();
+        false
     }
 
     /// End-of-attributes step: §3.12.4 / §3.3.4.4 (XSD 1.1) — when type
@@ -6714,12 +6806,23 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         self.validate_unknown_xsi_attribute(local_name, value)
     }
 
-    /// Unknown `xsi:*` attributes go through normal wildcard validation.
+    /// Unknown `xsi:*` attributes go through normal wildcard validation. On
+    /// an element of a simple type they are not allowed: Structures §3.3.4.4
+    /// Element Locally Valid (Type) clause 3.1.1, "E.\[attributes\] is empty,
+    /// except for attributes named xsi:type, xsi:nil, xsi:schemaLocation, or
+    /// xsi:noNamespaceSchemaLocation" — reported as any other attribute on a
+    /// simple-typed element is.
     fn validate_unknown_xsi_attribute(&mut self, local_name: NameId, value: &str) -> SchemaInfo {
         let ct_key = match self.validation_stack.last() {
             Some(ev) => match ev.schema_type {
                 Some(TypeKey::Complex(ct)) => ct,
-                _ => return SchemaInfo::empty(),
+                Some(TypeKey::Simple(_)) => {
+                    return self.report_attribute_on_simple_type(
+                        local_name,
+                        Some(well_known::XSI_NAMESPACE),
+                    );
+                }
+                None => return SchemaInfo::empty(),
             },
             None => return SchemaInfo::empty(),
         };
@@ -7923,11 +8026,33 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         let ct_key = match schema_type {
             Some(TypeKey::Complex(k)) => k,
-            _ => {
-                // Non-complex type (e.g. simple type selected by CTA):
-                // no attribute declarations exist, but we must produce one
-                // result per collected attribute to keep the 1:1 invariant
-                // with the typed builder's deferred_attr_refs.
+            Some(TypeKey::Simple(_)) => {
+                // A simple type selected: no attribute is allowed but the
+                // four `xsi:` ones, validated already (Element Locally Valid
+                // (Type) clause 3.1.1); the ones the caller asked to skip are
+                // skipped, as without type alternatives. One result per
+                // collected attribute keeps the 1:1 invariant with the typed
+                // builder's deferred_attr_refs.
+                for (i, (namespace, local_name, value)) in collected.iter().enumerate() {
+                    self.current_attribute = Some((*namespace, *local_name));
+                    let info = if skip_requested.contains(&i) {
+                        self.record_skipped_attribute(*local_name, *namespace);
+                        SchemaInfo::empty()
+                    } else {
+                        let info = self.report_attribute_on_simple_type(*local_name, *namespace);
+                        self.post_process_attribute(*local_name, *namespace, value, &info);
+                        self.fold_attribute_validity(&info);
+                        info
+                    };
+                    self.current_attribute = None;
+                    self.deferred_attribute_results.push(info);
+                }
+                return;
+            }
+            None => {
+                // No governing type: one empty result per collected attribute
+                // keeps the 1:1 invariant with the typed builder's
+                // deferred_attr_refs.
                 for &i in &skip_requested {
                     if let Some((namespace, local_name, _)) = collected.get(i) {
                         self.current_attribute = Some((*namespace, *local_name));
@@ -8875,6 +9000,15 @@ fn resolve_list_qname_members(
     }
 }
 
+/// One of the four attributes of the XML Schema instance namespace that every
+/// element may carry (Structures §3.3.4.4 clause 3.1.1; §3.2.7).
+#[cfg(feature = "xsd11")]
+fn is_builtin_xsi_name(local_name: NameId) -> bool {
+    local_name == well_known::XSI_TYPE
+        || local_name == well_known::XSI_NIL
+        || local_name == well_known::XSI_SCHEMA_LOCATION
+        || local_name == well_known::XSI_NO_NAMESPACE_SCHEMA_LOCATION
+}
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;

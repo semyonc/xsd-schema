@@ -236,6 +236,34 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Under XSD 1.1, an `xsi:type` on an element with type alternatives was
+  replaced by the type the alternatives select: with
+  `<xs:alternative type="xs:decimal"/>`, `<b xsi:type="xs:int">5.5</b>` was
+  valid. Structures 1.1 §3.3.4.1, governing type definition: "3 An
+  ·instance-specified type definition· which ·overrides· the ·selected type
+  definition· of E. 4 The ·selected type definition· of E."; §3.3.4.3
+  clause 4: "If E has an ·instance-specified type definition· T, then T
+  ·overrides· the ·selected type definition· of E." An `xsi:type` that
+  overrides the selected type now governs, and the element's attributes are
+  assessed against it; one that does not (`<c xsi:type="xs:int">5</c>` where
+  the alternative selects an extension of `xs:int`) makes the element
+  invalid (`cvc-elt.4.2`, or `cvc-elt.4.3` where a `block` stops it). Every
+  earlier release has the defect.
+- An attribute of the XML Schema instance namespace other than `xsi:type`,
+  `xsi:nil`, `xsi:schemaLocation` and `xsi:noNamespaceSchemaLocation` was
+  accepted on an element of a simple type: with `s` of type `xs:int`,
+  `<s xsi:bogus="1">5</s>` was valid, also where `xsi:type` names a simple
+  type. Structures §3.3.4.4 Element Locally Valid (Type) clause 3.1.1:
+  "E.[attributes] is empty, except for attributes named xsi:type, xsi:nil,
+  xsi:schemaLocation, or xsi:noNamespaceSchemaLocation". Such an element is
+  now invalid (`cvc-complex-type.3.2.1`, as for any other attribute on a
+  simple-typed element); inside skipped content nothing changes. Under XSD
+  1.1, with type alternatives, such an attribute is now assessed against the
+  selected type, as the other attributes are (it was assessed against the
+  declared type), and where the selected type is simple every attribute but
+  those four is refused: with `<xs:alternative test="@k = 'i'"
+  type="xs:int"/>`, `<e k="i">5</e>` was valid and is now invalid. Every
+  earlier release has the defect.
 - The patterns of a `<simpleContent>` restriction were not compiled with the
   schema: a malformed one (`[a`) compiled, and every value was then refused;
   and in an XSD 1.0 schema they were read as XSD 1.1 patterns (`\d` with the
