@@ -118,6 +118,15 @@ fn validate_complex_extension(
                     ));
                 }
 
+                // XSD 1.1 clause 1.6 for attributes: a name a restriction
+                // further up prohibited keeps its type there.
+                super::attributes::validate_attribute_locally_declared_types(
+                    schema_set,
+                    type_def,
+                    base_complex_key,
+                    "cos-ct-extends",
+                )?;
+
                 // src-ct.2 (§3.4.6.2): when the derived type uses <xs:simpleContent>
                 // and the <xs:extension> alternative, the base's {content type}
                 // must be either a simple type (clause 2.1.3 requires a simple-type

@@ -13,7 +13,7 @@ use super::{
     is_type_derived_from, DerivationStats,
 };
 use crate::error::SchemaError;
-use crate::ids::AttributeGroupKey;
+use crate::ids::{AttributeGroupKey, TypeKey};
 use crate::parser::frames::AttributeUseKind;
 use crate::schema::SchemaSet;
 
@@ -230,6 +230,13 @@ pub(super) fn validate_all_redefine_attribute_group_restrictions(
         // or via the base's effective {attribute wildcard}. Also applies the
         // clause 3(b) type-subsumption check for directly-matched pairs.
         let mut failed = false;
+        // A declaration with neither a `type` nor an inline simple type has
+        // `xs:anySimpleType` (§3.2.2.1): leaving the redefining group's
+        // declaration untyped does not keep the original's type.
+        let any_simple = TypeKey::Simple(schema_set.builtin_types().any_simple_type);
+        let type_of = |a: &EffectiveAttributeUse| {
+            a.resolved_type.or_else(|| a.typeless.then_some(any_simple))
+        };
         for da in &derived_attrs {
             // (a) Direct match by (namespace, name).
             if let Some(ba) = base_attrs
@@ -238,7 +245,7 @@ pub(super) fn validate_all_redefine_attribute_group_restrictions(
             {
                 // Type tightening (clause 3(b)): derived type must equal or
                 // be derived from base type when both are resolved.
-                if let (Some(dt), Some(bt)) = (da.resolved_type, ba.resolved_type) {
+                if let (Some(dt), Some(bt)) = (type_of(da), type_of(ba)) {
                     if dt != bt && !is_type_derived_from(schema_set, dt, bt) {
                         let attr_name_str = schema_set.name_table.resolve(da.name).to_string();
                         errors.push(make_redefine_attr_group_restriction_error(

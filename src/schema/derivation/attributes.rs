@@ -19,6 +19,9 @@ pub(super) struct EffectiveAttributeUse {
     pub(super) target_namespace: Option<NameId>,
     pub(super) use_kind: AttributeUseKind,
     pub(super) resolved_type: Option<TypeKey>,
+    /// Whether the declaration has no type (no `type`, no inline simple
+    /// type): its {type definition} is `xs:anySimpleType` (§3.2.2.1).
+    pub(super) typeless: bool,
     pub(super) fixed_value: Option<String>,
     /// The declaration the fixed value was written on — the use's own
     /// `<attribute>`, or the referenced declaration (its namespace bindings
@@ -64,6 +67,16 @@ pub(super) fn resolve_single_attribute_use(
         (n, ns)
     };
 
+    // A declaration with neither a `type` nor an inline simple type: the
+    // use's own for a local declaration, the referenced one's for a `ref`.
+    let typeless = match &attr_use.attribute.ref_name {
+        None => attr_use.attribute.type_ref.is_none() && attr_use.attribute.inline_type.is_none(),
+        Some(_) => resolved
+            .and_then(|r| r.resolved_ref)
+            .and_then(|ref_key| schema_set.arenas.attributes.get(ref_key))
+            .is_some_and(|decl| decl.type_ref.is_none() && decl.inline_type.is_none()),
+    };
+
     // Prefer the use's resolved_type; fall back to the global declaration's type.
     let resolved_type = resolved.and_then(|r| r.resolved_type).or_else(|| {
         resolved
@@ -103,6 +116,7 @@ pub(super) fn resolve_single_attribute_use(
         target_namespace,
         use_kind: attr_use.use_kind,
         resolved_type,
+        typeless,
         fixed_value,
         fixed_source,
         default_value,
@@ -1104,6 +1118,60 @@ fn complex_type_has_no_attribute_wildcard_source(
 ///
 /// derivation-ok-restriction clause 4: Attribute types in T must be validly
 /// substitutable for those in B.
+/// XSD 1.1: each attribute use a complex type declares (its own and its
+/// attribute groups') has a type validly substitutable for the ·locally
+/// declared type· the name has within the base type, found down the base's
+/// chain (`SchemaSet::attribute_locally_declared_type`) — also a name a
+/// restriction between them prohibited. Derivation Valid (Extension)
+/// §3.4.6.2 clause 1.6: "its ·locally declared type· within T is ·validly
+/// substitutable· for the ·locally declared type· within B, ·without
+/// limitation·"; Derivation Valid (Restriction, Complex) §3.4.6.3 clause 4:
+/// "… subject to the blocking keywords {extension, list, union}" (of which
+/// none bears on a simple type). An untyped use has `xs:anySimpleType`
+/// (§3.2.2.1). XSD 1.0 has no ·locally declared type·.
+pub(super) fn validate_attribute_locally_declared_types(
+    schema_set: &SchemaSet,
+    derived: &crate::arenas::ComplexTypeDefData,
+    base_key: crate::ids::ComplexTypeKey,
+    constraint: &'static str,
+) -> SchemaResult<()> {
+    if schema_set.is_xsd10() {
+        return Ok(());
+    }
+    let any_simple = TypeKey::Simple(schema_set.builtin_types().any_simple_type);
+    for attr in collect_effective_attribute_uses(schema_set, derived) {
+        if attr.use_kind == AttributeUseKind::Prohibited {
+            continue;
+        }
+        let Some(own) = attr
+            .resolved_type
+            .or_else(|| attr.typeless.then_some(any_simple))
+        else {
+            continue;
+        };
+        let Some(declared) =
+            schema_set.attribute_locally_declared_type(base_key, attr.name, attr.target_namespace)
+        else {
+            continue;
+        };
+        if own == declared || is_type_derived_from(schema_set, own, declared) {
+            continue;
+        }
+        let (location, type_name) = type_error_context(schema_set, derived);
+        return Err(SchemaError::structural(
+            constraint,
+            format!(
+                "Complex type '{}': attribute '{}' has a type that is not validly substitutable for \
+                 the type a base type declares for it",
+                type_name,
+                schema_set.name_table.resolve(attr.name)
+            ),
+            location,
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_attribute_restriction(
     schema_set: &SchemaSet,
     derived: &crate::arenas::ComplexTypeDefData,
@@ -1129,6 +1197,14 @@ pub(super) fn validate_attribute_restriction(
         Some(TypeKey::Complex(key)) => Some(key),
         _ => None,
     };
+    if let Some(base_key) = base_key {
+        validate_attribute_locally_declared_types(
+            schema_set,
+            derived,
+            base_key,
+            "derivation-ok-restriction",
+        )?;
+    }
     let base_wildcard_cell = std::cell::OnceCell::new();
     let base_wildcard = || {
         base_wildcard_cell
@@ -1183,7 +1259,14 @@ pub(super) fn validate_attribute_restriction(
         }
     }
 
-    // Check clause 4: attribute type derivation
+    // Check clause 4: attribute type derivation. A declaration without a
+    // type has xs:anySimpleType (§3.2.2.1): a restriction cannot drop the
+    // base's type by leaving its own declaration untyped.
+    let any_simple = TypeKey::Simple(schema_set.builtin_types().any_simple_type);
+    let type_of = |attr: &EffectiveAttributeUse| {
+        attr.resolved_type
+            .or_else(|| attr.typeless.then_some(any_simple))
+    };
     for derived_attr in &derived_attrs {
         // §3.4.2.3: an <attribute> with use="prohibited" contributes no
         // attribute use to {attribute uses} — it only removes the base's.
@@ -1191,7 +1274,7 @@ pub(super) fn validate_attribute_restriction(
         if derived_attr.use_kind == AttributeUseKind::Prohibited {
             continue;
         }
-        let Some(derived_type_key) = derived_attr.resolved_type else {
+        let Some(derived_type_key) = type_of(derived_attr) else {
             continue;
         };
 
@@ -1199,7 +1282,7 @@ pub(super) fn validate_attribute_restriction(
             a.name == derived_attr.name && a.target_namespace == derived_attr.target_namespace
         });
         let Some(base_attr) = base_attr else { continue };
-        let Some(base_type_key) = base_attr.resolved_type else {
+        let Some(base_type_key) = type_of(base_attr) else {
             continue;
         };
 

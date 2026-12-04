@@ -236,6 +236,22 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- A complex type restriction could drop an attribute's type by declaring
+  the attribute without one: with a base declaring `a` of `xs:int`, a
+  restriction with `<xs:attribute name="a"/>` compiled, and `a="x"` was
+  then valid for it. An attribute declaration without a type has
+  `xs:anySimpleType` (Structures §3.2.2.1), which is not derived from
+  `xs:int`; §3.4.6.3 Derivation Valid (Restriction, Complex) clause 4 asks
+  that the restriction's type be validly substitutable for the base's. Such
+  schemas are now refused with `derivation-ok-restriction`, and an
+  attribute group that `xs:redefine` restricts in the same way with
+  `src-redefine` (its clause 7.2.2 points to the same rule). Under XSD 1.1
+  the same holds for a name a restriction further up prohibited (its
+  ·locally declared type· is still the one the base declares): a type that
+  extends or restricts such a restriction and declares the attribute again
+  with a type not derived from the base's is now refused
+  (`cos-ct-extends`, `derivation-ok-restriction`; §3.4.6.2 clause 1.6).
+  Every earlier release has the defect.
 - Under XSD 1.1, an attribute that an attribute wildcard takes, with a
   global declaration, was not checked against the type a base type declares
   for its name: with a base type declaring `t:a` of `xs:int` and a lax
