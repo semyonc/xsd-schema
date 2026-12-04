@@ -649,8 +649,14 @@ fn handle_start_element(
             }
         }
     }
-    let (xsd_attrs, foreign_attrs) =
+    let (mut xsd_attrs, foreign_attrs) =
         categorize_attributes(parsed_attrs, state.ns_context.name_table());
+    if state.is_in_xsd_namespace(element_ns) {
+        crate::parser::attrs::collapse_schema_attribute_values(
+            &mut xsd_attrs,
+            state.ns_context.name_table(),
+        );
+    }
     let attr_map = AttributeMap::new(xsd_attrs);
 
     // Chameleon include (§4.2.3 clause 2.3): if this is the root `<xs:schema>`

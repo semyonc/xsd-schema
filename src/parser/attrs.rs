@@ -158,6 +158,37 @@ pub fn categorize_attributes(
     (xsd_attrs, foreign_attrs)
 }
 
+/// The ·actual value· of the schema-document attributes of an XSD element:
+/// the attribute's normalized value with respect to its type in the schema for
+/// schema documents (Structures §3.1.3; Datatypes §4.3.6). Every such type is
+/// `whiteSpace="collapse"` (names, QNames, URIs, the derivation, namespace and
+/// keyword sets, booleans, numbers) but those of `value` (a facet's: the base
+/// type's), `fixed` and `default` (the declaration's type), and of the XPath
+/// expressions `xpath` and `test`, which keep their value as written.
+pub(crate) fn collapse_schema_attribute_values(
+    attrs: &mut [ParsedAttribute],
+    name_table: &NameTable,
+) {
+    let kept: Vec<NameId> = ["value", "fixed", "default", "xpath", "test"]
+        .into_iter()
+        .filter_map(|name| name_table.get(name))
+        .collect();
+    for attr in attrs {
+        if attr.namespace.is_some() || kept.contains(&attr.local_name) {
+            continue;
+        }
+        let collapsed = crate::types::facets::normalize_whitespace(
+            &attr.value,
+            crate::types::facets::WhitespaceMode::Collapse,
+        );
+        // Compared as strings: one #x9, #xA or #xD written as a character
+        // reference becomes one #x20, which keeps the length.
+        if collapsed != attr.value {
+            attr.value = collapsed.into_owned();
+        }
+    }
+}
+
 /// Attribute lookup helper
 pub struct AttributeMap {
     attrs: Vec<ParsedAttribute>,

@@ -236,6 +236,22 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- The attributes of schema documents were read as written where their types
+  in the schema for schema documents collapse white space: a component
+  `name=" Small"` was the name `" Small"` (so `xsi:type="t:Small"` found no
+  type), `block=" #all "` and `namespace=" ##other "` were refused,
+  `use=" required "`, `processContents=" lax "`, `mode=" suffix "` and
+  `id=" x "` likewise, `targetNamespace=" urn:t "` was the namespace
+  `" urn:t "`, and under XSD 1.1 `xpathDefaultNamespace=" ##targetNamespace "`
+  was read as a URI (an unprefixed selector then missed every element, and a
+  duplicate key went undetected). Structures §3.1.3: a property's value is
+  the attribute's ·actual value·, normalized as its type says (Datatypes
+  §4.3.6: collapse). The attributes of the XSD elements are now collapsed,
+  except `value`, `fixed`, `default` (normalized by the type they are values
+  of) and the XPath expressions `xpath` and `test`. A local element
+  declaration's `form` was not checked at all (`form="bogus"` compiled); it
+  is now `qualified` or `unqualified`, as an attribute declaration's is.
+  Every earlier release has the defect.
 - The names in an identity constraint's `selector` and `field` were read as
   Unicode letters and digits instead of XML's name characters: a field
   `@id&#x1680;` (U+1680 is a name character) was refused as a syntax error,

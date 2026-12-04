@@ -494,8 +494,11 @@ fn a_directive_stays_one_line() {
 #[test]
 fn a_location_with_a_line_break_is_only_a_warning_line() {
     // An import whose location holds a line break (a character reference
-    // in the attribute) and names no file: a warning, which the build
-    // prints on one line.
+    // in the attribute) and names no file: a warning, on one line. The
+    // attribute is an `xs:anyURI`, whose white space collapses (Datatypes
+    // §4.3.6), so the line break reaches the warning as a space; a warning
+    // with one would be printed on one line all the same
+    // (`a_directive_stays_one_line`).
     let dir = TempDir::new("linebreak");
     let main = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
       <xs:import namespace="urn:x" schemaLocation="x&#10;cargo:rustc-env=INJECTED=1"/>
@@ -506,10 +509,13 @@ fn a_location_with_a_line_break_is_only_a_warning_line() {
     c.schema("main.xsd").module("m");
     let g = c.generate(dir.path()).expect("generate");
     assert!(
-        g.warnings.iter().any(|w| w.contains('\n')),
+        g.warnings
+            .iter()
+            .any(|w| w.contains("x cargo:rustc-env=INJECTED=1")),
         "{:?}",
         g.warnings
     );
+    assert!(g.warnings.iter().all(|w| !w.contains('\n')));
     assert!(g.warnings.iter().all(|w| !one_line(w).contains('\n')));
 }
 

@@ -96,6 +96,9 @@ impl ElementFrame {
             attrs.get_value_by_name(name_table, "final"),
         )?;
 
+        // `form` is `xs:formChoice` (qualified | unqualified), as on an
+        // attribute declaration.
+        validate_attr_value(attrs, name_table, "form", parse_form)?;
         let form = attrs
             .get_value_by_name(name_table, "form")
             .map(String::from);
