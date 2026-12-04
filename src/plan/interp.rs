@@ -243,6 +243,9 @@ pub struct Scratch {
     uniques: HashSet<(u32, u64)>,
     unique_counter: u32,
     norm: String,
+    /// Whether the document has declared the schema-instance namespace
+    /// (only then can an element have `xsi:type` or `xsi:nil`).
+    xsi_bound: bool,
     /// The reader's buffers, lent to the reader of each document.
     reader: WfBuffers,
 }
@@ -266,6 +269,7 @@ impl Scratch {
             uniques: HashSet::new(),
             unique_counter: 0,
             norm: String::new(),
+            xsi_bound: false,
             reader: WfBuffers::default(),
         }
     }
@@ -278,6 +282,7 @@ impl Scratch {
         self.ids.clear();
         self.uniques.clear();
         self.unique_counter = 0;
+        self.xsi_bound = false;
     }
 
     /// The namespace id of a prefix (the empty one: the default namespace).
@@ -546,10 +551,108 @@ fn start<T: ValueTier>(
         tier.stopped(Stop::Child(child_id));
         return Err(Construct);
     }
-    let ty = plan.types.get(child.ty as usize).ok_or(Construct)?;
-    if ty.content == Content::Uncovered {
-        tier.stopped(Stop::Type(child.ty));
-        return Err(Construct);
+    if spans.is_empty() {
+        // The common tag: no attribute, so no `xsi:type` or `xsi:nil`. What
+        // only a tag with attributes needs stays out of line, so that this
+        // path costs what it did before the plan read `xsi:` attributes
+        // (measured in executed instructions per document).
+        return open(
+            plan,
+            reader,
+            tag,
+            &[],
+            (child_id, child),
+            (child.ty, false),
+            parent_unique,
+            (scope_len, scope_bytes),
+            s,
+            tier,
+        );
+    }
+    open_attributed(
+        plan,
+        reader,
+        tag,
+        spans,
+        (child_id, child),
+        parent_unique,
+        (scope_len, scope_bytes),
+        s,
+        tier,
+    )
+}
+
+/// [`open`] for a tag with attributes: `xsi:type` and `xsi:nil` first (the
+/// type they give governs the other attributes), when the document binds
+/// the schema-instance namespace.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn open_attributed<T: ValueTier>(
+    plan: &PlanRef<'_>,
+    reader: &SliceWfReader<'_>,
+    tag: &str,
+    spans: &[AttrSpan],
+    (child_id, child): (u32, &ChildPlan),
+    parent_unique: Option<(u32, u32)>,
+    scope: (u32, u32),
+    s: &mut Scratch,
+    tier: &mut T,
+) -> Step {
+    let governing = if s.xsi_bound && child_id != plan.skip_child {
+        instance_attributes(
+            plan,
+            reader,
+            tag,
+            spans,
+            (child_id, child),
+            parent_unique.is_some(),
+            s,
+            tier,
+        )?
+    } else {
+        (child.ty, false)
+    };
+    open(
+        plan,
+        reader,
+        tag,
+        spans,
+        (child_id, child),
+        governing,
+        parent_unique,
+        scope,
+        s,
+        tier,
+    )
+}
+
+/// The rest of [`start`]: the element of the child plan `child_id`,
+/// governed by the type plan `ty_id` (and ·nilled· when `nilled`), checks
+/// its attributes `spans` and is pushed.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn open<T: ValueTier>(
+    plan: &PlanRef<'_>,
+    reader: &SliceWfReader<'_>,
+    tag: &str,
+    spans: &[AttrSpan],
+    (child_id, child): (u32, &ChildPlan),
+    (ty_id, nilled): (u32, bool),
+    parent_unique: Option<(u32, u32)>,
+    (scope_len, scope_bytes): (u32, u32),
+    s: &mut Scratch,
+    tier: &mut T,
+) -> Step {
+    use UnknownReason::*;
+    let ty = plan.types.get(ty_id as usize).ok_or(Construct)?;
+    match ty.content {
+        Content::Uncovered => {
+            tier.stopped(Stop::Type(ty_id));
+            return Err(Construct);
+        }
+        // cvc-type.2.
+        Content::Abstract => return Err(Structure),
+        _ => {}
     }
     // A value constraint is checked on simple content only (the builder
     // leaves other declarations with one uncovered).
@@ -575,12 +678,28 @@ fn start<T: ValueTier>(
             reader,
             tag,
             spans,
-            (child.ty, uses, ty.awild),
+            (ty_id, uses, ty.awild),
             ty.required,
             parent_unique,
             s,
             tier,
         )?;
+    }
+    if nilled {
+        // A ·nilled· element: no character or element children
+        // (cvc-elt.3.2.1), no value to check, nothing for its `xs:unique`.
+        s.stack.push(Frame {
+            content: Content::Empty,
+            flags: 0,
+            state: NONE,
+            check: NONE,
+            value: NONE,
+            unique: NONE,
+            unique_inst: 0,
+            scope_len,
+            scope_bytes,
+        });
+        return Ok(());
     }
     let unique_inst = if child.unique != NONE {
         s.unique_counter += 1;
@@ -600,6 +719,118 @@ fn start<T: ValueTier>(
         scope_bytes,
     });
     Ok(())
+}
+
+/// `xsi:type` and `xsi:nil` on an element of the child plan `child_id`:
+/// the type plan that governs it and whether it is ·nilled·, as the
+/// runtime decides them (`resolve_declared_element_type`). The plan covers
+/// an `xsi:type` naming a type of the declaration's set (`ChildPlan::xsi`),
+/// on a declaration without a value constraint and outside a narrow
+/// `xs:unique`; `xsi:nil` on a declaration; any other case answers
+/// `Unknown`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn instance_attributes<T: ValueTier>(
+    plan: &PlanRef<'_>,
+    reader: &SliceWfReader<'_>,
+    tag: &str,
+    spans: &[AttrSpan],
+    (child_id, child): (u32, &ChildPlan),
+    in_unique: bool,
+    s: &Scratch,
+    tier: &mut T,
+) -> Result<(u32, bool), UnknownReason> {
+    use UnknownReason::*;
+    let (mut xsi_type, mut xsi_nil) = (None, None);
+    for span in spans.iter().filter(|a| a.kind == AttrKind::Attribute) {
+        let prefix = span.prefix(tag.as_bytes());
+        if prefix.is_empty() || s.resolve(prefix) != Some(XSI_NS) {
+            continue;
+        }
+        let slot = match span.local(tag.as_bytes()) {
+            b"type" => &mut xsi_type,
+            b"nil" => &mut xsi_nil,
+            _ => continue, // the other attributes' turn
+        };
+        if slot.replace(span).is_some() {
+            // The same attribute twice under two prefixes.
+            return Err(Construct);
+        }
+    }
+    if xsi_type.is_none() && xsi_nil.is_none() {
+        return Ok((child.ty, false));
+    }
+    if child_id == plan.lax_child {
+        // No declaration: `xsi:nil` is an attribute of its own, and
+        // `xsi:type` the governing type with no declared one (not covered).
+        let local: &[u8] = if xsi_type.is_some() { b"type" } else { b"nil" };
+        tier.stopped(Stop::Xsi(local));
+        return Err(Construct);
+    }
+    let version = reader.quick_xml_version();
+    let mut nilled = false;
+    if let Some(span) = xsi_nil {
+        let value = span.value_in(tag, version).map_err(|_| Reader)?;
+        // An xs:boolean: its white space collapsed, then one of four
+        // literals (the runtime nils on "true" and "1").
+        nilled = match value.trim_matches(|c: char| c.is_ascii() && is_xml_space(c as u8)) {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return Err(Value),
+        };
+        // cvc-elt.3.1: only a nillable declaration takes it.
+        if child.flags & CHILD_NILLABLE == 0 {
+            return Err(Structure);
+        }
+        // cvc-elt.3.2.2.
+        if nilled && child.flags & CHILD_FIXED != 0 {
+            return Err(Structure);
+        }
+    }
+    let mut ty = child.ty;
+    if let Some(span) = xsi_type {
+        if child.xsi == NONE
+            || child.flags & (CHILD_DEFAULT | CHILD_FIXED) != 0
+            || child.unique != NONE
+            || in_unique
+        {
+            tier.stopped(Stop::Xsi(b"type"));
+            return Err(Construct);
+        }
+        let value = span.value_in(tag, version).map_err(|_| Reader)?;
+        // An xs:QName: white space collapsed, then a prefix the element
+        // has in scope (none: the default namespace) and a local name.
+        let v = value.trim_matches(|c: char| c.is_ascii() && is_xml_space(c as u8));
+        if v.starts_with(char::is_whitespace) || v.ends_with(char::is_whitespace) {
+            // The runtime trims Unicode white space (U+1680 is also a name
+            // character): not read the same way.
+            tier.stopped(Stop::Xsi(b"type"));
+            return Err(Construct);
+        }
+        let (prefix, local) = match v.split_once(':') {
+            Some((p, l)) if !p.is_empty() => (p.as_bytes(), l.as_bytes()),
+            Some(_) => return Err(Construct),
+            None => (&[][..], v.as_bytes()),
+        };
+        let ns = match s.resolve(prefix) {
+            Some(ns) if ns != XSI_NS => ns,
+            _ => return Err(Construct),
+        };
+        // A name the plan has (an NCName of the schema), and a type of the
+        // set: else not covered (the name may resolve to no type, or to one
+        // not derived from the declared type).
+        let name = plan.lookup(ns, local);
+        ty = if name == NONE {
+            NONE
+        } else {
+            plan.xsi_type(child.xsi, name)
+        };
+        if ty == NONE {
+            tier.stopped(Stop::Xsi(b"type"));
+            return Err(Construct);
+        }
+    }
+    Ok((ty, nilled))
 }
 
 /// The next state and the child plan of a child element that no transition
@@ -683,6 +914,7 @@ fn declare_namespaces(
             .value_in(tag, version)
             .map_err(|_| UnknownReason::Reader)?;
         let ns = if uri.as_bytes() == XSI_NAMESPACE {
+            s.xsi_bound = true;
             XSI_NS
         } else {
             plan.namespace_id(uri.as_bytes())
@@ -746,6 +978,11 @@ fn attributes<T: ValueTier>(
             }
         };
         if ans == XSI_NS {
+            let alocal = span.local(tag.as_bytes());
+            if alocal == b"type" || alocal == b"nil" {
+                // Read before (`instance_attributes`).
+                continue;
+            }
             let value = span.value_in(tag, version).map_err(|_| Reader)?;
             let root = s.stack.is_empty();
             schema_location_hint(plan, span.local(tag.as_bytes()), &value, root, s, tier)?;
@@ -910,7 +1147,7 @@ fn end<T: ValueTier>(plan: &PlanRef<'_>, s: &mut Scratch, tier: &mut T, text: Te
             Text::None => simple_value(plan, &f, "", false, s, tier),
         },
         Content::Empty | Content::Skip | Content::Lax => Ok(()),
-        Content::Uncovered => Err(Construct),
+        Content::Uncovered | Content::Abstract => Err(Construct),
     }
 }
 

@@ -330,6 +330,7 @@ fn content(w: &str) -> Result<Content, String> {
             ("Empty", Empty),
             ("Skip", Skip),
             ("Lax", Lax),
+            ("Abstract", Abstract),
         ],
     )
 }
@@ -500,6 +501,7 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
             flags: f.u8("flags")?,
             value: f.u32("value")?,
             unique: f.u32("unique")?,
+            xsi: f.u32("xsi")?,
         };
         f.done()?;
         Ok(c)
@@ -565,6 +567,24 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         };
         f.done()?;
         Ok(u)
+    })?;
+    let xsi_sets = all(take("XSI_SETS")?, |v| {
+        let mut f = Fields::of(v, "XsiSet")?;
+        let x = XsiSet {
+            start: f.u32("start")?,
+            end: f.u32("end")?,
+        };
+        f.done()?;
+        Ok(x)
+    })?;
+    let xsi_types = all(take("XSI_TYPES")?, |v| {
+        let mut f = Fields::of(v, "XsiType")?;
+        let x = XsiType {
+            name: f.u32("name")?,
+            ty: f.u32("ty")?,
+        };
+        f.done()?;
+        Ok(x)
     })?;
     let checks = all(take("CHECKS")?, |v| {
         let mut f = Fields::of(v, "CheckPlan")?;
@@ -669,6 +689,8 @@ fn read_tables(text: &str) -> Result<PlanData, String> {
         wild_ns,
         attrs,
         uniques,
+        xsi_sets,
+        xsi_types,
         checks,
         bounds,
         enum_literals,

@@ -1632,3 +1632,312 @@ fn a_declaration_without_a_type_is_any_type_or_unknown() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// xsi:type, abstract types, xsi:nil.
+// ---------------------------------------------------------------------------
+
+const XSI_TYPES: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:t="urn:t" targetNamespace="urn:t" elementFormDefault="qualified">
+  <xs:complexType name="Base" abstract="true">
+    <xs:sequence><xs:element name="a" type="xs:int"/></xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="Ext">
+    <xs:complexContent><xs:extension base="t:Base">
+      <xs:sequence><xs:element name="b" type="xs:string"/></xs:sequence>
+      <xs:attribute name="k" type="xs:int" use="required"/>
+    </xs:extension></xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="Res">
+    <xs:complexContent><xs:restriction base="t:Base">
+      <xs:sequence><xs:element name="a" type="xs:int"/></xs:sequence>
+    </xs:restriction></xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="Other">
+    <xs:sequence><xs:element name="a" type="xs:int"/></xs:sequence>
+  </xs:complexType>
+  <xs:simpleType name="Small">
+    <xs:restriction base="xs:int"><xs:maxInclusive value="9"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="U"><xs:union memberTypes="xs:int xs:date"/></xs:simpleType>
+  <xs:element name="r"><xs:complexType><xs:sequence>
+    <xs:element name="p" type="t:Base" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:element name="q" type="t:Base" block="extension" minOccurs="0"/>
+    <xs:element name="n" type="xs:int" nillable="true" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:element name="f" type="xs:int" nillable="true" fixed="5" minOccurs="0"/>
+    <xs:element name="s" type="xs:int" minOccurs="0" maxOccurs="unbounded"/>
+    <xs:element name="u" type="t:U" minOccurs="0"/>
+    <xs:element name="w" minOccurs="0"/>
+    <xs:element name="c" nillable="true" minOccurs="0">
+      <xs:complexType><xs:sequence><xs:element name="a" type="xs:int"/></xs:sequence>
+        <xs:attribute name="k" type="xs:int" use="required"/></xs:complexType>
+    </xs:element>
+  </xs:sequence></xs:complexType></xs:element>
+</xs:schema>"#;
+
+/// (dynamic, shipped) of `<r>` with `body`, the namespaces bound.
+fn xsi_verdict(set: &SchemaSet, plan: &PlanData, body: &str) -> (bool, bool) {
+    let doc = format!(
+        r#"<t:r xmlns:t="urn:t" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{body}</t:r>"#
+    );
+    let validator = SchemaValidator::new(set, ValidationFlags::default());
+    let dynamic = dynamic_valid(&validator, doc.as_bytes());
+    let (shipped, _) = verdicts(set, plan, &doc);
+    (dynamic, shipped)
+}
+
+/// `xsi:type` (Structures §3.3.4.3 clause 4, §3.4.4 cvc-type.2): a type
+/// derived from the declared one, not by a method the declaration or the
+/// declared type blocks, governs the element; an abstract type governs
+/// none. Each case: (body, the dynamic verdict, whether the tables answer
+/// `Valid`).
+#[test]
+fn xsi_type_takes_the_types_the_runtime_takes() {
+    let cases: &[(&str, bool, bool)] = &[
+        (
+            r#"<t:p xsi:type="t:Ext" k="1"><t:a>1</t:a><t:b>x</t:b></t:p>"#,
+            true,
+            true,
+        ),
+        (r#"<t:p><t:a>1</t:a></t:p>"#, false, false),
+        (r#"<t:p xsi:type="t:Base"><t:a>1</t:a></t:p>"#, false, false),
+        (
+            r#"<t:p xsi:type="t:Other"><t:a>1</t:a></t:p>"#,
+            false,
+            false,
+        ),
+        (
+            r#"<t:p xsi:type="t:Ext"><t:a>1</t:a><t:b>x</t:b></t:p>"#,
+            false,
+            false,
+        ),
+        (
+            r#"<t:p xsi:type="t:Ext" k="1"><t:a>1</t:a></t:p>"#,
+            false,
+            false,
+        ),
+        (
+            r#"<t:q xsi:type="t:Ext" k="1"><t:a>1</t:a><t:b>x</t:b></t:q>"#,
+            false,
+            false,
+        ),
+        (r#"<t:q xsi:type="t:Res"><t:a>1</t:a></t:q>"#, true, true),
+        (
+            r#"<t:p xsi:type="  t:Res&#9;"><t:a>1</t:a></t:p>"#,
+            true,
+            true,
+        ),
+        (r#"<t:p xsi:type="Res"><t:a>1</t:a></t:p>"#, false, false),
+        (
+            r#"<t:p xsi:type="t:Res" xmlns="urn:t"><t:a>1</t:a></t:p>"#,
+            true,
+            true,
+        ),
+        (
+            r#"<p xsi:type="Res" xmlns="urn:t"><a>1</a></p>"#,
+            true,
+            true,
+        ),
+        (r#"<t:p xsi:type="t:Nope"><t:a>1</t:a></t:p>"#, false, false),
+        (
+            r#"<t:p xsi:type="z:Res" xmlns:z="urn:z"><t:a>1</t:a></t:p>"#,
+            false,
+            false,
+        ),
+        (
+            r#"<t:p xsi:type="t:Res t:Res"><t:a>1</t:a></t:p>"#,
+            false,
+            false,
+        ),
+        (r#"<t:p xsi:type=":Res"><t:a>1</t:a></t:p>"#, false, false),
+        (r#"<t:s xsi:type="t:Small">5</t:s>"#, true, true),
+        (r#"<t:s xsi:type="t:Small">12</t:s>"#, false, false),
+        (r#"<t:s xsi:type="xs:short">5</t:s>"#, true, true),
+        (r#"<t:s xsi:type="xs:string">x</t:s>"#, false, false),
+        (r#"<t:s xsi:type="xs:integer">5</t:s>"#, false, false),
+        (r#"<t:s xsi:type="xs:anyType">5</t:s>"#, false, false),
+        (r#"<t:u xsi:type="xs:int">5</t:u>"#, true, true),
+        (r#"<t:u xsi:type="xs:int">2020-01-01</t:u>"#, false, false),
+        (
+            r#"<t:w xsi:type="t:Ext" k="1"><t:a>1</t:a><t:b>x</t:b></t:w>"#,
+            true,
+            true,
+        ),
+        (r#"<t:w xsi:type="xs:int">5</t:w>"#, true, true),
+        (r#"<t:w xsi:type="xs:int">x</t:w>"#, false, false),
+        (r#"<t:w xsi:type="t:Base"><t:a>1</t:a></t:w>"#, false, false),
+        (r#"<t:w><t:x xsi:type="xs:int">5</t:x></t:w>"#, true, false),
+        (
+            r#"<t:p xsi:type="t:Res" xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:type="t:Res"><t:a>1</t:a></t:p>"#,
+            false,
+            false,
+        ),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 {
+            load11(XSI_TYPES)
+        } else {
+            load(XSI_TYPES)
+        };
+        let (plan, _) = build(&set);
+        for &(body, dynamic, valid) in cases {
+            assert_eq!(
+                xsi_verdict(&set, &plan, body),
+                (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, body)
+            );
+        }
+    }
+}
+
+/// `xsi:nil` (Structures §3.3.4.3 clause 3): only on a nillable
+/// declaration (its mere presence elsewhere is cvc-elt.3.1); a ·nilled·
+/// element has no character or element children (cvc-elt.3.2.1, white
+/// space included) and no fixed value (cvc-elt.3.2.2); its attributes are
+/// still validated. The value is an xs:boolean.
+#[test]
+fn xsi_nil_nils_what_the_runtime_nils() {
+    let cases: &[(&str, bool, bool)] = &[
+        (r#"<t:n xsi:nil="true"/>"#, true, true),
+        (r#"<t:n xsi:nil="true"></t:n>"#, true, true),
+        (r#"<t:n xsi:nil="1"/>"#, true, true),
+        (r#"<t:n xsi:nil=" true "/>"#, true, true),
+        (r#"<t:n xsi:nil="true"><!-- c --><?p x?></t:n>"#, true, true),
+        (r#"<t:n xsi:nil="true"> </t:n>"#, false, false),
+        (r#"<t:n xsi:nil="true">5</t:n>"#, false, false),
+        (r#"<t:n xsi:nil="true"><t:a/></t:n>"#, false, false),
+        (r#"<t:n xsi:nil="false">5</t:n>"#, true, true),
+        (r#"<t:n xsi:nil="0">5</t:n>"#, true, true),
+        (r#"<t:n xsi:nil="false"/>"#, false, false),
+        (r#"<t:n xsi:nil="TRUE"/>"#, false, false),
+        (r#"<t:n xsi:nil="yes"/>"#, false, false),
+        (r#"<t:s xsi:nil="false">5</t:s>"#, false, false),
+        (r#"<t:s xsi:nil="true"/>"#, false, false),
+        (r#"<t:f xsi:nil="true"/>"#, false, false),
+        (r#"<t:f xsi:nil="false">5</t:f>"#, true, true),
+        (r#"<t:n xsi:nil="true" xsi:type="t:Small"/>"#, true, true),
+        (
+            r#"<t:n xsi:nil="false" xsi:type="t:Small">12</t:n>"#,
+            false,
+            false,
+        ),
+        (r#"<t:c xsi:nil="true" k="1"/>"#, true, true),
+        (r#"<t:c xsi:nil="true"/>"#, false, false),
+        (r#"<t:c xsi:nil="true" k="x"/>"#, false, false),
+        (
+            r#"<t:c xsi:nil="true" k="1"><t:a>1</t:a></t:c>"#,
+            false,
+            false,
+        ),
+        (
+            r#"<t:c xsi:nil="false" k="1"><t:a>1</t:a></t:c>"#,
+            true,
+            true,
+        ),
+        (r#"<t:w xsi:nil="true"/>"#, false, false),
+        (r#"<t:w><t:x xsi:nil="true"/></t:w>"#, true, false),
+        (
+            r#"<t:n xsi:nil="true"/><t:n xsi:nil="true"/><t:n>3</t:n>"#,
+            true,
+            true,
+        ),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 {
+            load11(XSI_TYPES)
+        } else {
+            load(XSI_TYPES)
+        };
+        let (plan, _) = build(&set);
+        for &(body, dynamic, valid) in cases {
+            assert_eq!(
+                xsi_verdict(&set, &plan, body),
+                (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, body)
+            );
+        }
+    }
+}
+
+/// XSD 1.1: an `xsi:type` on an element a wildcard takes whose name the
+/// type also declares locally must give a type validly substitutable for
+/// the local declaration's (§3.4.4.2 clause 5): the plan leaves it
+/// `Unknown` there; without `xsi:type` the element is covered, and in XSD
+/// 1.0 the `xsi:type` too.
+#[test]
+fn xsi_type_beside_a_local_declaration_is_unknown_in_1_1() {
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="T"><xs:sequence>
+        <xs:element name="x" type="xs:int" minOccurs="0"/>
+      </xs:sequence></xs:complexType>
+      <xs:complexType name="D"><xs:complexContent><xs:extension base="T"><xs:sequence>
+        <xs:element name="y" type="xs:int" minOccurs="0"/>
+      </xs:sequence></xs:extension></xs:complexContent></xs:complexType>
+      <xs:element name="a" type="T"/>
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="a" type="T"/>
+        <xs:any processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#;
+    let xsi = r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#;
+    let plain = format!("<r {xsi}><a/><a><x>1</x></a></r>");
+    let typed = format!(r#"<r {xsi}><a/><a xsi:type="D"><y>1</y></a></r>"#);
+    let set = load(xsd);
+    let (plan, _) = build(&set);
+    assert!(verdicts(&set, &plan, &plain).0);
+    assert!(verdicts(&set, &plan, &typed).0, "{}", why(&plan, &typed));
+    if cfg!(feature = "xsd11") {
+        let set = load11(xsd);
+        let (plan, _) = build(&set);
+        assert!(verdicts(&set, &plan, &plain).0);
+        assert!(!verdicts(&set, &plan, &typed).0);
+        assert!(why(&plan, &typed).contains("Xsi"), "{}", why(&plan, &typed));
+    }
+}
+
+/// An `xsi:type` value read as the runtime reads it (`parse_qname_with_snapshot`):
+/// trimmed of Unicode white space, a local part that is an NCName. A type
+/// name the schema loader stores otherwise is never taken, and a value
+/// whose Unicode trim differs from its XML one answers `Unknown`. Each case:
+/// (body, the dynamic verdict, whether the tables answer `Valid`).
+#[test]
+fn an_xsi_type_value_is_read_as_the_runtime_reads_a_qname() {
+    let xsd = "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"
+    xmlns:t=\"urn:t\" targetNamespace=\"urn:t\" elementFormDefault=\"qualified\">
+  <xs:simpleType name=\" Small\"><xs:restriction base=\"xs:int\"/></xs:simpleType>
+  <xs:simpleType name=\"Small\u{1680}\"><xs:restriction base=\"xs:int\"/></xs:simpleType>
+  <xs:simpleType name=\"Ok\"><xs:restriction base=\"xs:int\"/></xs:simpleType>
+  <xs:complexType name=\"&#9;Tab\"><xs:simpleContent><xs:extension base=\"xs:int\"/></xs:simpleContent></xs:complexType>
+  <xs:element name=\"r\"><xs:complexType><xs:sequence>
+    <xs:element name=\"s\" type=\"xs:int\" maxOccurs=\"unbounded\"/>
+  </xs:sequence></xs:complexType></xs:element>
+</xs:schema>";
+    let cases: &[(&str, bool, bool)] = &[
+        ("<t:s xsi:type=\"t:Ok\">5</t:s>", true, true),
+        ("<t:s xsi:type=\"t: Small\">5</t:s>", false, false),
+        ("<t:s xsi:type=\"t:&#9;Tab\">5</t:s>", false, false),
+        ("<t:s xsi:type=\"t:Small\u{1680}\">5</t:s>", false, false),
+        // The runtime reads "t:Ok".
+        ("<t:s xsi:type=\"t:Ok\u{1680}\">5</t:s>", true, false),
+        // The runtime reads the prefix "t", bound here to another namespace.
+        (
+            "<e:s xmlns:e=\"urn:t\" xmlns:t=\"urn:o\" xmlns:\u{1680}t=\"urn:t\" xsi:type=\"\u{1680}t:Ok\">5</e:s>",
+            false,
+            false,
+        ),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(xsd) } else { load(xsd) };
+        let (plan, _) = build(&set);
+        for &(body, dynamic, valid) in cases {
+            assert_eq!(
+                xsi_verdict(&set, &plan, body),
+                (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, body)
+            );
+        }
+    }
+}

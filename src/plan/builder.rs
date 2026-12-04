@@ -17,7 +17,7 @@ use crate::compiler::NfaTerm;
 use crate::ids::{ComplexTypeKey, ElementKey, NameId, SimpleTypeKey, TypeKey};
 use crate::parser::frames::{AttributeUseKind, IdentityKind, SimpleTypeVariety};
 use crate::schema::attribute_uses::AttributeLookup;
-use crate::schema::model::{RegexCompat, XsdVersion};
+use crate::schema::model::{DerivationSet, RegexCompat, XsdVersion};
 use crate::schema::SchemaSet;
 use crate::types::complex::{NamespaceConstraint, ProcessContents};
 use crate::types::facets::{FacetSet, WhitespaceMode};
@@ -35,6 +35,7 @@ use super::pattern::build_table;
 pub const DFA_STATE_LIMIT: usize = 20_000;
 
 const XS_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema";
+const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 /// What the builder left uncovered, and other figures.
 #[derive(Clone, Debug, Default)]
@@ -99,6 +100,12 @@ pub fn build_roots(
         local_names: HashMap::new(),
         #[cfg(feature = "xsd11")]
         local_type_child: NONE,
+        xsi_memo: HashMap::new(),
+        xsi_pending: Vec::new(),
+        xsi_entries: Vec::new(),
+        xsi_builtins: Vec::new(),
+        xsi_names: None,
+        no_xsi_memo: HashMap::new(),
     };
     b.plan.skip_child = NONE;
     b.plan.lax_child = NONE;
@@ -143,12 +150,23 @@ pub fn build_roots(
         b.plan.roots.push(Root { name, child });
     }
     b.plan.roots.sort_by_key(|r| r.name);
-    b.complete_globals(&every_global);
+    // The globals wildcards may take and the types `xsi:type` may name
+    // bring in more of both: until neither adds a plan.
+    let mut done = vec![false; every_global.len()];
+    loop {
+        b.complete_globals(&every_global, &mut done);
+        if !b.fill_xsi_sets() {
+            break;
+        }
+    }
+    b.finish_xsi_sets();
+    b.plan.globals.sort_by_key(|r| r.name);
     if b.global_attrs_needed {
         b.global_attributes();
     }
     b.plan.hint_check = b.check(TypeKey::Simple(set.builtin_types().any_uri));
     b.check_uniques();
+    b.fill_no_xsi_children();
     b.finish_name_table();
     Ok((b.plan, b.report))
 }
@@ -202,6 +220,33 @@ struct Builder<'a> {
     /// (`NONE` without one).
     #[cfg(feature = "xsd11")]
     local_type_child: u32,
+    /// The `xsi:type` set of each (declared type, blocked derivation
+    /// methods).
+    xsi_memo: HashMap<(TypeKey, u8), u32>,
+    /// The sets not filled yet: (set, declared type, blocked methods).
+    xsi_pending: Vec<(u32, TypeKey, DerivationSet)>,
+    /// The entries of each set so far.
+    xsi_entries: Vec<Vec<XsiType>>,
+    /// The built-in simple types of the sets, planned last: (set, name
+    /// id, type).
+    xsi_builtins: Vec<(u32, u32, TypeKey)>,
+    /// The types an `xsi:type` can name, and below each type the ones
+    /// derived from it (built on the first set).
+    xsi_names: Option<XsiNames>,
+    /// Copies of child plans without an `xsi:type` set, by the child plan
+    /// copied (filled once every child plan is built).
+    no_xsi_memo: HashMap<u32, u32>,
+}
+
+/// The types an `xsi:type` can name, as the runtime resolves its value
+/// (`lookup_xsi_type` with default flags): every named type of the set and
+/// every built-in type of its version.
+struct XsiNames {
+    /// (namespace, local name, type), in a stable order.
+    names: Vec<(Option<NameId>, NameId, TypeKey)>,
+    /// For each type, the entries of `names` whose base chain passes through
+    /// it (themselves included).
+    below: HashMap<TypeKey, Vec<u32>>,
 }
 
 impl<'a> Builder<'a> {
@@ -313,6 +358,7 @@ impl<'a> Builder<'a> {
             flags: CHILD_UNCOVERED,
             value: NONE,
             unique: NONE,
+            xsi: NONE,
         });
         self.child_memo.insert(key, id);
         self.building.insert(id);
@@ -389,14 +435,167 @@ impl<'a> Builder<'a> {
                 flags |= CHILD_UNCOVERED;
             }
         }
+        // The types an `xsi:type` may name here: derived from the declared
+        // type, not blocked by the declaration's {disallowed substitutions}
+        // or the declared type's {prohibited substitutions} (the runtime's
+        // `resolve_declared_element_type`).
+        let xsi = match set.declared_element_type(key) {
+            Some(declared) if flags & CHILD_UNCOVERED == 0 => {
+                let mut block =
+                    crate::compiler::substitution::effective_element_constraints(set, e)
+                        .0
+                        .element_block_mask();
+                if let TypeKey::Complex(ck) = declared {
+                    if let Some(ct) = set.arenas.complex_types.get(ck) {
+                        block |= ct.block.element_block_mask();
+                    }
+                }
+                self.xsi_set(declared, block)
+            }
+            _ => NONE,
+        };
         self.plan.children[id as usize] = ChildPlan {
             ty,
             flags,
             value,
             unique,
+            xsi,
         };
         self.building.remove(&id);
         id
+    }
+
+    /// The `xsi:type` set of a declaration of type `declared` whose element
+    /// and type block the derivation methods `block` (filled later, by
+    /// [`fill_xsi_sets`](Self::fill_xsi_sets)).
+    fn xsi_set(&mut self, declared: TypeKey, block: DerivationSet) -> u32 {
+        let key = (declared, block.bits());
+        if let Some(&x) = self.xsi_memo.get(&key) {
+            return x;
+        }
+        let x = self.plan.xsi_sets.len() as u32;
+        self.plan.xsi_sets.push(XsiSet { start: 0, end: 0 });
+        self.xsi_entries.push(Vec::new());
+        self.xsi_memo.insert(key, x);
+        self.xsi_pending.push((x, declared, block));
+        x
+    }
+
+    /// Fill the pending `xsi:type` sets: every type an `xsi:type` can name
+    /// that the runtime takes for the declared type (`resolve_xsi_type`:
+    /// derived from it, and not by a blocked method), with its type plan.
+    /// Returns whether there was one to fill.
+    fn fill_xsi_sets(&mut self) -> bool {
+        if self.xsi_pending.is_empty() {
+            return false;
+        }
+        while let Some((x, declared, block)) = self.xsi_pending.pop() {
+            let set = self.set;
+            let builtin = set.builtin_types();
+            let candidates = self.xsi_candidates(declared);
+            for (ns, local, t) in candidates {
+                let derived = set.is_type_derived_from(t, declared, DerivationSet::empty())
+                    && (block.is_empty() || set.is_type_derived_from(t, declared, block));
+                if !derived {
+                    continue;
+                }
+                let name = self.intern_name(ns, local);
+                match t {
+                    TypeKey::Simple(k) if builtin.is_builtin(k) => {
+                        self.xsi_builtins.push((x, name, t));
+                    }
+                    _ => {
+                        let ty = self.type_plan(t);
+                        self.xsi_entries[x as usize].push(XsiType { name, ty });
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Plan the built-in simple types of the `xsi:type` sets, and lay the
+    /// sets out. A built-in type the schema does not use is in the plan only
+    /// for an `xsi:type` that may name it: what it leaves uncovered is not
+    /// the schema's, and the report does not list it (every type the schema
+    /// uses has its plan by now, reported).
+    fn finish_xsi_sets(&mut self) {
+        let listed = self.report.uncovered.len();
+        for (x, name, t) in std::mem::take(&mut self.xsi_builtins) {
+            let ty = self.type_plan(t);
+            self.xsi_entries[x as usize].push(XsiType { name, ty });
+        }
+        self.report.uncovered.truncate(listed);
+        for (x, mut entries) in std::mem::take(&mut self.xsi_entries)
+            .into_iter()
+            .enumerate()
+        {
+            entries.sort_by_key(|e| e.name);
+            let start = self.plan.xsi_types.len() as u32;
+            self.plan.xsi_types.extend(entries);
+            self.plan.xsi_sets[x] = XsiSet {
+                start,
+                end: self.plan.xsi_types.len() as u32,
+            };
+        }
+    }
+
+    /// The names an `xsi:type` can give whose type may be derived from
+    /// `declared`: those whose base chain passes through it, or through a
+    /// member of it (a union).
+    fn xsi_candidates(&mut self, declared: TypeKey) -> Vec<(Option<NameId>, NameId, TypeKey)> {
+        let set = self.set;
+        let names = self.xsi_names.get_or_insert_with(|| xsi_names(set));
+        let mut at: BTreeSet<u32> = BTreeSet::new();
+        let mut todo = vec![declared];
+        let mut seen = HashSet::new();
+        while let Some(t) = todo.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if let Some(below) = names.below.get(&t) {
+                at.extend(below.iter().copied());
+            }
+            if let TypeKey::Simple(k) = t {
+                if let Some(d) = set.arenas.simple_types.get(k) {
+                    if d.variety == SimpleTypeVariety::Union {
+                        todo.extend(d.resolved_member_types.iter().copied());
+                    }
+                }
+            }
+        }
+        at.into_iter().map(|i| names.names[i as usize]).collect()
+    }
+
+    /// A copy of the child plan `c` without an `xsi:type` set (filled by
+    /// [`fill_no_xsi_children`](Self::fill_no_xsi_children)).
+    #[cfg(feature = "xsd11")]
+    fn no_xsi_child(&mut self, c: u32) -> u32 {
+        if let Some(&n) = self.no_xsi_memo.get(&c) {
+            return n;
+        }
+        let n = self.plan.children.len() as u32;
+        self.plan.children.push(ChildPlan {
+            ty: NONE,
+            flags: CHILD_UNCOVERED,
+            value: NONE,
+            unique: NONE,
+            xsi: NONE,
+        });
+        self.no_xsi_memo.insert(c, n);
+        n
+    }
+
+    /// Fill the copies [`no_xsi_child`](Self::no_xsi_child) made.
+    fn fill_no_xsi_children(&mut self) {
+        let mut copies: Vec<(u32, u32)> = self.no_xsi_memo.iter().map(|(&c, &n)| (c, n)).collect();
+        copies.sort_unstable();
+        for (c, n) in copies {
+            self.plan.children[n as usize] = ChildPlan {
+                xsi: NONE,
+                ..self.plan.children[c as usize]
+            };
+        }
     }
 
     /// The child plan of an element a `skip` wildcard took.
@@ -420,6 +619,7 @@ impl<'a> Builder<'a> {
                 flags: 0,
                 value: NONE,
                 unique: NONE,
+                xsi: NONE,
             });
             self.plan.skip_child = self.plan.children.len() as u32 - 1;
         }
@@ -438,6 +638,7 @@ impl<'a> Builder<'a> {
                 flags: CHILD_UNCOVERED,
                 value: NONE,
                 unique: NONE,
+                xsi: NONE,
             });
             self.child_uncovered(
                 id,
@@ -461,6 +662,7 @@ impl<'a> Builder<'a> {
                 flags: 0,
                 value: NONE,
                 unique: NONE,
+                xsi: NONE,
             });
             self.plan.lax_child = self.plan.children.len() as u32 - 1;
         }
@@ -473,8 +675,7 @@ impl<'a> Builder<'a> {
     /// wildcard is in the plan, else those in a `strict` wildcard's
     /// namespaces. Their plans may hold wildcards of their own, so this
     /// runs until no global is added.
-    fn complete_globals(&mut self, every_global: &[(Option<NameId>, NameId)]) {
-        let mut done = vec![false; every_global.len()];
+    fn complete_globals(&mut self, every_global: &[(Option<NameId>, NameId)], done: &mut [bool]) {
         loop {
             let mut added = false;
             for (i, &(ns, local)) in every_global.iter().enumerate() {
@@ -502,7 +703,6 @@ impl<'a> Builder<'a> {
                 break;
             }
         }
-        self.plan.globals.sort_by_key(|r| r.name);
     }
 
     /// Every global attribute declaration, for the attributes a `lax` or
@@ -705,7 +905,8 @@ impl<'a> Builder<'a> {
             return id;
         }
         if ct.is_abstract {
-            self.type_uncovered(id, &label, "abstract");
+            // cvc-type.2: no element is valid with it as its governing type.
+            self.plan.types[id as usize].content = Content::Abstract;
             return id;
         }
         if self.has_assertions(ck) {
@@ -977,6 +1178,11 @@ impl<'a> Builder<'a> {
                 AttributeLookup::Found(_, found_ty, found_fixed, _, _)
                     if found_ty == ty && found_fixed.as_deref() == walk_fixed => {}
                 _ => return Err("a use the per-name lookup does not confirm"),
+            }
+            if ns.is_some_and(|n| self.name(n) == XSI_NAMESPACE) {
+                // The interpreter reads `xsi:` attributes as the built-in
+                // declarations.
+                return Err("an attribute use in the schema-instance namespace");
             }
             let name = self.intern_name(ns, local);
             let (check, tk) = match ty {
@@ -1390,8 +1596,16 @@ impl<'a> Builder<'a> {
                         set.declared_element_type(decl),
                         Some(decl),
                     );
-                    if matches!(outcome, crate::schema::edc::EdcOutcome::Mismatch { .. }) {
-                        return NONE;
+                    match outcome {
+                        crate::schema::edc::EdcOutcome::Mismatch { .. } => return NONE,
+                        crate::schema::edc::EdcOutcome::Subsumes => {
+                            // An `xsi:type` there must also be validly
+                            // substitutable for the local declaration's
+                            // type (§3.4.4.2 clause 5): not covered.
+                            let c = self.child_plan(decl);
+                            return self.no_xsi_child(c);
+                        }
+                        crate::schema::edc::EdcOutcome::NoLocalBinding => {}
                     }
                 }
                 self.child_plan(decl)
@@ -1415,7 +1629,8 @@ impl<'a> Builder<'a> {
             || (x.ty == y.ty
                 && x.flags == y.flags
                 && bytes(lit(x.value)) == bytes(lit(y.value))
-                && uniq(x.unique) == uniq(y.unique))
+                && uniq(x.unique) == uniq(y.unique)
+                && x.xsi == y.xsi)
     }
 
     // -----------------------------------------------------------------------
@@ -2065,6 +2280,77 @@ impl<'a> Builder<'a> {
 }
 
 /// The `PROCESS_*` of a wildcard's process contents.
+/// The types an `xsi:type` can name in `set` ([`XsiNames`]).
+fn xsi_names(set: &SchemaSet) -> XsiNames {
+    let builtin = set.builtin_types();
+    let any_type = TypeKey::Complex(set.any_type_key());
+    let mut found: Vec<(String, String, Option<NameId>, NameId)> = Vec::new();
+    for (ns, table) in &set.namespaces {
+        for &local in table.types.keys() {
+            found.push((String::new(), String::new(), *ns, local));
+        }
+    }
+    let xs = set.name_table.get(XS_NAMESPACE);
+    for (_, d) in set.arenas.simple_types.iter() {
+        if let (Some(name), true) = (d.name, d.target_namespace == xs) {
+            found.push((String::new(), String::new(), xs, name));
+        }
+    }
+    if let Some(any) = set.name_table.get("anyType") {
+        found.push((String::new(), String::new(), xs, any));
+    }
+    for f in &mut found {
+        f.0 =
+            f.2.map(|n| set.name_table.resolve_ref(n).to_string())
+                .unwrap_or_default();
+        f.1 = set.name_table.resolve_ref(f.3).to_string();
+    }
+    // Only a name the runtime's QName reading can yield: an NCName that its
+    // trim (Unicode white space) leaves as it is. A name stored otherwise
+    // (an uncollapsed `name=" T"`, a U+1680 at either end) is not taken.
+    found.retain(|f| crate::namespace::qname::is_ncname(&f.1) && f.1.trim() == f.1);
+    found.sort_by(|a, b| (a.2.is_some(), &a.0, &a.1).cmp(&(b.2.is_some(), &b.0, &b.1)));
+    found.dedup_by(|a, b| (a.2, a.3) == (b.2, b.3));
+    let mut names = Vec::new();
+    let mut below: HashMap<TypeKey, Vec<u32>> = HashMap::new();
+    for (_, _, ns, local) in found {
+        // As the runtime resolves the name (`lookup_xsi_type`, default
+        // flags).
+        let Some(t) = set
+            .lookup_type(ns, local)
+            .or_else(|| set.xsi_type_built_in(ns, local, false))
+        else {
+            continue;
+        };
+        let i = names.len() as u32;
+        names.push((ns, local, t));
+        // Its base chain, up to xs:anyType.
+        let mut cur = Some(t);
+        let mut seen = HashSet::new();
+        while let Some(k) = cur {
+            if !seen.insert(k) {
+                break;
+            }
+            below.entry(k).or_default().push(i);
+            cur = match k {
+                TypeKey::Complex(c) => match set.arenas.complex_types.get(c) {
+                    Some(ct) => ct.resolved_base_type,
+                    None => None,
+                }
+                .or((k != any_type).then_some(any_type)),
+                TypeKey::Simple(sk) => set
+                    .arenas
+                    .simple_types
+                    .get(sk)
+                    .and_then(|d| d.resolved_base_type)
+                    .or_else(|| builtin.get_base_type(sk).map(TypeKey::Simple))
+                    .or(Some(any_type)),
+            };
+        }
+    }
+    XsiNames { names, below }
+}
+
 fn process_of(pc: ProcessContents) -> u8 {
     match pc {
         ProcessContents::Skip => PROCESS_SKIP,

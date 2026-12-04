@@ -33,6 +33,10 @@ pub enum Content {
     /// wildcard takes (a global element's plan, or this one), attributes a
     /// `lax` attribute wildcard takes (the type plan's `awild`).
     Lax,
+    /// An abstract complex type: an element it governs is not valid
+    /// (cvc-type.2), so one declared with it is valid only with an
+    /// `xsi:type` naming a type it may take.
+    Abstract,
 }
 
 /// The plan of one type (as reached through one declaration context).
@@ -141,9 +145,9 @@ pub const CHILD_FIXED: u8 = 2;
 /// [`ChildPlan::flags`]: the declaration is nillable.
 pub const CHILD_NILLABLE: u8 = 4;
 /// [`ChildPlan::flags`]: the declaration uses a construct the plan does not
-/// cover (abstract, type alternatives, an identity constraint other than the
-/// narrow `xs:unique`, a deferred type error, no type): the element answers
-/// `Unknown`.
+/// cover (an abstract declaration, type alternatives, an identity constraint
+/// other than the narrow `xs:unique`, a deferred type error, no type): the
+/// element answers `Unknown`.
 pub const CHILD_UNCOVERED: u8 = 8;
 
 /// A child element's plan: its type plan specialized by what its element
@@ -158,6 +162,30 @@ pub struct ChildPlan {
     pub value: u32,
     /// The narrow `xs:unique` declared on the element (`NONE` without one).
     pub unique: u32,
+    /// The types an `xsi:type` on the element may name: `xsi_sets[xsi]`
+    /// (`NONE`: an `xsi:type` answers `Unknown`).
+    pub xsi: u32,
+}
+
+/// The types an `xsi:type` may name on the elements of a declaration (with
+/// its type and `block`): `xsi_types[start..end]`, sorted by name id. A name
+/// not there answers `Unknown` (the type is not derived from the declared
+/// one, or the plan does not hold it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XsiSet {
+    /// See the type.
+    pub start: u32,
+    /// See the type.
+    pub end: u32,
+}
+
+/// A type an `xsi:type` may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XsiType {
+    /// The type's name id.
+    pub name: u32,
+    /// Its type plan.
+    pub ty: u32,
 }
 
 /// The narrow `xs:unique`: selector `./*`, one field `@attr` (unqualified),
@@ -502,6 +530,12 @@ pub struct PlanData {
     /// Narrow `xs:unique` constraints.
     #[doc(hidden)]
     pub uniques: Vec<UniquePlan>,
+    /// The `xsi:type` sets of the child plans.
+    #[doc(hidden)]
+    pub xsi_sets: Vec<XsiSet>,
+    /// The types of the `xsi:type` sets.
+    #[doc(hidden)]
+    pub xsi_types: Vec<XsiType>,
     /// Value checks.
     #[doc(hidden)]
     pub checks: Vec<CheckPlan>,
@@ -602,6 +636,12 @@ pub struct PlanRef<'a> {
     /// See [`PlanData::uniques`].
     #[doc(hidden)]
     pub uniques: &'a [UniquePlan],
+    /// See [`PlanData::xsi_sets`].
+    #[doc(hidden)]
+    pub xsi_sets: &'a [XsiSet],
+    /// See [`PlanData::xsi_types`].
+    #[doc(hidden)]
+    pub xsi_types: &'a [XsiType],
     /// See [`PlanData::checks`].
     #[doc(hidden)]
     pub checks: &'a [CheckPlan],
@@ -662,6 +702,8 @@ impl PlanData {
             wild_ns: &self.wild_ns,
             attrs: &self.attrs,
             uniques: &self.uniques,
+            xsi_sets: &self.xsi_sets,
+            xsi_types: &self.xsi_types,
             checks: &self.checks,
             bounds: &self.bounds,
             enum_literals: &self.enum_literals,
@@ -810,6 +852,23 @@ impl<'a> PlanRef<'a> {
         }
         match self.globals.binary_search_by_key(&name, |r| r.name) {
             Ok(i) => self.globals[i].child,
+            Err(_) => NONE,
+        }
+    }
+
+    /// The type plan of the type named `name` in the `xsi:type` set `set`,
+    /// or `NONE`.
+    #[inline]
+    pub fn xsi_type(&self, set: u32, name: u32) -> u32 {
+        let Some(s) = self.xsi_sets.get(set as usize) else {
+            return NONE;
+        };
+        let types = self
+            .xsi_types
+            .get(s.start as usize..s.end as usize)
+            .unwrap_or_default();
+        match types.binary_search_by_key(&name, |t| t.name) {
+            Ok(i) => types[i].ty,
             Err(_) => NONE,
         }
     }

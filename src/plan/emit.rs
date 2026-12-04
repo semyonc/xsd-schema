@@ -19,7 +19,7 @@ use super::model::*;
 /// The model types the emitted items name, each by a type alias of the
 /// same name (a `type` alias, not a `use`: a path in a `use` is read from
 /// the crate root in the 2015 edition, a type path from the module).
-const MODEL_TYPES: [&str; 22] = [
+const MODEL_TYPES: [&str; 24] = [
     "Span",
     "NameEntry",
     "Root",
@@ -33,6 +33,8 @@ const MODEL_TYPES: [&str; 22] = [
     "AttrWild",
     "AttrUse",
     "UniquePlan",
+    "XsiSet",
+    "XsiType",
     "CheckPlan",
     "CheckKind",
     "Lex",
@@ -112,6 +114,7 @@ fn content(c: Content) -> &'static str {
         Content::Empty => "Content::Empty",
         Content::Skip => "Content::Skip",
         Content::Lax => "Content::Lax",
+        Content::Abstract => "Content::Abstract",
     }
 }
 
@@ -231,6 +234,8 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
         wild_ns,
         attrs,
         uniques,
+        xsi_sets,
+        xsi_types,
         checks,
         bounds,
         enum_literals,
@@ -299,12 +304,14 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
             flags,
             value,
             unique,
+            xsi,
         } = c;
         format!(
-            "ChildPlan {{ ty: {}, flags: {flags}, value: {}, unique: {} }}",
+            "ChildPlan {{ ty: {}, flags: {flags}, value: {}, unique: {}, xsi: {} }}",
             n(ty),
             n(value),
-            n(unique)
+            n(unique),
+            n(xsi)
         )
     });
     table(out, "STATES", "StatePlan", states, |s| {
@@ -367,6 +374,14 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
     table(out, "UNIQUES", "UniquePlan", uniques, |u| {
         let UniquePlan { attr } = u;
         format!("UniquePlan {{ attr: {} }}", n(attr))
+    });
+    table(out, "XSI_SETS", "XsiSet", xsi_sets, |x| {
+        let XsiSet { start, end } = x;
+        format!("XsiSet {{ start: {start}, end: {end} }}")
+    });
+    table(out, "XSI_TYPES", "XsiType", xsi_types, |x| {
+        let XsiType { name, ty } = x;
+        format!("XsiType {{ name: {}, ty: {} }}", n(name), n(ty))
     });
     table(out, "CHECKS", "CheckPlan", checks, |c| {
         let CheckPlan {
@@ -491,6 +506,8 @@ pub fn emit_tables(plan: &PlanData, support: &str, out: &mut String) {
         "wild_ns",
         "attrs",
         "uniques",
+        "xsi_sets",
+        "xsi_types",
         "checks",
         "bounds",
         "enum_literals",
@@ -538,6 +555,8 @@ pub fn first_difference(a: &PlanRef<'_>, b: &PlanRef<'_>) -> Option<String> {
         wild_ns,
         attrs,
         uniques,
+        xsi_sets,
+        xsi_types,
         checks,
         bounds,
         enum_literals,
@@ -567,6 +586,8 @@ pub fn first_difference(a: &PlanRef<'_>, b: &PlanRef<'_>) -> Option<String> {
         .or_else(|| slices("wild_ns", wild_ns, b.wild_ns))
         .or_else(|| slices("attrs", attrs, b.attrs))
         .or_else(|| slices("uniques", uniques, b.uniques))
+        .or_else(|| slices("xsi_sets", xsi_sets, b.xsi_sets))
+        .or_else(|| slices("xsi_types", xsi_types, b.xsi_types))
         .or_else(|| slices("checks", checks, b.checks))
         .or_else(|| slices("bounds", bounds, b.bounds))
         .or_else(|| slices("enum_literals", enum_literals, b.enum_literals))
@@ -606,7 +627,7 @@ mod tests {
         use crate::__plan::{
             Alphabet, AttrUse, AttrWild, Bound, Bounds, CheckKind, CheckPlan, ChildPlan, Content,
             GlobalAttr, Lex, NameEntry, PatternStep, PatternTable, Root, Span, StatePlan,
-            Transition, TypePlan, UniquePlan, Wild, Ws,
+            Transition, TypePlan, UniquePlan, Wild, Ws, XsiSet, XsiType,
         };
         let mut exported = [
             "Alphabet",
@@ -631,6 +652,8 @@ mod tests {
             "UniquePlan",
             "Wild",
             "Ws",
+            "XsiSet",
+            "XsiType",
         ];
         let mut named = MODEL_TYPES;
         exported.sort_unstable();

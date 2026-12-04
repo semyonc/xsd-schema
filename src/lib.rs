@@ -237,7 +237,7 @@ pub mod __plan {
     pub use crate::plan::model::{
         Alphabet, AttrUse, AttrWild, Bound, Bounds, CheckKind, CheckPlan, ChildPlan, Content,
         GlobalAttr, Lex, NameEntry, PatternStep, PatternTable, PlanRef, Root, Span, StatePlan,
-        Transition, TypePlan, UniquePlan, Wild, Ws,
+        Transition, TypePlan, UniquePlan, Wild, Ws, XsiSet, XsiType,
     };
     pub use crate::plan::{check, Scratch, Verdict};
     pub use crate::schema::SchemaSet;
