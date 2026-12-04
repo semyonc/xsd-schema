@@ -157,6 +157,12 @@ the byte position (XML 1.0 §1.2: a fatal error); the checks are always on.
   is never read, a reference to an entity the internal subset declares is
   refused (only `amp`, `lt`, `gt`, `apos` and `quot` are known), and
   attribute defaults and types declared in it are not applied.
+- So the validator knows no unparsed entity: an `xs:ENTITY` or `xs:ENTITIES`
+  value is checked for its lexical form only (an NCName, a list of them), not
+  for naming an unparsed entity the document declares. Structures §3.16.4,
+  String Valid, clause 3 ("Every ·ENTITY value· in V is a ·declared entity
+  name·") is not enforced. The generated tables do not decide such values
+  (`Unknown`).
 
 ### Parse limits
 
@@ -227,9 +233,14 @@ documentation has the details.
 - **Casts** of a literal beyond the integer limits raise `FODT0001` (date/time
   types) or `FODT0002` (durations), F&O §17.1.1.
 - **Year numbering**: as XSD 1.0, `-0001` is the year before `0001`; a year
-  `0000`, which the XSD 1.1 lexical space admits, is read as `0001` (F&O
-  §10.1.1: "The results of operations on dates that cross the year 0000 are
-  implementation-defined").
+  `0000`, which the XSD 1.1 lexical space admits (as 1 BCE, Datatypes 1.1
+  §3.3.7.1), is read as `0001` by every XPath comparison and arithmetic
+  operation: in an assertion, `xs:date('0000-01-01') eq
+  xs:date('0001-01-01')` is true and `xs:date('0000-02-29') +
+  xs:dayTimeDuration('P1D')` is `0001-03-02`, while the facets, `fixed`
+  values and identity constraints order and compare these values in the XSD
+  1.1 numbering (F&O §10.1.1: "The results of operations on dates that cross
+  the year 0000 are implementation-defined").
 - **The implicit timezone** comes from the dynamic context
   (`DynamicContext::implicit_timezone`, F&O §10.4). A context without one
   uses UTC (`Z`), whatever the `TZ` of the process; so do the functions that
