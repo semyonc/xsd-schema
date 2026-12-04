@@ -46,6 +46,9 @@ struct Stats {
     lost_by: BTreeMap<String, usize>,
     /// Dynamically valid, not `Valid` as shipped, by a rough cause.
     lost_by_shipped: BTreeMap<String, usize>,
+    /// Dynamically valid, not `Valid` as shipped, by the construct the
+    /// tables stopped on.
+    lost_by_construct: BTreeMap<String, usize>,
     /// Per test group of interest: (instances, dynamically valid, shipped
     /// `Valid`, delegating `Valid`, false `Valid`).
     groups: BTreeMap<&'static str, [usize; 5]>,
@@ -116,14 +119,18 @@ pub fn observe(set: &SchemaSet, instance: &Path, name: &str, driver_valid: Optio
         let dynamic = plan::dynamic_valid(&validator, &content);
         let mut scratch = plan::Scratch::new();
         let shipped = plan::check(data.as_ref(), &content, &mut scratch);
+        let mut rec = Recording::default();
+        let recorded = plan::check_with(data.as_ref(), &content, &mut scratch, &mut rec);
+        assert_eq!(recorded, shipped, "the recording tier changed the verdict");
+        let construct = describe_stop(&rec, shipped, &data, &report);
         let mut tier = plan::Delegating::new(set, &data);
         let delegating = plan::check_with(data.as_ref(), &content, &mut scratch, &mut tier);
-        (build_ms, dynamic, shipped, delegating)
+        (build_ms, dynamic, shipped, delegating, construct)
     }));
     let mut guard = STATS.lock().unwrap_or_else(|e| e.into_inner());
     let stats = guard.get_or_insert_with(Stats::default);
     stats.instances += 1;
-    let Ok((build_ms, dynamic, shipped, delegating)) = outcome else {
+    let Ok((build_ms, dynamic, shipped, delegating, construct)) = outcome else {
         stats.plan_panics += 1;
         println!("  PLAN-PANIC - {name}");
         return;
@@ -156,6 +163,7 @@ pub fn observe(set: &SchemaSet, instance: &Path, name: &str, driver_valid: Optio
                 .lost_by_shipped
                 .entry(rough_cause(&content, shipped))
                 .or_default() += 1;
+            *stats.lost_by_construct.entry(construct).or_default() += 1;
         }
     }
     for (run, v, counter) in [
@@ -177,6 +185,92 @@ pub fn observe(set: &SchemaSet, instance: &Path, name: &str, driver_valid: Optio
         stats.driver_disagrees += 1;
         println!("  PLAN-DRIVER - {name}: Valid, but the conformance run did not accept it");
     }
+}
+
+/// The shipped tier, recording the first place the tables stopped.
+#[derive(Default)]
+struct Recording {
+    stop: Option<String>,
+}
+
+impl plan::ValueTier for Recording {
+    fn delegating(&self) -> bool {
+        false
+    }
+    fn value(&mut self, _: u32, _: &str) -> bool {
+        false
+    }
+    fn stopped(&mut self, at: plan::Stop<'_>) {
+        if self.stop.is_none() {
+            self.stop = Some(format!("{at:?}"));
+        }
+    }
+}
+
+/// The construct an `Unknown` stopped on, with the builder's reason for
+/// it, digits collapsed so that reasons group.
+fn describe_stop(
+    rec: &Recording,
+    v: Verdict,
+    data: &plan::PlanData,
+    report: &plan::BuildReport,
+) -> String {
+    let reason = match v {
+        Verdict::Valid => return "Valid".into(),
+        Verdict::Unknown(r) => format!("{r:?}"),
+    };
+    let find = |list: &[(u32, String)], id: &str| -> String {
+        let id: u32 = id.parse().unwrap_or(u32::MAX);
+        list.iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_else(|| "?".into())
+    };
+    let Some(stop) = &rec.stop else {
+        return format!("{reason} / -");
+    };
+    // `Child(3)`, `Type(7)`, `Check(2)`, `Xsi([…])`, `Attribute(…)`, …
+    let (kind, arg) = match stop.find('(') {
+        Some(i) => (&stop[..i], stop[i + 1..].trim_end_matches(')')),
+        None => (stop.as_str(), ""),
+    };
+    let what = match kind {
+        "Child" => format!("declaration: {}", find(&report.child_reasons, arg)),
+        "Type" => format!("type: {}", find(&report.type_reasons, arg)),
+        "Check" if reason == "Construct" => format!("value: {}", find(&report.check_reasons, arg)),
+        "Check" => {
+            let lex = arg
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| data.checks.get(i))
+                .map_or("?".to_string(), |c| format!("{:?}", c.lex));
+            format!("value not accepted: {lex}")
+        }
+        "Xsi" => {
+            let bytes: Vec<u8> = arg
+                .trim_matches(['[', ']'])
+                .split(", ")
+                .filter_map(|b| b.parse().ok())
+                .collect();
+            format!("xsi:{}", String::from_utf8_lossy(&bytes))
+        }
+        "Attribute" => "attribute without a use (wildcard or undeclared)".into(),
+        other => other.to_string(),
+    };
+    let mut out = String::new();
+    let mut digit = false;
+    for ch in format!("{reason} / {what}").chars() {
+        if ch.is_ascii_digit() {
+            if !digit {
+                out.push('N');
+            }
+            digit = true;
+        } else {
+            out.push(ch);
+            digit = false;
+        }
+    }
+    out
 }
 
 /// A rough cause of a lost instance, for the coverage report.
@@ -252,6 +346,15 @@ pub fn print_summary() -> bool {
     println!(
         "PLAN valid instances not Valid as shipped, by rough cause: {:?}",
         s.lost_by_shipped
+    );
+    let mut by: Vec<_> = s.lost_by_construct.iter().collect();
+    by.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    println!(
+        "PLAN valid instances not Valid as shipped, by construct: {}",
+        by.iter()
+            .map(|(k, n)| format!("{k}: {n}"))
+            .collect::<Vec<_>>()
+            .join(" | ")
     );
     for (g, [n, dv, sv, delv, unsound]) in &s.groups {
         let pct = |k: usize| {

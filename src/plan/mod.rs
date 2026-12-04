@@ -123,7 +123,7 @@ mod tests;
 pub use interp::{Scratch, UnknownReason, Verdict};
 // The harness's value tiers and pattern checks.
 #[doc(hidden)]
-pub use interp::{check_with, in_alphabet, table_accepts, Shipped, ValueTier};
+pub use interp::{check_with, in_alphabet, table_accepts, Shipped, Stop, ValueTier};
 
 // A plan built and run in a program (a load-time plan) is not part of the
 // public API in this release: these are support for the generator, for

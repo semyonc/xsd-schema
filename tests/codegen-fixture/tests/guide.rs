@@ -119,7 +119,7 @@ schema documents (5):
   schemas/order/main/parts.xsd (1806 bytes)
 
 not covered (1): a document that needs one of these is left to the dynamic validator
-  value type (anonymous): Uncovered
+  value type (anonymous): Uncovered (union)
 
 pattern facets: 2 with a table, 0 without:
 "#;

@@ -58,6 +58,36 @@ pub enum UnknownReason {
     Structure,
 }
 
+/// Where the tables stopped on something they do not cover, for a harness
+/// that counts it (the shipped tier ignores it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Stop<'a> {
+    /// The root's name is no global element of the plan.
+    Root,
+    /// A declaration the plan does not cover (its child plan).
+    Child(u32),
+    /// A type the plan does not cover (its type plan).
+    Type(u32),
+    /// An attribute its type plan has no use for: the type plan, the
+    /// attribute's namespace id and local name.
+    Attribute(u32, u32, &'a [u8]),
+    /// An attribute in the schema-instance namespace (its local name) that
+    /// the plan does not take there.
+    Xsi(&'a [u8]),
+    /// A name with the `xml` prefix.
+    XmlPrefix,
+    /// A value check the plan does not cover, or a value it did not accept
+    /// (the check).
+    Check(u32),
+    /// A CDATA section inside an element.
+    Cdata,
+    /// A reference in content that is not simple.
+    Reference,
+    /// A comment or processing instruction inside character content.
+    CommentInValue,
+}
+
 /// The value tier behind the plan's own checks.
 ///
 /// The shipped tier ([`Shipped`]) has none: a value check the plan does not
@@ -77,6 +107,12 @@ pub trait ValueTier {
     #[inline]
     fn note(&mut self, check: u32) {
         let _ = check;
+    }
+    /// Where the tables stopped (a harness counts it; the shipped tier does
+    /// nothing).
+    #[inline]
+    fn stopped(&mut self, at: Stop<'_>) {
+        let _ = at;
     }
 }
 
@@ -361,6 +397,7 @@ fn events<'a, T: ValueTier>(
                     continue;
                 }
                 if top_content(s) != Content::Simple {
+                    tier.stopped(Stop::Reference);
                     return Err(UnknownReason::Construct);
                 }
                 let mut utf8 = [0u8; 4];
@@ -369,11 +406,13 @@ fn events<'a, T: ValueTier>(
             }
             Event::CData(_) => {
                 if !s.stack.is_empty() {
+                    tier.stopped(Stop::Cdata);
                     return Err(UnknownReason::Construct);
                 }
             }
             Event::Comment(_) | Event::PI(_) => {
                 if !s.stack.is_empty() && top_content(s) == Content::Simple {
+                    tier.stopped(Stop::CommentInValue);
                     return Err(UnknownReason::Construct);
                 }
             }
@@ -426,13 +465,20 @@ fn start<T: ValueTier>(
         ),
         None => (&[][..], name),
     };
-    let ns = s.resolve(prefix).ok_or(Construct)?;
+    let Some(ns) = s.resolve(prefix) else {
+        tier.stopped(Stop::XmlPrefix);
+        return Err(Construct);
+    };
 
     // 3. Its child plan: a global element at the root, else the parent's
     //    transition, found by comparing the name with the transitions'.
     let mut parent_unique = None;
     let child_id = match s.stack.last_mut() {
-        None => root_child(plan, ns, local, root_seen)?,
+        None => root_child(plan, ns, local, root_seen).inspect_err(|&r| {
+            if r == Construct {
+                tier.stopped(Stop::Root);
+            }
+        })?,
         Some(f) => {
             if f.content != Content::ElementOnly {
                 return Err(Structure);
@@ -470,17 +516,24 @@ fn start<T: ValueTier>(
             }
         }
     };
-    let child = plan.children.get(child_id as usize).ok_or(Structure)?;
+    let Some(child) = plan.children.get(child_id as usize) else {
+        // A root whose name is not that of a global element.
+        tier.stopped(Stop::Root);
+        return Err(Structure);
+    };
     if child.flags & CHILD_UNCOVERED != 0 {
+        tier.stopped(Stop::Child(child_id));
         return Err(Construct);
     }
     let ty = plan.types.get(child.ty as usize).ok_or(Construct)?;
     if ty.content == Content::Uncovered {
+        tier.stopped(Stop::Type(child.ty));
         return Err(Construct);
     }
     // A value constraint is checked on simple content only (the builder
     // leaves other declarations with one uncovered).
     if child.flags & (CHILD_DEFAULT | CHILD_FIXED) != 0 && ty.content != Content::Simple {
+        tier.stopped(Stop::Child(child_id));
         return Err(Construct);
     }
 
@@ -499,7 +552,7 @@ fn start<T: ValueTier>(
             reader,
             tag,
             spans,
-            uses,
+            (child.ty, uses),
             ty.required,
             parent_unique,
             s,
@@ -582,7 +635,7 @@ fn attributes<T: ValueTier>(
     reader: &SliceWfReader<'_>,
     tag: &str,
     spans: &[AttrSpan],
-    uses: &[AttrUse],
+    (ty, uses): (u32, &[AttrUse]),
     required: u64,
     parent_unique: Option<(u32, u32)>,
     s: &mut Scratch,
@@ -596,7 +649,13 @@ fn attributes<T: ValueTier>(
         let ans = if prefix.is_empty() {
             0
         } else {
-            s.resolve(prefix).ok_or(Construct)?
+            match s.resolve(prefix) {
+                Some(ns) => ns,
+                None => {
+                    tier.stopped(Stop::XmlPrefix);
+                    return Err(Construct);
+                }
+            }
         };
         if ans == XSI_NS {
             let value = span.value_in(tag, version).map_err(|_| Reader)?;
@@ -605,10 +664,10 @@ fn attributes<T: ValueTier>(
             continue;
         }
         let alocal = span.local(tag.as_bytes());
-        let u = uses
-            .iter()
-            .find(|u| plan.name_is(u.name, ans, alocal))
-            .ok_or(Construct)?;
+        let Some(u) = uses.iter().find(|u| plan.name_is(u.name, ans, alocal)) else {
+            tier.stopped(Stop::Attribute(ty, ans, alocal));
+            return Err(Construct);
+        };
         let aname = u.name;
         let bit = 1u64 << u.bit;
         if seen & bit != 0 {
@@ -658,6 +717,7 @@ fn schema_location_hint<T: ValueTier>(
 ) -> Step {
     use UnknownReason::*;
     if !root || plan.hint_check == NONE {
+        tier.stopped(Stop::Xsi(local));
         return Err(Construct);
     }
     // The runtime splits on Unicode white space; take only values where
@@ -681,7 +741,10 @@ fn schema_location_hint<T: ValueTier>(
             Ok(())
         }
         b"noNamespaceSchemaLocation" => run_check(plan, plan.hint_check, value, false, s, tier),
-        _ => Err(Construct),
+        _ => {
+            tier.stopped(Stop::Xsi(local));
+            Err(Construct)
+        }
     }
 }
 
@@ -771,7 +834,10 @@ fn run_check<T: ValueTier>(
     let mut c = head;
     loop {
         match c.kind {
-            CheckKind::Uncovered => return Err(Construct),
+            CheckKind::Uncovered => {
+                tier.stopped(Stop::Check(id));
+                return Err(Construct);
+            }
             CheckKind::Any => {}
             CheckKind::Delegate => return fallback(tier),
             CheckKind::Value => match check_value(plan, c, value, clean, &mut s.norm) {
@@ -785,7 +851,10 @@ fn run_check<T: ValueTier>(
                         }
                     }
                 }
-                Err(e) if !tier.delegating() => return Err(e),
+                Err(e) if !tier.delegating() => {
+                    tier.stopped(Stop::Check(id));
+                    return Err(e);
+                }
                 Err(_) => {
                     fallback(tier)?;
                     if c.flags & CHECK_ID != 0 {

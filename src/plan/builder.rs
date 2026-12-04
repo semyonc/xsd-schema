@@ -44,6 +44,15 @@ pub struct BuildReport {
     pub patterns_refused: Vec<String>,
     /// Pattern steps with a table.
     pub patterns_built: usize,
+    /// The type each type plan was built for, by type plan id.
+    pub type_keys: Vec<TypeKey>,
+    /// Uncovered type plans, child plans and value checks by id, with the
+    /// reason (what a harness reports a stop of the interpreter with).
+    pub type_reasons: Vec<(u32, String)>,
+    /// See `type_reasons`.
+    pub child_reasons: Vec<(u32, String)>,
+    /// See `type_reasons`.
+    pub check_reasons: Vec<(u32, String)>,
 }
 
 /// Build the plan of every global element of `set`.
@@ -226,6 +235,16 @@ impl<'a> Builder<'a> {
         self.report.uncovered.push(what.into());
     }
 
+    fn type_uncovered(&mut self, id: u32, label: &str, why: &str) {
+        self.uncovered(format!("type {label}: {why}"));
+        self.report.type_reasons.push((id, why.to_string()));
+    }
+
+    fn child_uncovered(&mut self, id: u32, label: &str, why: &str) {
+        self.uncovered(format!("element {label}: {why}"));
+        self.report.child_reasons.push((id, why.to_string()));
+    }
+
     fn element_label(&self, key: ElementKey) -> String {
         let e = &self.set.arenas.elements[key];
         e.name
@@ -266,15 +285,15 @@ impl<'a> Builder<'a> {
         let mut value = NONE;
         let label = self.element_label(key);
         if e.is_abstract {
-            self.uncovered(format!("element {label}: abstract"));
+            self.child_uncovered(id, &label, "abstract");
             flags |= CHILD_UNCOVERED;
         }
         if !e.alternatives.is_empty() {
-            self.uncovered(format!("element {label}: type alternatives"));
+            self.child_uncovered(id, &label, "type alternatives");
             flags |= CHILD_UNCOVERED;
         }
         if e.deferred_type_error.is_some() {
-            self.uncovered(format!("element {label}: deferred type error"));
+            self.child_uncovered(id, &label, "deferred type error");
             flags |= CHILD_UNCOVERED;
         }
         if e.nillable {
@@ -295,9 +314,11 @@ impl<'a> Builder<'a> {
                     unique = self.plan.uniques.len() as u32 - 1;
                 }
                 _ => {
-                    self.uncovered(format!(
-                        "element {label}: identity constraint beyond xs:unique ./* @attr"
-                    ));
+                    self.child_uncovered(
+                        id,
+                        &label,
+                        "identity constraint beyond xs:unique ./* @attr",
+                    );
                     flags |= CHILD_UNCOVERED;
                 }
             }
@@ -305,7 +326,7 @@ impl<'a> Builder<'a> {
         let ty = match set.declared_element_type(key) {
             Some(t) => self.type_plan(t),
             None => {
-                self.uncovered(format!("element {label}: no type"));
+                self.child_uncovered(id, &label, "no type");
                 flags |= CHILD_UNCOVERED;
                 NONE
             }
@@ -322,9 +343,11 @@ impl<'a> Builder<'a> {
                     .get(tp.check as usize)
                     .is_some_and(|c| c.flags & CHECK_ID == 0);
             if !checkable {
-                self.uncovered(format!(
-                    "element {label}: a value constraint on content the plan does not check"
-                ));
+                self.child_uncovered(
+                    id,
+                    &label,
+                    "a value constraint on content the plan does not check",
+                );
                 flags |= CHILD_UNCOVERED;
             }
         }
@@ -401,6 +424,10 @@ impl<'a> Builder<'a> {
             }
             if let Some(why) = bad {
                 self.plan.children[c].flags |= CHILD_UNCOVERED;
+                self.report.child_reasons.push((
+                    c as u32,
+                    "xs:unique over a field the plan does not compare".into(),
+                ));
                 let n = self.plan.names[attr as usize];
                 let local = String::from_utf8_lossy(
                     &self.plan.bytes[n.start as usize..(n.start + n.len) as usize],
@@ -431,6 +458,7 @@ impl<'a> Builder<'a> {
             attr_end: 0,
             required: 0,
         });
+        self.report.type_keys.push(tk);
         self.type_memo.insert(tk, id);
         let ck = match tk {
             TypeKey::Simple(_) => {
@@ -446,20 +474,23 @@ impl<'a> Builder<'a> {
         let set = self.set;
         let ct = &set.arenas.complex_types[ck];
         if ck == set.any_type_key() || ct.target_namespace == self.xs {
-            self.uncovered(format!("type {label}: xs:anyType"));
+            self.type_uncovered(id, &label, "xs:anyType");
             return id;
         }
         if ct.is_abstract {
-            self.uncovered(format!("type {label}: abstract"));
+            self.type_uncovered(id, &label, "abstract");
             return id;
         }
         if self.has_assertions(ck) {
-            self.uncovered(format!("type {label}: assertions"));
+            self.type_uncovered(id, &label, "assertions");
             return id;
         }
-        let Some((a0, a1, required)) = self.attribute_uses(ck, id) else {
-            self.uncovered(format!("type {label}: attribute uses"));
-            return id;
+        let (a0, a1, required) = match self.attribute_uses(ck, id) {
+            Ok(uses) => uses,
+            Err(why) => {
+                self.type_uncovered(id, &label, &format!("attribute uses: {why}"));
+                return id;
+            }
         };
         {
             let t = &mut self.plan.types[id as usize];
@@ -477,7 +508,7 @@ impl<'a> Builder<'a> {
                 t.content = Content::Simple;
                 t.check = check;
             }
-            ContentType::Mixed => self.uncovered(format!("type {label}: mixed content")),
+            ContentType::Mixed => self.type_uncovered(id, &label, "mixed content"),
             ContentType::ElementOnly => match self.content_model(ck) {
                 Ok(start) => {
                     let t = &mut self.plan.types[id as usize];
@@ -486,7 +517,7 @@ impl<'a> Builder<'a> {
                     let n = self.plan.states.len() as u32;
                     self.type_states.insert(id, (start, n));
                 }
-                Err(why) => self.uncovered(format!("type {label}: {why}")),
+                Err(why) => self.type_uncovered(id, &label, &why),
             },
         }
         id
@@ -517,8 +548,12 @@ impl<'a> Builder<'a> {
     }
 
     /// The type's attribute uses, through the runtime's walk: (start, end,
-    /// required bits), or `None` when uncovered.
-    fn attribute_uses(&mut self, ck: ComplexTypeKey, type_id: u32) -> Option<(u32, u32, u64)> {
+    /// required bits), or why they are not covered.
+    fn attribute_uses(
+        &mut self,
+        ck: ComplexTypeKey,
+        type_id: u32,
+    ) -> Result<(u32, u32, u64), &'static str> {
         let set = self.set;
         let mut uses = Vec::new();
         set.for_each_attribute_use(ck, |u| {
@@ -532,7 +567,7 @@ impl<'a> Builder<'a> {
             ));
         });
         if uses.len() > 64 {
-            return None;
+            return Err("over 64");
         }
         let mut out = Vec::with_capacity(uses.len());
         let mut required = 0u64;
@@ -547,12 +582,12 @@ impl<'a> Builder<'a> {
             match set.find_attribute_in_type(ct, local, ns) {
                 AttributeLookup::Found(_, found_ty, found_fixed, _, _)
                     if found_ty == ty && found_fixed.as_deref() == walk_fixed => {}
-                _ => return None,
+                _ => return Err("a use the per-name lookup does not confirm"),
             }
             let name = self.intern_name(ns, local);
-            let check = match ty {
-                Some(TypeKey::Simple(_)) => self.check(ty?),
-                _ => return None,
+            let (check, tk) = match ty {
+                Some(tk @ TypeKey::Simple(_)) => (self.check(tk), tk),
+                _ => return Err("an attribute without a simple type"),
             };
             if let Some(v) = &value {
                 // An absent attribute with a value constraint is still there
@@ -563,10 +598,9 @@ impl<'a> Builder<'a> {
                 let c = self.plan.checks[check as usize];
                 if c.kind == CheckKind::Uncovered
                     || c.flags & CHECK_ID != 0
-                    || crate::validation::simple::validate_schema_literal(v, ty?, set, None)
-                        .is_err()
+                    || crate::validation::simple::validate_schema_literal(v, tk, set, None).is_err()
                 {
-                    return None;
+                    return Err("a value constraint the plan cannot count or check");
                 }
                 self.valued_attrs.insert((type_id, name));
             }
@@ -591,11 +625,11 @@ impl<'a> Builder<'a> {
             .filter(|u| self.plan.checks[u.check as usize].flags & CHECK_ID != 0)
             .count();
         if ids > 1 && self.version == XsdVersion::V1_0 {
-            return None;
+            return Err("two ID attributes (XSD 1.0)");
         }
         let start = self.plan.attrs.len() as u32;
         self.plan.attrs.extend(out);
-        Some((start, self.plan.attrs.len() as u32, required))
+        Ok((start, self.plan.attrs.len() as u32, required))
     }
 
     /// Determinize the type's content model with the runtime's own
@@ -791,11 +825,13 @@ impl<'a> Builder<'a> {
             TypeKey::Complex(ck) => self.simple_content_check(ck, delegate),
             TypeKey::Simple(sk) => self.simple_type_check(sk, None, delegate),
         };
+        let id = self.push_check(plan);
         if plan.kind != CheckKind::Value && plan.kind != CheckKind::Any {
             let label = self.type_label(tk);
-            self.uncovered(format!("value type {label}: {:?}", plan.kind));
+            let why = self.value_reason(tk, plan.kind);
+            self.uncovered(format!("value type {label}: {:?} ({why})", plan.kind));
+            self.report.check_reasons.push((id, why));
         }
-        let id = self.push_check(plan);
         // A value of the string family or `xs:anyURI` is its normalized
         // literal: a narrow `xs:unique` may compare such values as bytes.
         if plan.kind == CheckKind::Value && plan.lex == Lex::String && plan.next == NONE {
@@ -1232,6 +1268,65 @@ impl<'a> Builder<'a> {
             fraction_digits: facets.fraction_digits.as_ref().map_or(NONE, |f| f.value),
             zoned: zoned.unwrap_or(false),
         })
+    }
+
+    /// Why a value check is not the plan's own: the kind of value that keeps
+    /// it out, for the report.
+    fn value_reason(&self, tk: TypeKey, kind: CheckKind) -> String {
+        let set = self.set;
+        // The simple type at the end of a simple-content chain, as
+        // `simple_content_check` walks it.
+        let mut cur = tk;
+        let mut sk = None;
+        for _ in 0..100 {
+            match cur {
+                TypeKey::Simple(k) => {
+                    sk = Some(k);
+                    break;
+                }
+                TypeKey::Complex(k) => {
+                    let Some(ct) = set.arenas.complex_types.get(k) else {
+                        break;
+                    };
+                    match ct.resolved_simple_content_type.or(ct.resolved_base_type) {
+                        Some(next) if next != cur => cur = next,
+                        _ => break,
+                    }
+                }
+            }
+        }
+        let Some(sk) = sk else {
+            return "simple content without a simple type".into();
+        };
+        if let Some(d) = set.arenas.simple_types.get(sk) {
+            match d.variety {
+                SimpleTypeVariety::List => return "list".into(),
+                SimpleTypeVariety::Union => return "union".into(),
+                _ => {}
+            }
+        }
+        if let Some(code) = crate::validation::simple::resolve_type_code(sk, set) {
+            use XmlTypeCode as C;
+            let family = match code {
+                C::IdRef | C::IdRefs => Some("IDREF"),
+                C::Entity | C::Entities => Some("ENTITY"),
+                C::Notation => Some("NOTATION"),
+                C::QName => Some("QName"),
+                C::NmTokens => Some("list"),
+                C::Id => Some("ID"),
+                _ => None,
+            };
+            if let Some(f) = family {
+                return f.into();
+            }
+            if !set.effective_facets(sk).assertions.is_empty() {
+                return "assertion facet".into();
+            }
+        }
+        match kind {
+            CheckKind::Delegate => "a facet or datatype the plan does not check".into(),
+            _ => "other".into(),
+        }
     }
 
     /// The built-in datatype a simple type is derived from (its nearest
