@@ -22,7 +22,7 @@ use crate::xml::ParseLimits;
 use crate::xml_entity::resolve_general_ref_in;
 
 use super::model::*;
-use super::values::{check_value, is_xml_space, normalize};
+use super::values::{check_list, check_value, is_xml_space, normalize};
 
 const XSI_NAMESPACE: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
 
@@ -1225,6 +1225,17 @@ fn run_check<T: ValueTier>(
             }
             CheckKind::Any => {}
             CheckKind::Delegate => return fallback(tier),
+            // A list is a head with no further check (`next` is its items').
+            CheckKind::List => {
+                return match check_list(plan, c, value, &mut s.norm) {
+                    Ok(()) => Ok(()),
+                    Err(e) if !tier.delegating() => {
+                        tier.stopped(Stop::Check(id));
+                        Err(e)
+                    }
+                    Err(_) => fallback(tier),
+                };
+            }
             CheckKind::Value => match check_value(plan, c, value, clean, &mut s.norm) {
                 Ok(v) => {
                     if c.flags & CHECK_ID != 0 {

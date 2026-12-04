@@ -240,6 +240,13 @@ pub enum CheckKind {
     /// Not covered by the plan itself; only the harness's delegating tier
     /// checks it (on the dynamic validator's own function).
     Delegate,
+    /// A list type's value (Datatypes §4.3.6: white space collapse): its
+    /// number of items against [`CheckPlan::min_len`] and
+    /// [`CheckPlan::max_len`], the collapsed value against the enumeration
+    /// and patterns, as a string's, and every item against the check
+    /// [`CheckPlan::next`]. (Last, so that the other variants keep their
+    /// values.)
+    List,
 }
 
 /// The lexical space a [`CheckKind::Value`] check reads its value in.
@@ -318,9 +325,10 @@ pub struct CheckPlan {
     pub ws: Ws,
     /// `CHECK_*` bits.
     pub flags: u8,
-    /// Minimum length, in characters or (binary) octets (`Value`).
+    /// Minimum length, in characters or (binary) octets (`Value`), in items
+    /// (`List`).
     pub min_len: u32,
-    /// Maximum length (`Value`; `NONE` for no bound).
+    /// Maximum length (`Value`, `List`; `NONE` for no bound).
     pub max_len: u32,
     /// The enumeration: `enum_literals[enum_start..enum_end]`, literal ids
     /// sorted by their bytes; `enum_start == NONE` for no enumeration. A
@@ -335,7 +343,8 @@ pub struct CheckPlan {
     /// The bounds and digit facets: `bounds[bounds]` (`NONE` without).
     pub bounds: u32,
     /// A further check the same value must pass (`NONE` without): the
-    /// layers of simple content.
+    /// layers of simple content. For a [`CheckKind::List`] check: the check
+    /// each item passes.
     pub next: u32,
     /// The delegating tier's index for this check (`NONE` without one).
     pub delegate: u32,

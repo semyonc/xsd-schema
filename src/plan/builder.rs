@@ -1682,7 +1682,10 @@ impl<'a> Builder<'a> {
             TypeKey::Simple(sk) => self.simple_type_check(sk, None, delegate),
         };
         let id = self.push_check(plan);
-        if plan.kind != CheckKind::Value && plan.kind != CheckKind::Any {
+        if !matches!(
+            plan.kind,
+            CheckKind::Value | CheckKind::Any | CheckKind::List
+        ) {
             let label = self.type_label(tk);
             let why = self.value_reason(tk, plan.kind);
             self.uncovered(format!("value type {label}: {:?} ({why})", plan.kind));
@@ -1754,6 +1757,16 @@ impl<'a> Builder<'a> {
             return Self::simple_check(CheckKind::Uncovered, delegate);
         };
         let mut head = self.simple_type_check(sk, Some(outer_ws), delegate);
+        if head.kind == CheckKind::List {
+            // A list's own check, with no restriction of simple content on
+            // top: those facets would read the list value, which a chain of
+            // checks does not carry.
+            return if layers.is_empty() {
+                head
+            } else {
+                Self::simple_check(CheckKind::Delegate, delegate)
+            };
+        }
         if head.kind != CheckKind::Value && head.kind != CheckKind::Any {
             // Uncovered stays uncovered (IDs, references, QNames, lists,
             // unions); anything else the delegating tier decides on the
@@ -1804,6 +1817,14 @@ impl<'a> Builder<'a> {
         delegate: u32,
     ) -> CheckPlan {
         let set = self.set;
+        if set
+            .arenas
+            .simple_types
+            .get(sk)
+            .is_some_and(|d| d.variety == SimpleTypeVariety::List)
+        {
+            return self.list_check(sk, delegate);
+        }
         let Some(builtin) = self.builtin_of(sk) else {
             return Self::simple_check(CheckKind::Uncovered, delegate);
         };
@@ -1850,6 +1871,81 @@ impl<'a> Builder<'a> {
         };
         let id = code == XmlTypeCode::Id;
         self.value_check(code, &facets, ws, self.version, id, delegate)
+    }
+
+    /// The check of a list type's value, as `validate_list_type` validates
+    /// it (Datatypes §4.3.6, §4.3.1–§4.3.3): the value collapsed, its number
+    /// of items against `length`, `minLength` and `maxLength`, the collapsed
+    /// value against the enumeration (a literal equal to it, as written) and
+    /// the patterns, and every item against the item type's check. A list
+    /// whose items the plan does not check itself (IDs, references, QNames,
+    /// unions) is not covered, nor `xs:IDREFS` and `xs:ENTITIES`; one whose
+    /// facets or items only the delegating tier checks goes to it whole.
+    fn list_check(&mut self, sk: SimpleTypeKey, delegate: u32) -> CheckPlan {
+        let set = self.set;
+        let uncovered = Self::simple_check(CheckKind::Uncovered, delegate);
+        let Some(d) = set.arenas.simple_types.get(sk) else {
+            return uncovered;
+        };
+        if matches!(
+            crate::validation::simple::resolve_type_code(sk, set),
+            Some(XmlTypeCode::IdRefs | XmlTypeCode::Entities)
+        ) {
+            return uncovered;
+        }
+        let Some(item_tk @ TypeKey::Simple(_)) = d.resolved_item_type else {
+            return uncovered;
+        };
+        let item = self.check(item_tk);
+        let ic = self.plan.checks[item as usize];
+        match ic.kind {
+            CheckKind::Value | CheckKind::Any if ic.flags & CHECK_ID == 0 && ic.next == NONE => {}
+            CheckKind::Delegate => return Self::simple_check(CheckKind::Delegate, delegate),
+            _ => return uncovered,
+        }
+        let facets = set.effective_facets(sk);
+        // The length facets count items; the rest read the collapsed value
+        // as a string's facets do.
+        let mut min = 0u64;
+        let mut max = u64::MAX;
+        if let Some(l) = &facets.length {
+            min = min.max(l.value);
+            max = max.min(l.value);
+        }
+        if let Some(l) = &facets.min_length {
+            min = min.max(l.value);
+        }
+        if let Some(l) = &facets.max_length {
+            max = max.min(l.value);
+        }
+        if min > u64::from(u32::MAX - 1) || (max != u64::MAX && max >= u64::from(NONE)) {
+            return Self::simple_check(CheckKind::Delegate, delegate);
+        }
+        let mut rest = (*facets).clone();
+        rest.length = None;
+        rest.min_length = None;
+        rest.max_length = None;
+        let mut c = self.value_check(
+            XmlTypeCode::String,
+            &rest,
+            Ws::Collapse,
+            self.version,
+            false,
+            delegate,
+        );
+        match c.kind {
+            CheckKind::Value | CheckKind::Any => {}
+            _ => return c,
+        }
+        if c.kind == CheckKind::Any && ic.kind == CheckKind::Any && min == 0 && max == u64::MAX {
+            // Every list of any items: every value.
+            return c;
+        }
+        c.kind = CheckKind::List;
+        c.min_len = min as u32;
+        c.max_len = if max == u64::MAX { NONE } else { max as u32 };
+        c.next = item;
+        c
     }
 
     /// A `Value` check of a value of the built-in datatype `code` against
@@ -2156,7 +2252,30 @@ impl<'a> Builder<'a> {
         };
         if let Some(d) = set.arenas.simple_types.get(sk) {
             match d.variety {
-                SimpleTypeVariety::List => return "list".into(),
+                SimpleTypeVariety::List => {
+                    let Some(item @ TypeKey::Simple(_)) = d.resolved_item_type else {
+                        return "list".into();
+                    };
+                    let item_checked = self
+                        .check_memo
+                        .get(&item)
+                        .and_then(|&c| self.plan.checks.get(c as usize))
+                        .is_some_and(|c| {
+                            matches!(c.kind, CheckKind::Value | CheckKind::Any)
+                                && c.flags & CHECK_ID == 0
+                        });
+                    // The item type keeps the list out, or else the list's
+                    // own facets, or a restriction of simple content over it.
+                    return if !item_checked {
+                        format!("list of {}", self.value_reason(item, kind))
+                    } else if !set.effective_facets(sk).assertions.is_empty() {
+                        "assertion facet".into()
+                    } else if matches!(tk, TypeKey::Complex(_)) {
+                        "a restriction of list content".into()
+                    } else {
+                        "a facet or datatype the plan does not check".into()
+                    };
+                }
                 SimpleTypeVariety::Union => return "union".into(),
                 _ => {}
             }

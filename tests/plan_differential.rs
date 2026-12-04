@@ -53,6 +53,15 @@
 //! duplicates). Every value of the family's list in every position: no
 //! `Valid` may contradict the runtime.
 //!
+//! **List values (`--lists [--count N]`, no corpus).** The same over list
+//! types: an item type as above, a list over it (named or anonymous) and
+//! now and then a restriction of it with item counts, a pattern over the
+//! whole value, enumerations of whole lists and (XSD 1.1) an assertion;
+//! simple content over the list (an extension, and a restriction with list
+//! facets of its own). Values of zero to four items with every kind of
+//! white space, and the enumeration literals spaced otherwise. No `Valid`
+//! may contradict the runtime.
+//!
 //! **Derived types and attribute uses (`--derived [--count N]`, no corpus).**
 //! Random schemas, `N` per XSD version: a base complex type and up to two
 //! levels of extension and restriction, with their own attribute uses (every
@@ -123,6 +132,15 @@ fn main() {
             .and_then(|n| n.parse().ok())
             .unwrap_or(3000);
         failed |= values::run(count);
+    }
+    if args.iter().any(|a| a == "--lists") {
+        let count = args
+            .iter()
+            .position(|a| a == "--count")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1500);
+        failed |= values::run_lists(count);
     }
     let workspace = args
         .iter()
@@ -3012,6 +3030,270 @@ mod values {
             }
             println!(
                 "value checks, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
+                if v11 { "1.1" } else { "1.0" },
+                t.elapsed().as_secs_f64()
+            );
+            for (f, (dv, sv, u)) in FAMILIES.iter().zip(&by_family) {
+                println!(
+                    "    {:<24} dynamically valid {dv:>6}, shipped Valid {sv:>6}, UNSOUND {u}",
+                    f.bases[0]
+                );
+            }
+            failed |= unsound > 0;
+        }
+        failed
+    }
+
+    /// Patterns over a whole list value (its collapsed lexical form).
+    const LIST_PATTERNS: &[&str] = &[
+        "\\S+( \\S+)*",
+        "[^ ]{1,4}( [^ ]{1,4}){0,2}",
+        ".{0,12}",
+        "[0-9\\-+.:TZ ]*",
+        "\\S*",
+        "( ?[a-zA-Z0-9]+)*",
+        "[^,]*",
+    ];
+
+    /// White space between and around list items.
+    const SEPARATORS: &[&str] = &[" ", " ", " ", "  ", "\t", "\n", " \r\n "];
+
+    /// A list literal of `n` items drawn from `items`, separated (and now
+    /// and then surrounded) by white space of every kind.
+    fn list_value(r: &mut Rng, items: &[String], n: usize) -> String {
+        let mut s = String::new();
+        if r.chance(15) {
+            s.push_str(r.pick(SEPARATORS));
+        }
+        for i in 0..n {
+            if i > 0 {
+                s.push_str(r.pick(SEPARATORS));
+            }
+            s.push_str(r.pick(items).trim());
+        }
+        if r.chance(15) {
+            s.push_str(r.pick(SEPARATORS));
+        }
+        s
+    }
+
+    /// The facets of a restriction of a list type (or of simple content
+    /// over one): item counts, patterns over the whole value, enumerations
+    /// of whole lists (their literals go to `lits`), an assertion in 1.1.
+    fn list_facets(
+        r: &mut Rng,
+        items: &[String],
+        constraints: bool,
+        v11: bool,
+        lits: &mut Vec<String>,
+    ) -> String {
+        let mut s = String::new();
+        if r.chance(15) {
+            return s;
+        }
+        if r.chance(4) {
+            s.push_str("<xs:maxLength value=\"4294967295\"/>");
+        } else {
+            match r.below(7) {
+                0 => s.push_str(&format!("<xs:length value=\"{}\"/>", r.below(4))),
+                1 => s.push_str(&format!("<xs:minLength value=\"{}\"/>", r.below(3))),
+                2 => s.push_str(&format!("<xs:maxLength value=\"{}\"/>", 1 + r.below(3))),
+                3 => s.push_str(&format!(
+                    "<xs:minLength value=\"{}\"/><xs:maxLength value=\"{}\"/>",
+                    r.below(2),
+                    2 + r.below(2)
+                )),
+                _ => {}
+            }
+        }
+        if r.chance(25) {
+            s.push_str(&format!(
+                "<xs:pattern value=\"{}\"/>",
+                esc(r.pick::<&str>(LIST_PATTERNS))
+            ));
+        }
+        if constraints && r.chance(35) {
+            for _ in 0..1 + r.below(3) {
+                let n = r.below(4);
+                let l = list_value(r, items, n);
+                s.push_str(&format!("<xs:enumeration value=\"{}\"/>", esc(&l)));
+                lits.push(l);
+            }
+        }
+        if v11 && r.chance(5) {
+            s.push_str("<xs:assertion test=\"count($value) ge 0\"/>");
+        }
+        s
+    }
+
+    /// A schema whose type `L` is a list: an item type (one or two
+    /// restriction steps over a base of `f`), the list over it (named or
+    /// anonymous) and now and then a restriction of it; `L` in every
+    /// position of [`schema`], and simple content over it (an extension,
+    /// and a restriction with list facets of its own). Returns the schema,
+    /// the item types' bounds and the enumeration literals.
+    fn list_schema(
+        r: &mut Rng,
+        f: &Family,
+        constraints: bool,
+        v11: bool,
+    ) -> (String, Vec<String>, Vec<String>) {
+        let base = *r.pick(f.bases);
+        let items: Vec<String> = f.values.iter().map(|v| v.to_string()).collect();
+        let mut bounds = Vec::new();
+        let mut lits = Vec::new();
+        let mut s = String::from("<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">");
+        let item_facets = facets(r, f, base, &mut bounds);
+        let list = if r.chance(30) {
+            format!(
+                "<xs:list><xs:simpleType><xs:restriction base=\"{base}\">{item_facets}</xs:restriction></xs:simpleType></xs:list>"
+            )
+        } else {
+            s.push_str(&format!(
+                "<xs:simpleType name=\"T1\"><xs:restriction base=\"{base}\">{item_facets}</xs:restriction></xs:simpleType>"
+            ));
+            let t = if r.chance(30) {
+                s.push_str(&format!(
+                    "<xs:simpleType name=\"T2\"><xs:restriction base=\"T1\">{}</xs:restriction></xs:simpleType>",
+                    facets(r, f, base, &mut bounds)
+                ));
+                "T2"
+            } else {
+                "T1"
+            };
+            format!("<xs:list itemType=\"{t}\"/>")
+        };
+        s.push_str(&format!(
+            "<xs:simpleType name=\"L1\">{list}</xs:simpleType>"
+        ));
+        let t = if r.chance(55) {
+            s.push_str(&format!(
+                "<xs:simpleType name=\"L2\"><xs:restriction base=\"L1\">{}</xs:restriction></xs:simpleType>",
+                list_facets(r, &items, constraints, v11, &mut lits)
+            ));
+            "L2"
+        } else {
+            "L1"
+        };
+        let vc = |kind: &str, r: &mut Rng| {
+            if !constraints || !r.chance(60) {
+                String::new()
+            } else {
+                let n = r.below(4);
+                format!(" {kind}=\"{}\"", esc(&list_value(r, &items, n)))
+            }
+        };
+        let (fixed_e, default_e) = (vc("fixed", r), vc("default", r));
+        let (fixed_a, default_a) = (vc("fixed", r), vc("default", r));
+        let restriction = list_facets(r, &items, constraints, v11, &mut lits);
+        s.push_str(&format!(
+            "<xs:complexType name=\"C\"><xs:simpleContent><xs:extension base=\"{t}\">\
+             <xs:attribute name=\"a\" type=\"{t}\"/></xs:extension></xs:simpleContent></xs:complexType>\
+             <xs:complexType name=\"R\"><xs:simpleContent><xs:restriction base=\"C\">{restriction}</xs:restriction>\
+             </xs:simpleContent></xs:complexType>"
+        ));
+        s.push_str(&format!(
+            "<xs:element name=\"r\"><xs:complexType><xs:choice>\
+             <xs:element name=\"v\" type=\"{t}\"/>\
+             <xs:element name=\"w\" maxOccurs=\"2\"><xs:complexType><xs:attribute name=\"a\" type=\"{t}\"/>\
+             <xs:attribute name=\"af\" type=\"{t}\"{fixed_a}/><xs:attribute name=\"ad\" type=\"{t}\"{default_a}/>\
+             </xs:complexType></xs:element>\
+             <xs:element name=\"f\" type=\"{t}\"{fixed_e}/>\
+             <xs:element name=\"d\" type=\"{t}\"{default_e}/>\
+             <xs:element name=\"c\" type=\"C\"/>\
+             <xs:element name=\"s\" type=\"R\"/>\
+             <xs:element name=\"l\" maxOccurs=\"3\" type=\"{t}\"/>\
+             </xs:choice></xs:complexType></xs:element></xs:schema>"
+        ));
+        (s, bounds, lits)
+    }
+
+    /// `--lists`: as [`run`], over list types. The values are lists of the
+    /// family's values and of its bounds' neighbours, of zero to four items
+    /// and every kind of white space, and the enumeration literals with
+    /// their white space changed.
+    pub fn run_lists(count: usize) -> bool {
+        let mut failed = false;
+        for (v11, seed) in [
+            (false, 0x9E37_79B9_7F4A_7C15u64),
+            (true, 0x9E37_79B9_7F4A_7C51),
+        ] {
+            let t = Instant::now();
+            let mut r = Rng(seed);
+            let (mut schemas, mut refused, mut docs, mut dynamic_valid) = (0usize, 0, 0, 0);
+            let (mut shipped_valid, mut delegating_valid, mut unsound) = (0usize, 0, 0);
+            let mut by_family: Vec<(usize, usize, usize)> = vec![(0, 0, 0); FAMILIES.len()];
+            while schemas < count {
+                let fi = r.below(FAMILIES.len());
+                let f = &FAMILIES[fi];
+                let saved = r.0;
+                let (mut xsd, mut bounds, mut lits) = list_schema(&mut r, f, true, v11);
+                let mut set = load(&xsd, v11);
+                if set.is_none() {
+                    refused += 1;
+                    r.0 = saved;
+                    (xsd, bounds, lits) = list_schema(&mut r, f, false, v11);
+                    set = load(&xsd, v11);
+                }
+                let Some(set) = set else {
+                    refused += 1;
+                    continue;
+                };
+                schemas += 1;
+                let (data, _) = build_plan(&set);
+                let validator =
+                    SchemaValidator::new(&set, plan::fallback::module_flags(set.is_xsd11()));
+                let mut scratch = plan::Scratch::new();
+                let mut items: Vec<String> = f.values.iter().map(|v| v.to_string()).collect();
+                for b in &bounds {
+                    items.extend(neighbours(b));
+                }
+                let mut vals = vec![String::new(), "   ".to_string()];
+                for _ in 0..30 {
+                    let n = r.below(5);
+                    vals.push(list_value(&mut r, &items, n));
+                }
+                for l in &lits {
+                    vals.push(l.clone());
+                    vals.push(format!(
+                        " {} ",
+                        l.split_whitespace().collect::<Vec<_>>().join("  ")
+                    ));
+                    vals.push(l.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+                vals.sort();
+                vals.dedup();
+                for v in &vals {
+                    let n = r.below(4);
+                    let other = list_value(&mut r, &items, n);
+                    for d in documents(v, &other) {
+                        docs += 1;
+                        let bytes = d.as_bytes();
+                        let dynamic = plan::dynamic_valid(&validator, bytes);
+                        let shipped = plan::check(data.as_ref(), bytes, &mut scratch);
+                        let mut tier = plan::Delegating::new(&set, &data);
+                        let delegating =
+                            plan::check_with(data.as_ref(), bytes, &mut scratch, &mut tier);
+                        dynamic_valid += usize::from(dynamic);
+                        shipped_valid += usize::from(shipped == Verdict::Valid);
+                        delegating_valid += usize::from(delegating == Verdict::Valid);
+                        let fam = &mut by_family[fi];
+                        fam.0 += usize::from(dynamic);
+                        fam.1 += usize::from(dynamic && shipped == Verdict::Valid);
+                        for (run, verdict) in [("shipped", shipped), ("delegating", delegating)] {
+                            if verdict == Verdict::Valid && !dynamic {
+                                unsound += 1;
+                                fam.2 += 1;
+                                if unsound <= 25 {
+                                    println!("  UNSOUND [{run}] {d:?}\n    schema: {xsd}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "list values, XSD {}: {schemas} schemas ({refused} refused), {docs} documents, dynamically valid {dynamic_valid}, shipped Valid {shipped_valid}, delegating Valid {delegating_valid}, UNSOUND {unsound}, {:.1} s",
                 if v11 { "1.1" } else { "1.0" },
                 t.elapsed().as_secs_f64()
             );

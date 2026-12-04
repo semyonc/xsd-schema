@@ -116,6 +116,56 @@ fn normalize_spaced<'a>(value: &'a str, ws: Ws, buf: &'a mut String) -> &'a str 
     }
 }
 
+/// Run a `List` check on `value` (Datatypes §4.3.6: a list's white space is
+/// collapse), as `validate_list_type` does: the number of items against the
+/// length bounds, the collapsed value against the enumeration and patterns
+/// (as a string's), then every item against the item check `c.next`.
+pub(crate) fn check_list(
+    plan: &PlanRef<'_>,
+    c: &CheckPlan,
+    value: &str,
+    list: &mut String,
+) -> Result<(), UnknownReason> {
+    // The checks below read clean values: they normalize nothing, so they
+    // need no buffer of their own.
+    let buf = &mut String::new();
+    let v = normalize(value, Ws::Collapse, list);
+    let n = if v.is_empty() {
+        0
+    } else {
+        v.bytes().filter(|&b| b == b' ').count() as u64 + 1
+    };
+    if n < u64::from(c.min_len) || (c.max_len != NONE && n > u64::from(c.max_len)) {
+        return Err(UnknownReason::Value);
+    }
+    if c.enum_start != NONE || c.pat_start != c.pat_end {
+        let whole = CheckPlan {
+            kind: CheckKind::Value,
+            min_len: 0,
+            max_len: NONE,
+            ..*c
+        };
+        check_value(plan, &whole, v, true, buf)?;
+    }
+    let item = plan
+        .checks
+        .get(c.next as usize)
+        .ok_or(UnknownReason::Construct)?;
+    match item.kind {
+        CheckKind::Any => Ok(()),
+        // Collapsed: an item has no white space, so it is its own
+        // normalized form.
+        CheckKind::Value if n > 0 => {
+            for it in v.split(' ') {
+                check_value(plan, item, it, true, buf)?;
+            }
+            Ok(())
+        }
+        CheckKind::Value => Ok(()),
+        _ => Err(UnknownReason::Construct),
+    }
+}
+
 /// A value read in its lexical space, as far as the facets need it.
 enum Read<'v> {
     /// No value the facets compare (strings, names, booleans, …).

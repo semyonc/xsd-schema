@@ -650,21 +650,26 @@ Besides content models, attribute uses and simple types, the tables cover:
 - `xsi:nil` on a nillable declaration: a nilled element has no content and is
   not checked against its type, but its attributes are;
 - mixed content: the children as the content model has them, any text,
-  character references and CDATA sections between them.
+  character references and CDATA sections between them;
+- list types (`xs:list`, and `xs:NMTOKENS`) whose item type the tables check:
+  the value collapsed and split at spaces, `length`, `minLength` and
+  `maxLength` counting the items, `pattern` and `enumeration` on the whole
+  collapsed value, and each item checked against the item type.
 
 In this release the tables leave a document to the dynamic validator when it
 meets, among others: `xsi:type` or `xsi:nil` on an element a wildcard takes
 without a global declaration (and in skipped content), `xsi:type` on an
 element with a `default` or `fixed` value or inside an `xs:unique`, a
 `default` or `fixed` value on an element of mixed content, substitution
-groups, `xs:all`, list and union types, `xs:ID` references (`xs:IDREF`),
-`xs:QName` values, identity constraints other than an `xs:unique` over one
-attribute of the selected children (and such an `xs:unique` where a wildcard
-may take a child, or on an element of type `xs:anyType`), an attribute
-wildcard with `notQName`, abstract element declarations, in XSD 1.1 an
-element a wildcard takes whose name the type also declares locally (with no
-global declaration of it, or with `xsi:type`), and the XSD 1.1 assertions and
-type alternatives.
+groups, `xs:all`, union types and lists of them, lists of `xs:ID` values,
+`xs:ID` references (`xs:IDREF`, `xs:IDREFS`), `xs:QName` values (as list
+items too), a restriction of a complex type whose simple content is a list,
+identity constraints other than an `xs:unique` over one attribute of the
+selected children (and such an `xs:unique` where a wildcard may take a child,
+or on an element of type `xs:anyType`), an attribute wildcard with `notQName`,
+abstract element declarations, in XSD 1.1 an element a wildcard takes whose
+name the type also declares locally (with no global declaration of it, or with
+`xsi:type`), and the XSD 1.1 assertions and type alternatives.
 `Configuration::emit_report(true)` lists what a schema uses of these.
 
 ## The embedded schema documents

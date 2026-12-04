@@ -2067,3 +2067,146 @@ fn mixed_content_takes_what_the_runtime_takes() {
         }
     }
 }
+
+const LISTS: &str = r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:l="urn:l" targetNamespace="urn:l" elementFormDefault="qualified">
+  <xs:simpleType name="Ints"><xs:list itemType="xs:int"/></xs:simpleType>
+  <xs:simpleType name="Ints2to3">
+    <xs:restriction base="l:Ints"><xs:minLength value="2"/><xs:maxLength value="3"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="IntsLen2">
+    <xs:restriction base="l:Ints"><xs:length value="2"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="Small">
+    <xs:restriction base="xs:int"><xs:maxInclusive value="9"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="Smalls"><xs:list itemType="l:Small"/></xs:simpleType>
+  <xs:simpleType name="Dates"><xs:list itemType="xs:date"/></xs:simpleType>
+  <xs:simpleType name="Words"><xs:list itemType="xs:string"/></xs:simpleType>
+  <xs:simpleType name="PatList">
+    <xs:restriction base="l:Ints"><xs:pattern value="[0-9]+( [0-9]+)*"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="EnumList">
+    <xs:restriction base="l:Ints"><xs:enumeration value="1 2"/><xs:enumeration value="3"/></xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="Anon">
+    <xs:list><xs:simpleType><xs:restriction base="xs:token">
+      <xs:enumeration value="a"/><xs:enumeration value="b"/>
+    </xs:restriction></xs:simpleType></xs:list>
+  </xs:simpleType>
+  <xs:simpleType name="Unions">
+    <xs:list><xs:simpleType><xs:union memberTypes="xs:int xs:date"/></xs:simpleType></xs:list>
+  </xs:simpleType>
+  <xs:simpleType name="IdList"><xs:list itemType="xs:ID"/></xs:simpleType>
+  <xs:complexType name="SC">
+    <xs:simpleContent><xs:extension base="l:Ints">
+      <xs:attribute name="a" type="l:Smalls"/>
+    </xs:extension></xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="SCR">
+    <xs:simpleContent><xs:restriction base="l:SC"><xs:maxLength value="1"/></xs:restriction></xs:simpleContent>
+  </xs:complexType>
+  <xs:element name="r"><xs:complexType><xs:choice minOccurs="0" maxOccurs="unbounded">
+    <xs:element name="i" type="l:Ints"/>
+    <xs:element name="i23" type="l:Ints2to3"/>
+    <xs:element name="i2" type="l:IntsLen2"/>
+    <xs:element name="s" type="l:Smalls"/>
+    <xs:element name="d" type="l:Dates"/>
+    <xs:element name="w" type="l:Words"/>
+    <xs:element name="p" type="l:PatList"/>
+    <xs:element name="e" type="l:EnumList"/>
+    <xs:element name="a" type="l:Anon"/>
+    <xs:element name="u" type="l:Unions"/>
+    <xs:element name="id" type="l:IdList"/>
+    <xs:element name="n" type="xs:NMTOKENS"/>
+    <xs:element name="ir" type="xs:IDREFS"/>
+    <xs:element name="sc" type="l:SC"/>
+    <xs:element name="scr" type="l:SCR"/>
+    <xs:element name="f" type="l:Ints" fixed="1 2"/>
+    <xs:element name="df" type="l:Ints" default="3 4"/>
+    <xs:element name="at"><xs:complexType>
+      <xs:attribute name="v" type="l:Ints2to3"/>
+    </xs:complexType></xs:element>
+  </xs:choice></xs:complexType></xs:element>
+</xs:schema>"###;
+
+/// List values: (body, the dynamic validator accepts, the plan answers
+/// `Valid`), under XSD 1.0 and 1.1.
+#[test]
+fn list_values_take_what_the_runtime_takes() {
+    let cases: &[(&str, bool, bool)] = &[
+        ("<l:i>1 2 3</l:i>", true, true),
+        ("<l:i>  1\t2\n3  </l:i>", true, true),
+        ("<l:i></l:i><l:i/><l:i>   </l:i>", true, true),
+        ("<l:i>1&#32;2&#x9;3</l:i>", true, true),
+        ("<l:i>1 x</l:i>", false, false),
+        ("<l:i>1 99999999999</l:i>", false, false),
+        ("<l:i>1<!-- c -->2</l:i>", true, false),
+        ("<l:i23>1</l:i23>", false, false),
+        ("<l:i23>1 2</l:i23>", true, true),
+        ("<l:i23>1 2 3 4</l:i23>", false, false),
+        ("<l:i2>1 2</l:i2>", true, true),
+        ("<l:i2>1</l:i2>", false, false),
+        ("<l:s>1 9</l:s>", true, true),
+        ("<l:s>1 10</l:s>", false, false),
+        ("<l:d>2024-01-31 2024-02-29</l:d>", true, true),
+        ("<l:d>2023-02-29</l:d>", false, false),
+        ("<l:w>a &amp; b</l:w>", true, true),
+        ("<l:p>1 2</l:p>", true, true),
+        ("<l:p> 1   2 </l:p>", true, true),
+        ("<l:p>-1 2</l:p>", false, false),
+        ("<l:e>1 2</l:e>", true, true),
+        ("<l:e> 1  2 </l:e>", true, true),
+        ("<l:e>3</l:e>", true, true),
+        ("<l:e>01 2</l:e>", true, false),
+        ("<l:e>2 1</l:e>", false, false),
+        ("<l:a>a b a</l:a>", true, true),
+        ("<l:a>a c</l:a>", false, false),
+        ("<l:u>1 2024-01-01</l:u>", true, false),
+        ("<l:id>x1 x2</l:id>", true, false),
+        ("<l:n>a b:c d.e</l:n>", true, true),
+        ("<l:n>a ,</l:n>", false, false),
+        ("<l:n></l:n>", false, false),
+        ("<l:ir>a</l:ir>", false, false),
+        (r#"<l:sc a="1 2">3 4</l:sc>"#, true, true),
+        (r#"<l:sc a="1 22">3</l:sc>"#, false, false),
+        ("<l:scr>1</l:scr>", true, false),
+        ("<l:scr>1 2</l:scr>", false, false),
+        ("<l:f>1 2</l:f><l:f/>", true, true),
+        ("<l:f> 1 2</l:f>", true, false),
+        ("<l:f>1 3</l:f>", false, false),
+        ("<l:df/><l:df>5</l:df>", true, true),
+        (r#"<l:at v="1 2"/>"#, true, true),
+        (r#"<l:at v=" 1&#9;2 "/>"#, true, true),
+        (r#"<l:at v="1"/>"#, false, false),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(LISTS) } else { load(LISTS) };
+        let (plan, report) = build(&set);
+        // The report says what keeps each list out: its item type, or the
+        // restriction over list content.
+        for why in [
+            "(list of ID)",
+            "(list of union)",
+            "(list of IDREF)",
+            "(a restriction of list content)",
+        ] {
+            assert!(
+                report.uncovered.iter().any(|u| u.ends_with(why)),
+                "v11 {v11}: {why}: {:?}",
+                report.uncovered
+            );
+        }
+        for &(body, dynamic, valid) in cases {
+            let doc = format!(r#"<l:r xmlns:l="urn:l">{body}</l:r>"#);
+            let validator = SchemaValidator::new(&set, ValidationFlags::default());
+            let (shipped, _) = verdicts(&set, &plan, &doc);
+            assert_eq!(
+                (dynamic_valid(&validator, doc.as_bytes()), shipped),
+                (dynamic, valid),
+                "v11 {v11}: {body}: {}",
+                why(&plan, &doc)
+            );
+        }
+    }
+}

@@ -125,6 +125,7 @@ fn check_kind(k: CheckKind) -> &'static str {
         CheckKind::Any => "CheckKind::Any",
         CheckKind::Value => "CheckKind::Value",
         CheckKind::Delegate => "CheckKind::Delegate",
+        CheckKind::List => "CheckKind::List",
     }
 }
 

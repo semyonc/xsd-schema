@@ -346,6 +346,7 @@ fn check_kind(w: &str) -> Result<CheckKind, String> {
             ("Any", Any),
             ("Value", Value),
             ("Delegate", Delegate),
+            ("List", List),
         ],
     )
 }
