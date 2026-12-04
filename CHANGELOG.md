@@ -236,6 +236,13 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- A local attribute declaration, in a complex type or an attribute group,
+  could name a complex type as its `type` (`xs:anyType`, or a complex type
+  with simple content): `<xs:attribute name="a" type="xs:anyType"/>` there
+  compiled, while a global one was already refused. Structures §3.2.1: an
+  attribute declaration's {type definition} is "A Simple Type Definition
+  component" (§3.2.6.1 clause 1). Such schemas are now refused with
+  `a-props-correct`. Every earlier release has the defect.
 - A `fixed` value on a reference to an attribute declared without a type
   was compared with the declaration's `fixed` value after collapsing white
   space: `<xs:attribute ref="g" fixed=" x"/>` for a global

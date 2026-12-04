@@ -194,6 +194,56 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
         }
     }
 
+    // a-props-correct.1 for the local declarations of complex types and
+    // attribute groups: their {type definition} is a simple type too
+    // (§3.2.1: "{type definition} A Simple Type Definition component.
+    // Required."), whatever the `type` attribute names.
+    let local_decls = schema_set
+        .arenas
+        .complex_types
+        .iter()
+        .map(|(_, ct)| {
+            (
+                ct.attributes.as_slice(),
+                ct.resolved_attributes.as_slice(),
+                ct.source.as_ref(),
+            )
+        })
+        .chain(schema_set.arenas.attribute_groups.iter().map(|(_, g)| {
+            (
+                g.attributes.as_slice(),
+                g.resolved_attributes.as_slice(),
+                g.source.as_ref(),
+            )
+        }));
+    for (uses, resolved, owner_source) in local_decls {
+        for (i, attr_use) in uses.iter().enumerate() {
+            if attr_use.attribute.ref_name.is_some() {
+                continue;
+            }
+            if !matches!(
+                resolved.get(i).and_then(|r| r.resolved_type),
+                Some(TypeKey::Complex(_))
+            ) {
+                continue;
+            }
+            let attr_name = attr_use
+                .attribute
+                .name
+                .map(|n| schema_set.name_table.resolve(n).to_string())
+                .unwrap_or_else(|| "(anonymous)".to_string());
+            return Err(SchemaError::structural(
+                "a-props-correct",
+                format!(
+                    "Attribute '{}' references a complex type; the type definition of an \
+                     attribute must be a simple type",
+                    attr_name,
+                ),
+                schema_set.locate(attr_use.attribute.source.as_ref().or(owner_source)),
+            ));
+        }
+    }
+
     // Attribute uses inside complex types
     // — and inside attribute groups: Attribute Use Correct (§3.5.6) is for
     // "All attribute uses", those an attribute group contributes too, and
