@@ -3864,26 +3864,36 @@ mod tests {
         assert!(rust.ends_with('$'));
     }
 
+    /// `\i`, `\c` are XML's name characters (Datatypes §G.4.2.5: "those
+    /// ·matched· by NameStartChar" / "NameChar" in XML 1.0 fifth edition),
+    /// not ASCII ones; `\s` the four XML white-space characters; `.` all but
+    /// LF and CR.
     #[cfg(not(feature = "xsd11"))]
     #[test]
-    fn test_xsd_pattern_initial_name_char() {
-        let rust = convert_xml_pattern(r"\i", ConvertOptions::xsd());
-        assert!(rust.contains("[A-Za-z_:]"));
-    }
-
-    #[cfg(not(feature = "xsd11"))]
-    #[test]
-    fn test_xsd_pattern_name_char() {
-        let rust = convert_xml_pattern(r"\c", ConvertOptions::xsd());
-        // The hyphen is escaped in the character class
-        assert!(rust.contains(r"[A-Za-z0-9._:\-]"));
-    }
-
-    #[cfg(not(feature = "xsd11"))]
-    #[test]
-    fn test_xsd_pattern_standard_escapes() {
-        let rust = convert_xml_pattern(r"\d+\s*", ConvertOptions::xsd());
-        assert!(rust.contains(r"\d"));
-        assert!(rust.contains(r"\s"));
+    fn test_xsd_pattern_name_chars_spaces_and_dot() {
+        let matches = |pattern: &str, value: &str| {
+            regex::Regex::new(&convert_xml_pattern(pattern, ConvertOptions::xsd()))
+                .unwrap()
+                .is_match(value)
+        };
+        for (pattern, value, expected) in [
+            (r"\i\c*", "a:b", true),
+            (r"\i\c*", "\u{e9}t\u{e9}", true),
+            (r"\i\c*", "\u{1680}a", true),
+            (r"\i\c*", "a\u{b7}\u{300}", true),
+            (r"\i\c*", "1a", false),
+            (r"\i\c*", "a\u{a0}", false),
+            (r"\I\C", "1\u{a0}", true),
+            (r"\I", "\u{e9}", false),
+            (r"[\i-[:]][\c-[:]]*", "a\u{10000}", true),
+            (r"[\i-[:]][\c-[:]]*", "a:b", false),
+            (r"\S+", "a:b\u{1680}", true),
+            (r"a\sb", "a\u{a0}b", false),
+            (r"a\sb", "a\tb", true),
+            (r"a.b", "a\rb", false),
+            (r"a.b", "a\u{2028}b", true),
+        ] {
+            assert_eq!(matches(pattern, value), expected, "{pattern} {value:?}");
+        }
     }
 }

@@ -21,6 +21,26 @@ use crate::regex_xsd_unicode::{
 };
 use crate::schema::model::XsdVersion;
 
+/// XML 1.0 (fifth edition) `NameStartChar`, written for a `regex` class (the
+/// `:` as `\x3A`, which would otherwise start `[:name:]` after a `[`).
+const XML_NAME_START: &str = r"\x3AA-Z_a-z\x{C0}-\x{D6}\x{D8}-\x{F6}\x{F8}-\x{2FF}\x{370}-\x{37D}\x{37F}-\x{1FFF}\x{200C}-\x{200D}\x{2070}-\x{218F}\x{2C00}-\x{2FEF}\x{3001}-\x{D7FF}\x{F900}-\x{FDCF}\x{FDF0}-\x{FFFD}\x{10000}-\x{EFFFF}";
+
+/// The rest of XML 1.0 (fifth edition) `NameChar`.
+const XML_NAME_REST: &str = r"\-.0-9\x{B7}\x{300}-\x{36F}\x{203F}-\x{2040}";
+
+// The ASCII members of `XML_NAME_START` (`:`, `A-Z`, `_`, `a-z`) and of
+// `XML_NAME_REST` (`-`, `.`, `0-9`), and the ASCII characters that are not
+// name start characters, and not name characters: the plan's pattern tables
+// write `\i`, `\I`, `\c` and `\C` from them (`name_class`).
+#[cfg(feature = "plan-build")]
+const ASCII_NAME_START: &str = r"\x3AA-Z_a-z";
+#[cfg(feature = "plan-build")]
+const ASCII_NAME_REST: &str = r"\-.0-9";
+#[cfg(feature = "plan-build")]
+const ASCII_NOT_NAME_START: &str = r"\x00-\x39\x3B-\x40\x5B-\x5E\x60\x7B-\x7F";
+#[cfg(feature = "plan-build")]
+const ASCII_NOT_NAME: &str = r"\x00-\x2C\x2F\x3B-\x40\x5B-\x5E\x60\x7B-\x7F";
+
 /// Options for pattern conversion.
 #[derive(Debug, Clone, Copy)]
 pub struct ConvertOptions {
@@ -172,10 +192,11 @@ fn strip_inline_comments(pattern: &str) -> String {
 /// Convert XSD/XPath regex pattern to Rust regex syntax.
 ///
 /// Handles XSD-specific character class escapes:
-/// - `\i` -> `[A-Za-z_:]` (XML initial name character)
-/// - `\I` -> `[^A-Za-z_:]` (not initial name character)
-/// - `\c` -> `[A-Za-z0-9._:\-]` (XML name character)
-/// - `\C` -> `[^A-Za-z0-9._:\-]` (not name character)
+/// - `\i`, `\I` -> the XML name start characters and their complement
+/// - `\c`, `\C` -> the XML name characters and their complement
+/// - `\s`, `\S` -> `[\x20\t\n\r]` and its complement (`regex`'s `\s` is
+///   Unicode `White_Space`)
+/// - `.` in a pattern -> `[^\n\r]` (`regex`'s `.` leaves out LF only)
 ///
 /// Block escapes `\p{IsX}` / `\P{IsX}` are written out as the code-point
 /// ranges of block `X`, which the `regex` crate cannot name, and a character
@@ -206,7 +227,27 @@ fn strip_inline_comments(pattern: &str) -> String {
 /// # Returns
 /// A pattern in the syntax of the `regex` crate.
 pub fn convert_xml_pattern(pattern: &str, options: ConvertOptions) -> String {
-    convert(pattern, options, Carets::for_options(options)).0
+    convert(
+        pattern,
+        options,
+        Carets::for_options(options),
+        NameClasses::Xml,
+    )
+    .0
+}
+
+/// How `\i`, `\I`, `\c` and `\C` are written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameClasses {
+    /// As XML's name characters: the pattern facets.
+    Xml,
+    /// As classes equal to XML's on ASCII (`name_class`): the plan's pattern
+    /// tables, which trust these escapes on ASCII only
+    /// (`plan::alphabet::trusted`). Written out in full, the classes make the
+    /// tables' determinization of counted repetitions, such as
+    /// `\c{3,6}://(\c{1,10}\.){1,3}\c{3}`, pass its size limit.
+    #[cfg(feature = "plan-build")]
+    Ascii,
 }
 
 /// How `^` and `$` outside a character class are written.
@@ -247,7 +288,30 @@ pub(crate) fn try_convert_xml_pattern(
     pattern: &str,
     options: ConvertOptions,
 ) -> Result<String, String> {
-    match convert(pattern, options, Carets::for_options(options)) {
+    match convert(
+        pattern,
+        options,
+        Carets::for_options(options),
+        NameClasses::Xml,
+    ) {
+        (converted, None) => Ok(converted),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// [`try_convert_xml_pattern`] with `\i`, `\I`, `\c` and `\C` written as
+/// their ASCII members: the text the plan's pattern tables are built from.
+#[cfg(feature = "plan-build")]
+pub(crate) fn try_convert_xml_pattern_ascii_names(
+    pattern: &str,
+    options: ConvertOptions,
+) -> Result<String, String> {
+    match convert(
+        pattern,
+        options,
+        Carets::for_options(options),
+        NameClasses::Ascii,
+    ) {
         (converted, None) => Ok(converted),
         (_, Some(error)) => Err(error),
     }
@@ -262,7 +326,7 @@ pub(crate) fn try_convert_lenient_pattern(
     pattern: &str,
     options: ConvertOptions,
 ) -> Result<String, String> {
-    match convert(pattern, options, Carets::Anchors) {
+    match convert(pattern, options, Carets::Anchors, NameClasses::Xml) {
         (converted, None) => Ok(converted),
         (_, Some(error)) => Err(error),
     }
@@ -292,7 +356,12 @@ struct OpenClass {
 /// the `regex` crate refuses as before (the group would pair them), and so is
 /// one with a `(?…x…)` flag group, no XSD syntax, whose `#` comments would
 /// swallow the group's end.
-fn convert(pattern: &str, options: ConvertOptions, carets: Carets) -> (String, Option<String>) {
+fn convert(
+    pattern: &str,
+    options: ConvertOptions,
+    carets: Carets,
+    names: NameClasses,
+) -> (String, Option<String>) {
     let extra_capacity = if options.anchor { 8 } else { 0 };
     // Under V1_0, `\d` / `\D` / `\w` / `\W` and `\p{X}` expand to multi-KB
     // explicit ranges; over-allocate to avoid repeated reallocations
@@ -337,22 +406,27 @@ fn convert(pattern: &str, options: ConvertOptions, carets: Carets) -> (String, O
                 continue;
             };
             match next {
-                // XSD-specific character class escapes
-                'i' => {
+                // XSD-specific character class escapes: `\i` the XML name
+                // start characters, `\c` the name characters (Datatypes
+                // §G.4.2.5, "the set of initial name characters, those
+                // ·matched· by NameStartChar in [XML]", "the set of name
+                // characters, those ·matched· by NameChar"), as XML 1.0
+                // fifth edition lists them — the tables the `xsd11` engine
+                // uses (the plan's pattern tables write their ASCII members,
+                // `NameClasses::Ascii`); `\s` the four XML white-space characters
+                // (`[#x20\t\n\r]`), not the `regex` crate's Unicode
+                // white space.
+                'i' | 'I' | 'c' | 'C' => {
                     chars.next();
-                    result.push_str(r"[A-Za-z_:]");
+                    result.push_str(&name_class(next, names, &classes));
                 }
-                'I' => {
+                's' => {
                     chars.next();
-                    result.push_str(r"[^A-Za-z_:]");
+                    result.push_str(r"[\x20\t\n\r]");
                 }
-                'c' => {
+                'S' => {
                     chars.next();
-                    result.push_str(r"[A-Za-z0-9._:\-]");
-                }
-                'C' => {
-                    chars.next();
-                    result.push_str(r"[^A-Za-z0-9._:\-]");
+                    result.push_str(r"[^\x20\t\n\r]");
                 }
                 // XSD 1.0 multi-character class escapes \d, \D, \w, \W —
                 // expand to explicit Unicode-3.0 ranges so the regex engine
@@ -368,8 +442,8 @@ fn convert(pattern: &str, options: ConvertOptions, carets: Carets) -> (String, O
                     chars.next();
                 }
                 // Standard escapes - pass through
-                'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'n' | 'r' | 't' | '\\' | '|' | '.' | '?'
-                | '*' | '+' | '{' | '}' | '(' | ')' | '[' | ']' | '^' | '$' | '-' => {
+                'd' | 'D' | 'w' | 'W' | 'n' | 'r' | 't' | '\\' | '|' | '.' | '?' | '*' | '+'
+                | '{' | '}' | '(' | ')' | '[' | ']' | '^' | '$' | '-' => {
                     result.push('\\');
                     result.push(next);
                     chars.next();
@@ -443,6 +517,13 @@ fn convert(pattern: &str, options: ConvertOptions, carets: Carets) -> (String, O
                     Some(d) => depth = d,
                     None => unpaired = true,
                 },
+                // XSD's `.` is every character but LF and CR (Datatypes
+                // §G.4.2.5: "[^\n\r]"); the `regex` crate's leaves out LF
+                // only, as XPath's does (outside dot-all mode).
+                '.' if options.anchor => {
+                    result.push_str(r"[^\n\r]");
+                    continue;
+                }
                 _ => {}
             }
             result.push(ch);
@@ -477,6 +558,57 @@ fn push_class_char(out: &mut String, classes: &[OpenClass], ch: char) {
             out.push_str(r"\x3A")
         }
         _ => out.push(ch),
+    }
+}
+
+/// The class `convert` writes for `\i`, `\I`, `\c` or `\C` (`escape`) inside
+/// the open `classes`.
+///
+/// `NameClasses::Xml`: XML's name start characters or name characters, or
+/// their complement. `NameClasses::Ascii` (the plan's tables): a class equal
+/// to that one on ASCII, and past ASCII empty where the escape adds to the
+/// language and full where it takes away from it — inside an odd number of
+/// classes that are negated or are a subtrahend (not both; a class's `^`
+/// covers its group only, and [`push_class_hyphen`] clears `negated` when the
+/// subtraction starts). So a table's language is the facet's on ASCII and
+/// never larger than the facet's, wherever the escape's class is read as a
+/// class: the `regex` crate takes it apart where it ends a range (`[!-\C]`, no
+/// XSD syntax), and the plan builds no table for such a pattern
+/// (`plan::alphabet::classify`).
+#[cfg_attr(not(feature = "plan-build"), allow(unused_variables))]
+fn name_class(escape: char, names: NameClasses, classes: &[OpenClass]) -> String {
+    let start = matches!(escape, 'i' | 'I');
+    let complement = matches!(escape, 'I' | 'C');
+    match names {
+        NameClasses::Xml => {
+            let caret = if complement { "^" } else { "" };
+            if start {
+                format!("[{caret}{XML_NAME_START}]")
+            } else {
+                format!("[{caret}{XML_NAME_START}{XML_NAME_REST}]")
+            }
+        }
+        #[cfg(feature = "plan-build")]
+        NameClasses::Ascii => {
+            let members = if start {
+                ASCII_NAME_START.to_string()
+            } else {
+                format!("{ASCII_NAME_START}{ASCII_NAME_REST}")
+            };
+            let takes_away = classes
+                .iter()
+                .filter(|open| open.negated != open.subtrahend)
+                .count()
+                % 2
+                == 1;
+            match (complement, takes_away) {
+                (false, false) => format!("[{members}]"),
+                (false, true) => format!("[{members}\\x{{80}}-\\x{{10FFFF}}]"),
+                (true, false) if start => format!("[{ASCII_NOT_NAME_START}]"),
+                (true, false) => format!("[{ASCII_NOT_NAME}]"),
+                (true, true) => format!("[^{members}]"),
+            }
+        }
     }
 }
 
@@ -1023,19 +1155,24 @@ mod tests {
     #[test]
     fn test_initial_name_char_escape() {
         let result = convert_xml_pattern(r"\i", ConvertOptions::xpath());
-        assert_eq!(result, r"[A-Za-z_:]");
+        assert_eq!(result, format!("[{XML_NAME_START}]"));
         let regex = Regex::new(&result).unwrap();
         assert!(regex.is_match("A"));
         assert!(regex.is_match("_"));
+        assert!(regex.is_match(":"));
+        assert!(regex.is_match("\u{e9}"));
+        assert!(regex.is_match("\u{1680}"));
         assert!(!regex.is_match("1"));
+        assert!(!regex.is_match("\u{b7}"));
     }
 
     #[test]
     fn test_not_initial_name_char_escape() {
         let result = convert_xml_pattern(r"\I", ConvertOptions::xpath());
-        assert_eq!(result, r"[^A-Za-z_:]");
+        assert_eq!(result, format!("[^{XML_NAME_START}]"));
         let regex = Regex::new(&result).unwrap();
         assert!(!regex.is_match("A"));
+        assert!(!regex.is_match("\u{e9}"));
         assert!(regex.is_match("1"));
         assert!(regex.is_match(" "));
     }
@@ -1043,22 +1180,26 @@ mod tests {
     #[test]
     fn test_name_char_escape() {
         let result = convert_xml_pattern(r"\c", ConvertOptions::xpath());
-        assert_eq!(result, r"[A-Za-z0-9._:\-]");
+        assert_eq!(result, format!("[{XML_NAME_START}{XML_NAME_REST}]"));
         let regex = Regex::new(&result).unwrap();
         assert!(regex.is_match("A"));
         assert!(regex.is_match("1"));
         assert!(regex.is_match("-"));
+        assert!(regex.is_match("\u{b7}"));
+        assert!(regex.is_match("\u{300}"));
         assert!(!regex.is_match(" "));
+        assert!(!regex.is_match("\u{a0}"));
     }
 
     #[test]
     fn test_not_name_char_escape() {
         let result = convert_xml_pattern(r"\C", ConvertOptions::xpath());
-        assert_eq!(result, r"[^A-Za-z0-9._:\-]");
+        assert_eq!(result, format!("[^{XML_NAME_START}{XML_NAME_REST}]"));
         let regex = Regex::new(&result).unwrap();
         assert!(!regex.is_match("A"));
         assert!(!regex.is_match("1"));
         assert!(regex.is_match(" "));
+        assert!(regex.is_match("\u{a0}"));
     }
 
     #[test]
@@ -1143,8 +1284,12 @@ mod tests {
     #[test]
     fn test_xml_name_pattern() {
         let result = convert_xml_pattern(r"\i\c*", ConvertOptions::xsd());
-        assert_eq!(result, r"^(?:^[A-Za-z_:][A-Za-z0-9._:\-]*$)$");
+        assert_eq!(
+            result,
+            format!("^(?:^[{XML_NAME_START}][{XML_NAME_START}{XML_NAME_REST}]*$)$")
+        );
         let regex = Regex::new(&result).unwrap();
+        assert!(regex.is_match("\u{e9}t\u{e9}"));
         assert!(regex.is_match("foo"));
         assert!(regex.is_match("foo:bar"));
         assert!(regex.is_match("_bar"));
@@ -1153,8 +1298,9 @@ mod tests {
 
     #[test]
     fn test_standard_escapes_preserved() {
+        // `\s` is XSD's four characters, not the engine's Unicode class.
         let result = convert_xml_pattern(r"\d+\s*\w+", ConvertOptions::xpath());
-        assert_eq!(result, r"\d+\s*\w+");
+        assert_eq!(result, r"\d+[\x20\t\n\r]*\w+");
     }
 
     #[test]
@@ -1550,7 +1696,10 @@ mod tests {
     #[test]
     fn test_mixed_pattern() {
         let result = convert_xml_pattern(r"\i\c*:\d+", ConvertOptions::xsd());
-        assert_eq!(result, r"^(?:^[A-Za-z_:][A-Za-z0-9._:\-]*:\d+$)$");
+        assert_eq!(
+            result,
+            format!("^(?:^[{XML_NAME_START}][{XML_NAME_START}{XML_NAME_REST}]*:\\d+$)$")
+        );
         let regex = Regex::new(&result).unwrap();
         assert!(regex.is_match("item:123"));
         assert!(!regex.is_match("123:abc"));

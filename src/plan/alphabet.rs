@@ -2,21 +2,22 @@
 //!
 //! The plan's pattern tables are built from the `regex_convert` translation
 //! of a pattern, which is the language the `regex` crate checks in a build
-//! without `xsd11`. A build with `xsd11` checks patterns with regexml, and
-//! the two engines do not agree on every atom: whether a string is in a
-//! pattern's language depends on its atoms only through the membership of the
-//! string's characters, so where the two engines give every atom of a pattern
-//! the same membership over an alphabet, they agree on every string over it.
-//! Each atom kind has a **trusted alphabet**, the code points on which the
-//! engines are known to agree for it; a pattern step's alphabet is the
-//! intersection over its atoms, and a value with a character outside it
-//! answers `Unknown`.
+//! without `xsd11`, but for `\i`, `\I`, `\c` and `\C`, which the tables write
+//! as their ASCII members (`plan::pattern`). A build with `xsd11` checks
+//! patterns with regexml, and the engines do not agree on every atom: whether
+//! a string is in a pattern's language depends on its atoms only through the
+//! membership of the string's characters, so where the tables' text and both
+//! engines give every atom of a pattern the same membership over an alphabet,
+//! they agree on every string over it. Each atom kind has a **trusted
+//! alphabet**, the code points on which they are known to agree for it; a
+//! pattern step's alphabet is the intersection over its atoms, and a value
+//! with a character outside it answers `Unknown`.
 //!
 //! The sets are checked-in constants per atom kind and XSD version. A test
 //! under `xsd11` (T8) compares the membership of every code point of each
-//! atom kind between the two engines and fails if a disagreement lies inside
-//! the kind's alphabet, so an update of either engine that moves a set fails
-//! the gate.
+//! atom kind in the tables' text, the translation and regexml, and fails if
+//! a disagreement lies inside the kind's alphabet, so an update of either
+//! engine that moves a set fails the gate.
 
 use crate::schema::model::XsdVersion;
 
@@ -36,12 +37,15 @@ pub enum AtomKind {
     /// leaves a negated escape inside a class to regexml, whose block also
     /// holds planes 15 and 16 (found by T8).
     PrivateUse10Negated,
-    /// `.`: every character but LF in `regex`, but LF and CR in XSD.
+    /// `.`: written `[^\n\r]` by the translation, XSD's every character but
+    /// LF and CR in regexml.
     Dot,
-    /// `\s`, `\S`: Unicode `White_Space` in `regex`, four characters in XSD.
+    /// `\s`, `\S`: written as the four XML white-space characters by the
+    /// translation (not `regex`'s Unicode `White_Space`), as in regexml.
     Space,
-    /// `\i`, `\I`, `\c`, `\C`: ASCII classes in the translation, the XML
-    /// name-character tables in regexml.
+    /// `\i`, `\I`, `\c`, `\C`: XML's name characters in regexml and in the
+    /// translation of the pattern facets; their ASCII members in the tables'
+    /// text, so they are trusted on ASCII only.
     NameChar,
     /// XSD 1.0 category escapes the translation and the regexml rewrite both
     /// write out as the same Unicode 3.0 ranges: `\d`, `\w`, `\W`, `\D`
@@ -104,11 +108,14 @@ const fn alphabet(
 /// Every code point.
 pub const EVERYTHING: TrustedAlphabet = alphabet(&[], true, &[]);
 
-/// `.`: everything but CR.
+/// `.` read as `regex`'s own (every character but LF) against XSD's: everything
+/// but CR. The translation now writes XSD's `.`, so [`trusted`] gives
+/// [`EVERYTHING`] for it.
 pub const DOT: TrustedAlphabet = alphabet(b"\r", true, &[]);
 
-/// `\s`, `\S`: everything but the `White_Space` characters XSD's `\s` leaves
-/// out.
+/// `\s`, `\S` read as `regex`'s own against XSD's: everything but the
+/// `White_Space` characters XSD's `\s` leaves out. The translation now writes
+/// XSD's `\s`, so [`trusted`] gives [`EVERYTHING`] for it.
 pub const SPACE: TrustedAlphabet = alphabet(
     b"\x0B\x0C",
     true,
@@ -144,13 +151,14 @@ pub const BMP: TrustedAlphabet = alphabet(&[], true, &[(0x10000, 0x10FFFF)]);
 /// The checked-in alphabet of an atom kind.
 pub fn trusted(kind: AtomKind) -> TrustedAlphabet {
     match kind {
-        AtomKind::Literal | AtomKind::Block | AtomKind::Category10Expanded => EVERYTHING,
+        AtomKind::Literal
+        | AtomKind::Block
+        | AtomKind::Category10Expanded
+        | AtomKind::Dot
+        | AtomKind::Space => EVERYTHING,
         AtomKind::PrivateUse10Negated => BMP,
-        AtomKind::Dot => DOT,
-        AtomKind::Space => SPACE,
-        AtomKind::NameChar => ASCII,
         AtomKind::Category10Native => CATEGORY10_NATIVE,
-        AtomKind::Digit11 | AtomKind::Category11 => ASCII,
+        AtomKind::NameChar | AtomKind::Digit11 | AtomKind::Category11 => ASCII,
         AtomKind::Word11 => WORD11,
     }
 }
@@ -236,7 +244,8 @@ pub enum Refused {
     /// the tables leave out: `^` or `$` outside a class (both engines read
     /// them as characters, but no table is built for them), `&&`, `~~` or
     /// `--` inside one, a nested class that is no subtraction, an escape
-    /// outside XSD's, `(?`, a property escape without its braces.
+    /// outside XSD's, `(?`, a property escape without its braces, a name
+    /// escape (`\i \I \c \C`) ending a range.
     Construct(String),
 }
 
@@ -252,19 +261,37 @@ pub fn classify(pattern: &str, version: XsdVersion) -> Result<Vec<AtomKind>, Ref
     let mut kinds = Vec::new();
     let chars: Vec<char> = pattern.chars().collect();
     let mut depth = 0usize;
+    // The last member was a single character that ends no range (a `-`
+    // after it starts a range), and the last member was such a `-`.
+    let (mut single, mut hyphen) = (false, false);
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         let in_class = depth > 0;
+        let after_single = std::mem::take(&mut single);
+        let after_hyphen = std::mem::take(&mut hyphen);
         match c {
             '\\' => {
                 let Some(&next) = chars.get(i + 1) else {
                     return refuse("a trailing backslash");
                 };
+                // A range ends with a single character (§G.4.2). The `regex`
+                // crate reads the translation of `[!-\C]` as a range up to
+                // the `[` of the escape's class and its members as the outer
+                // class's; the tables write the four name escapes unlike the
+                // facets, so the two would read different languages. (After a
+                // multi-character escape or a whole range, `-` is a character
+                // to both.)
+                if in_class && after_hyphen && matches!(next, 'i' | 'I' | 'c' | 'C') {
+                    return refuse("a name escape ending a range");
+                }
                 i += 2;
                 match next {
                     'n' | 'r' | 't' | '\\' | '|' | '.' | '?' | '*' | '+' | '(' | ')' | '{'
-                    | '}' | '-' | '[' | ']' | '^' => kinds.push(AtomKind::Literal),
+                    | '}' | '-' | '[' | ']' | '^' => {
+                        single = in_class && !after_hyphen;
+                        kinds.push(AtomKind::Literal);
+                    }
                     's' | 'S' => kinds.push(AtomKind::Space),
                     'i' | 'I' | 'c' | 'C' => kinds.push(AtomKind::NameChar),
                     'd' | 'D' | 'w' | 'W' => kinds.push(match version {
@@ -304,10 +331,17 @@ pub fn classify(pattern: &str, version: XsdVersion) -> Result<Vec<AtomKind>, Ref
             '-' | '&' | '~' if in_class && chars.get(i + 1) == Some(&c) => {
                 return refuse("a doubled '-', '&' or '~' inside a class");
             }
+            '-' if in_class => {
+                hyphen = after_single;
+                kinds.push(AtomKind::Literal);
+            }
             '.' if !in_class => kinds.push(AtomKind::Dot),
             '^' | '$' if !in_class => return refuse("'^' or '$' outside a class"),
             '(' if chars.get(i + 1) == Some(&'?') => return refuse("'(?'"),
-            _ => kinds.push(AtomKind::Literal),
+            _ => {
+                single = in_class && !after_hyphen;
+                kinds.push(AtomKind::Literal);
+            }
         }
         i += 1;
     }
@@ -385,14 +419,66 @@ mod tests {
     }
 
     #[test]
+    fn a_name_escape_ending_a_range_is_refused() {
+        for v in [XsdVersion::V1_0, XsdVersion::V1_1] {
+            for p in [
+                "[!-\\C]",
+                "[!-\\I]",
+                "[ -\\i]",
+                "[\\[-\\c]",
+                "[a\\--\\C]",
+                "[^a-z!-\\c]",
+                "[a-[!-\\I]]",
+            ] {
+                assert!(
+                    matches!(classify(p, v), Err(Refused::Construct(_))),
+                    "{v:?} {p}"
+                );
+            }
+            // A hyphen that is a class's first member or follows a whole
+            // range or a multi-character escape (a character to both
+            // engines), an escape after a whole range, before a
+            // subtraction, or a range to another multi-character escape
+            // (written alike for tables and facets).
+            for p in [
+                "[-\\C]",
+                "[^-\\i]",
+                "[a-[-\\c]]",
+                "[a-z\\C]",
+                "[a-z-\\c]",
+                "[\\s-\\c]",
+                "[\\c-\\C]",
+                "[\\p{IsBasicLatin}-\\C]",
+                "[\\c-[a]]",
+                "[a-\\d]",
+            ] {
+                assert!(classify(p, v).is_ok(), "{v:?} {p}");
+            }
+        }
+    }
+
+    #[test]
     fn atoms_intersect() {
-        let a = step_alphabet(&["\\s.\\i"], XsdVersion::V1_1).unwrap();
-        assert!(a.contains('a') && a.contains(' '));
-        assert!(!a.contains('\r') && !a.contains('\x0B') && !a.contains('é'));
+        // `\s` and `.` are written as XSD reads them: every character.
+        let a = step_alphabet(&["\\s."], XsdVersion::V1_1).unwrap();
+        assert_eq!(a, ComposedAlphabet::everything());
+        // The name escapes, negated and in classes too: ASCII.
+        for p in ["\\i", "\\I", "\\c", "\\C", "[^\\c]", "[\\c-[a]]", "\\s.\\i"] {
+            for v in [XsdVersion::V1_0, XsdVersion::V1_1] {
+                let n = step_alphabet(&[p], v).unwrap();
+                assert!(n.contains('a') && n.contains(' ') && n.contains('-'), "{p}");
+                assert!(
+                    !n.contains('é') && !n.contains('\u{B7}') && !n.contains('\u{A0}'),
+                    "{p}"
+                );
+            }
+        }
         let w = step_alphabet(&["\\w+"], XsdVersion::V1_1).unwrap();
         assert!(w.contains('a') && !w.contains('_') && !w.contains('$') && !w.contains('ä'));
-        let s = step_alphabet(&["\\s"], XsdVersion::V1_0).unwrap();
-        assert!(s.contains('ä') && !s.contains('\u{A0}') && !s.contains('\u{2005}'));
+        let ws = step_alphabet(&["\\s\\w"], XsdVersion::V1_1).unwrap();
+        assert!(ws.contains(' ') && ws.contains('a') && !ws.contains('_') && !ws.contains('é'));
+        let s = step_alphabet(&["\\s[\\P{Lu}]"], XsdVersion::V1_0).unwrap();
+        assert!(s.contains('a') && !s.contains('ä'));
     }
 
     #[test]

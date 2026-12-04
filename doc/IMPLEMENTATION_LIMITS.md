@@ -88,6 +88,24 @@ allowed to overflow the stack: an `xs:pattern` facet is an invalid pattern
 `fn:tokenize` raise `FORX0002`. Real expressions nest a few levels; the
 deepest in the W3C XML Schema test suite nests 15.
 
+### Without the `xsd11` feature
+
+The build without `xsd11` has no checker for the syntax of XSD regular
+expressions: it accepts schemas with a malformed `xs:pattern` that the
+Recommendation refuses (292 schemas of the W3C XML Schema test suite), and
+reads them as the `regex` crate reads their translation. Patterns are
+translated for the `regex` crate: `\i`, `\c`, `\I`, `\C` as XML's name
+characters, `\s`, `\S` as the four XML white-space characters, `.` as every
+character but line feed and carriage return, and the category escapes of an
+XSD 1.0 schema as Unicode 3.0 ranges; `\w`, `\W`, `\d`, `\D` and `\p{…}` of
+an XSD 1.1 schema keep the `regex` crate's own Unicode data. The compiled
+form of a pattern is bounded by the `regex` crate's size limit, and a
+schema whose pattern exceeds it is refused: a counted repetition of a large
+class, such as `\w{1000}`, or `\c{1,5000}` (XML's name characters are some
+hundreds of ranges, so a few thousand repetitions of `\i` or `\c` reach
+it). For conformance-grade patterns (the Recommendation's syntax and
+character classes), build with `xsd11`.
+
 ## 4. XML input
 
 Every reader of XML text in the crate — the streaming validation driver, the

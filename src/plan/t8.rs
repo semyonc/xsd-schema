@@ -1,14 +1,16 @@
 //! T8, atom level: for every atom kind and both XSD versions, the
-//! membership of every XML character in the translation's class (the `regex`
-//! engine of a build without `xsd11`) against regexml's. A character where
-//! they differ must lie outside the atom kind's checked-in trusted alphabet.
+//! membership of every XML character in the class of the tables' text, in the
+//! translation's (the `regex` engine of a build without `xsd11`) and in
+//! regexml's. A character where any two differ must lie outside the atom
+//! kind's checked-in trusted alphabet, and the tables' text never takes a
+//! character the translation refuses, inside the alphabet or not.
 //!
 //! Runs every character of the XML `Char` production (values hold no
 //! other) in a release build or with `PLAN_T8_FULL=1`; a debug build without
 //! it checks ASCII, every 97th character and the edges of the alphabets.
 
 use super::alphabet::{classify, step_alphabet, AtomKind, CATEGORY_NAMES};
-use super::pattern::translation;
+use super::pattern::{table_translation, translation};
 use crate::schema::model::{RegexCompat, XsdVersion};
 use crate::types::facets::PatternFacet;
 
@@ -56,6 +58,15 @@ fn atoms(version: XsdVersion) -> Vec<String> {
         "\\C",
         "[\\i]",
         "[^\\c]",
+        "[^\\i]",
+        "[^\\C]",
+        "[\\c-[a]]",
+        "[\\i-[:]]",
+        "[a-[\\c]]",
+        "[^a-[\\C]]",
+        "[^a-[\\i]]",
+        "[^a-[^\\C]]",
+        "[^1-[\\c]]",
         "\\d",
         "\\D",
         "\\w",
@@ -104,6 +115,8 @@ struct Outcome {
     checked: usize,
     differ: usize,
     differ_inside: Vec<char>,
+    /// Characters the tables' text takes and the translation refuses.
+    wider: Vec<char>,
 }
 
 fn sweep(pattern: &str, version: XsdVersion, chars: &[char]) -> Result<Outcome, String> {
@@ -111,6 +124,8 @@ fn sweep(pattern: &str, version: XsdVersion, chars: &[char]) -> Result<Outcome, 
     let alphabet = step_alphabet(&[pattern], version).map_err(|e| format!("{e:?}"))?;
     let text = translation(pattern, version)?;
     let engine2 = regex::Regex::new(&text).map_err(|e| format!("{pattern}: {e}"))?;
+    let own = table_translation(pattern, version)?;
+    let tables = regex::Regex::new(&own).map_err(|e| format!("{pattern}: {e}"))?;
     let engine1 = PatternFacet::new(pattern.to_string(), None, version, RegexCompat::Strict)
         .map_err(|e| format!("{pattern}: {e}"))?;
     let mut out = Outcome {
@@ -119,16 +134,22 @@ fn sweep(pattern: &str, version: XsdVersion, chars: &[char]) -> Result<Outcome, 
         checked: 0,
         differ: 0,
         differ_inside: Vec::new(),
+        wider: Vec::new(),
     };
     let mut buf = [0u8; 4];
     for &c in chars {
         let s = c.encode_utf8(&mut buf);
         out.checked += 1;
-        if engine2.is_match(s) != engine1.matches(s) {
+        let regexml = engine1.matches(s);
+        let (facet, own) = (engine2.is_match(s), tables.is_match(s));
+        if facet != regexml || own != regexml {
             out.differ += 1;
             if alphabet.contains(c) {
                 out.differ_inside.push(c);
             }
+        }
+        if own && !facet {
+            out.wider.push(c);
         }
     }
     Ok(out)
@@ -145,12 +166,13 @@ fn atom_membership_agrees_on_the_trusted_alphabets() {
             match sweep(&p, version, &chars) {
                 Ok(o) => {
                     lines.push(format!(
-                        "{version:?} /{}/ {:?}: {} checked, {} differ, {} inside the alphabet",
+                        "{version:?} /{}/ {:?}: {} checked, {} differ, {} inside the alphabet, {} taken by the tables only",
                         o.pattern,
                         o.kinds,
                         o.checked,
                         o.differ,
-                        o.differ_inside.len()
+                        o.differ_inside.len(),
+                        o.wider.len()
                     ));
                     if !o.differ_inside.is_empty() {
                         let shown: Vec<String> = o
@@ -160,6 +182,19 @@ fn atom_membership_agrees_on_the_trusted_alphabets() {
                             .map(|c| format!("U+{:04X}", *c as u32))
                             .collect();
                         failures.push(format!("{version:?} /{}/: {}", o.pattern, shown.join(" ")));
+                    }
+                    if !o.wider.is_empty() {
+                        let shown: Vec<String> = o
+                            .wider
+                            .iter()
+                            .take(12)
+                            .map(|c| format!("U+{:04X}", *c as u32))
+                            .collect();
+                        failures.push(format!(
+                            "{version:?} /{}/ taken by the tables, refused by the translation: {}",
+                            o.pattern,
+                            shown.join(" ")
+                        ));
                     }
                 }
                 Err(e) => failures.push(format!("{version:?}: {e}")),
@@ -171,7 +206,7 @@ fn atom_membership_agrees_on_the_trusted_alphabets() {
     }
     assert!(
         failures.is_empty(),
-        "disagreements inside a trusted alphabet:\n{}",
+        "disagreements inside a trusted alphabet, or tables wider than the translation:\n{}",
         failures.join("\n")
     );
 }

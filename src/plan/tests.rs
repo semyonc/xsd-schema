@@ -356,14 +356,141 @@ fn patterns_against_their_alphabet() {
     let set = load(xsd);
     let (plan, _) = build(&set);
     assert_eq!(verdicts(&set, &plan, "<r><w>ab x1</w></r>"), (true, true));
-    // U+00A0 is `\S` for XSD and `\s` for `regex`; `é` is `\c` for XSD only.
+    // The step's alphabet is the intersection over its atoms: `\s` and `\S`
+    // are trusted everywhere (the translation writes XSD's `\s`), `\i` and
+    // `\c` on ASCII only, so a value with a character past ASCII — U+00A0
+    // and U+2003 (`\S` for XSD), `é` and U+B7 (name characters) — is left to
+    // the validator.
     for doc in [
         "<r><w>a\u{A0}b x</w></r>",
         "<r><w>ab é</w></r>",
+        "<r><w>ab x\u{B7}</w></r>",
         "<r><w>ab\u{2003}x</w></r>",
+        "<r><w>ab \u{B7}</w></r>",
     ] {
         let (shipped, _) = verdicts(&set, &plan, doc);
         assert!(!shipped, "{doc}");
+    }
+}
+
+/// The tables write `\i`, `\I`, `\c` and `\C` as their ASCII members: a
+/// value with a character past ASCII gets `Unknown` from the tables for each
+/// escape, negated and inside a class or a class subtraction too (the tables
+/// answer `Valid` or `Unknown`, never refuse), and ASCII values are answered as
+/// the validator answers them, in both versions and both builds. Counted
+/// repetitions of `\c` have a table. (The step's alphabet, ASCII for these
+/// escapes, is checked by `alphabet::tests::atoms_intersect` and
+/// `patterns_against_their_alphabet`; here the tables' text alone keeps such
+/// values from `Valid`.)
+#[test]
+fn name_escapes_are_trusted_on_ascii_only() {
+    let patterns = [
+        "\\i+",
+        "\\I+",
+        "\\c+",
+        "\\C+",
+        "[^\\c]+",
+        "[^\\i]+",
+        "[\\c-[a]]+",
+        "[\\i-[:]]+",
+        "[^a-[\\C]]+",
+        "[^1-[\\i]]+",
+        "\\c{3,6}://(\\c{1,10}\\.){1,3}\\c{3}",
+    ];
+    let mut xsd = String::from(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:choice maxOccurs="unbounded">"#,
+    );
+    for (i, p) in patterns.iter().enumerate() {
+        xsd.push_str(&format!(
+            r#"<xs:element name="e{i}"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="{p}"/></xs:restriction></xs:simpleType></xs:element>"#
+        ));
+    }
+    xsd.push_str("</xs:choice></xs:complexType></xs:element></xs:schema>");
+    // Name characters past ASCII (a start character, U+B7 and U+0300 that
+    // are name characters but no start characters, a supplementary one) and
+    // characters past ASCII that are none (U+A0, U+2003, U+3000).
+    let wide = [
+        'é',
+        '\u{B7}',
+        '\u{300}',
+        '\u{10000}',
+        '\u{A0}',
+        '\u{2003}',
+        '\u{3000}',
+    ];
+    // An ASCII value each element takes, and one it does not.
+    let ascii: [(&str, &str); 11] = [
+        ("ab", "1"),
+        ("1 ", "a"),
+        ("a1-.", "a b"),
+        (" /", "a"),
+        (" /", "a"),
+        ("1 ", "a"),
+        ("bc", "a"),
+        ("ab", ":"),
+        ("bc", "a"),
+        ("- ", "a"),
+        ("ftp://a.bc.def", "ftp://a.bc"),
+    ];
+    for v11 in [false, true] {
+        let set = if v11 { load11(&xsd) } else { load(&xsd) };
+        let (plan, _) = build(&set);
+        for (i, (yes, no)) in ascii.iter().enumerate() {
+            let doc = format!("<r><e{i}>{yes}</e{i}></r>");
+            assert_eq!(verdicts(&set, &plan, &doc), (true, true), "v11 {v11} {doc}");
+            let doc = format!("<r><e{i}>{no}</e{i}></r>");
+            assert_eq!(
+                verdicts(&set, &plan, &doc),
+                (false, false),
+                "v11 {v11} {doc}"
+            );
+            for c in wide {
+                for value in [format!("{c}"), format!("{yes}{c}"), format!("{c}{yes}")] {
+                    let doc = format!("<r><e{i}>{value}</e{i}></r>");
+                    let (shipped, _) = verdicts(&set, &plan, &doc);
+                    assert!(!shipped, "v11 {v11} {doc}: {}", why(&plan, &doc));
+                }
+            }
+        }
+    }
+}
+
+/// A name escape that ends a range (`[!-\C]`) is no XSD regular expression
+/// (Datatypes §G.4.2: the hyphen "must be immediately followed by some
+/// singleChar"). The build without `xsd11` reads such a pattern as the
+/// `regex` crate reads its translation, which takes the escape's class apart;
+/// the tables write the escape differently from the facet, so such a step
+/// gets no table. Where the schema is refused (XSD 1.0's syntax check,
+/// regexml), there is nothing to check.
+#[test]
+fn a_name_escape_ending_a_range_gets_no_table() {
+    let cases: [(&str, &[&str]); 5] = [
+        ("[!-\\C]", &[" ]", "\\]", "!]", "a]"]),
+        ("[!-\\I]", &[" ]", "\\]", "!]", "1]"]),
+        ("[ -\\C]", &["\\]", " ]"]),
+        ("[\\[-\\c]", &["[]", "a]", "^]", " ]"]),
+        ("[a\\--\\i]", &["a", "-]", " ]", "\\]"]),
+    ];
+    for (p, values) in cases {
+        let xsd = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="{p}"/></xs:restriction></xs:simpleType></xs:element></xs:schema>"#
+        );
+        for v11 in [false, true] {
+            let mut set = if v11 {
+                SchemaSet::xsd11()
+            } else {
+                SchemaSet::new()
+            };
+            if load_and_process_schema(xsd.as_bytes(), "test.xsd", &mut set, None).is_err() {
+                continue;
+            }
+            let (plan, _) = build(&set);
+            for value in values {
+                let doc = format!("<r>{value}</r>");
+                let (shipped, _) = verdicts(&set, &plan, &doc);
+                assert!(!shipped, "v11 {v11} {p} {doc}: {}", why(&plan, &doc));
+            }
+        }
     }
 }
 

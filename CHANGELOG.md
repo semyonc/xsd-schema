@@ -236,6 +236,17 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Without the `xsd11` feature, the pattern escapes `\i`, `\c`, `\I` and `\C`
+  were read as ASCII classes, `\s` and `\S` as Unicode white space, and `.`
+  as every character but line feed: `\i\c*` refused `été`, `\S+` refused
+  `a:b&#x1680;`, and `a.b` accepted `a&#xD;b`. Datatypes §G.4.2.5: `\i` and
+  `\c` are the name characters of XML (`NameStartChar`, `NameChar`), `\s` is
+  `[#x20\t\n\r]` and `.` is `[^\n\r]`; the translation now writes those sets
+  (XML 1.0 fifth edition's name characters, as the `xsd11` engine has them).
+  On the W3C XML Schema 1.0 tests without `xsd11`, 8 valid documents that
+  were refused are now accepted and 4 invalid ones now refused. The limits of
+  that build's patterns are listed in `doc/IMPLEMENTATION_LIMITS.md`. Every
+  earlier release has the defect.
 - Under XSD 1.1, `<xs:list itemType="xs:anySimpleType"/>` compiled.
   So did `<xs:union memberTypes="xs:anySimpleType"/>`. Structures 1.1
   §3.16.6.2 clause 2.1: a list's {item type definition} "is not a special

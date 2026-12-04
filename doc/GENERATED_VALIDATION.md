@@ -657,7 +657,7 @@ take, both ways:
   expressions; the generator refuses those, so they never reach a module;
 - the build without `xsd11` refuses some patterns that are, whose compiled
   form exceeds the size limit of its engine (a counted repetition such as
-  `\w{1000}`); the generator takes them.
+  `\w{1000}` or `\c{1,5000}`); the generator takes them.
 
 In the W3C XSD 1.0 test suite no schema is of the second kind. For a module
 of one, a program built without `xsd11` has no dynamic validator, and the
