@@ -1854,6 +1854,10 @@ fn resolve_model_group_references(
         .collect();
 
     // Create resolver
+    // A local element declaration without a type is xs:anyType's (Structures
+    // §3.3.2, {type definition}: "… 4 ·xs:anyType·."), in a named model group
+    // as in a complex type.
+    let any_type = TypeKey::Complex(schema_set.any_type_key());
     let resolver = ReferenceResolver::new(schema_set);
 
     // Resolve group reference (for <xs:group ref="...">)
@@ -1939,6 +1943,7 @@ fn resolve_model_group_references(
         &particles_clone,
         &existing_particle_types,
         &resolver,
+        any_type,
         &mut flat_idx,
         &mut resolved_particle_types,
         stats,
@@ -1954,11 +1959,14 @@ fn resolve_model_group_references(
     Ok(())
 }
 
-/// Recursive helper: resolve types for model group particles in depth-first order
+/// Recursive helper: resolve types for model group particles in depth-first
+/// order. A local element declaration with no type of its own (no `type`
+/// attribute, no anonymous type) gets `any_type`, `xs:anyType`.
 fn resolve_model_group_particle_types_recursive(
     particles: &[crate::parser::frames::ParticleResult],
     existing_types: &[Option<TypeKey>],
     resolver: &ReferenceResolver,
+    any_type: TypeKey,
     flat_idx: &mut usize,
     resolved_types: &mut Vec<Option<TypeKey>>,
     stats: &mut ResolutionStats,
@@ -1983,6 +1991,12 @@ fn resolve_model_group_particle_types_recursive(
                             stats.types_resolved += 1;
                             Some(type_key)
                         }
+                        None if elem.ref_name.is_none()
+                            && elem.name.is_some()
+                            && elem.inline_type.is_none() =>
+                        {
+                            Some(any_type)
+                        }
                         _ => None,
                     }
                 };
@@ -1996,6 +2010,7 @@ fn resolve_model_group_particle_types_recursive(
                     &group_def.particles,
                     existing_types,
                     resolver,
+                    any_type,
                     flat_idx,
                     resolved_types,
                     stats,

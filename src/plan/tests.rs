@@ -1630,12 +1630,13 @@ fn a_wildcard_element_with_a_locally_declared_type() {
 }
 
 /// A declaration without a type is xs:anyType's (Structures §3.3.2, the
-/// mapping of {type definition}, clause 4). The dynamic validator leaves a
-/// local declaration without a type inside a named model group with none
-/// and refuses child elements in it: the plan leaves that declaration
-/// `Unknown`. One directly in a complex type has xs:anyType and is covered.
+/// mapping of {type definition}, clause 4), a local one in a named model
+/// group as one directly in a complex type, and the plan covers both. (Before
+/// the dynamic validator gave the group's declaration `xs:anyType`, it left
+/// it without a type and refused element children in it; the plan left that
+/// declaration `Unknown`.)
 #[test]
-fn a_declaration_without_a_type_is_any_type_or_unknown() {
+fn a_declaration_without_a_type_is_any_type() {
     let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
       <xs:group name="g"><xs:sequence><xs:element name="r1"/></xs:sequence></xs:group>
       <xs:element name="doc"><xs:complexType><xs:sequence>
@@ -1646,21 +1647,22 @@ fn a_declaration_without_a_type_is_any_type_or_unknown() {
     for v11 in [false, true] {
         let set = if v11 { load11(xsd) } else { load(xsd) };
         let (plan, _) = build(&set);
-        for doc in ["<top><y a='1'>t<z/></y></top>", "<top/>"] {
-            assert_eq!(
-                verdicts(&set, &plan, doc),
-                (true, true),
-                "{doc}: {}",
-                why(&plan, doc)
-            );
-        }
         for doc in [
+            "<top><y a='1'>t<z/></y></top>",
+            "<top/>",
             "<doc><r1>t</r1><r2>u</r2></doc>",
             "<doc><r1/><r2><y/></r2></doc>",
             "<doc><r1><x/></r1><r2/></doc>",
+            "<doc><r1 b='2'>t<x a='1'><y/></x>u</r1><r2/></doc>",
         ] {
-            assert_eq!(verdicts(&set, &plan, doc), (false, false), "{doc}");
+            assert_eq!(
+                verdicts(&set, &plan, doc),
+                (true, true),
+                "v11 {v11}: {doc}: {}",
+                why(&plan, doc)
+            );
         }
+        assert_eq!(verdicts(&set, &plan, "<doc><r2/></doc>"), (false, false));
     }
 }
 

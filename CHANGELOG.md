@@ -218,6 +218,24 @@ corpora give the same results.
   when it is qualified; the check now compares the element with the
   declarations of its own expanded name. Every earlier release has the
   defect.
+- A local element declaration without a type inside a named model group
+  (`<xs:group name="g"><xs:sequence><xs:element name="r1"/>…`) has
+  `xs:anyType`, as one written in a complex type always had: it takes any
+  attributes, text and child elements. The declaration had no type, and its
+  element children were refused ("Element 'x' is not allowed at this
+  position"), so `<doc><r1><x/></r1></doc>` was invalid and is now valid; so
+  are such groups used through another group, as an `xs:all`, after
+  `xs:redefine`, from another namespace and through a chameleon include.
+  Structures §3.3.2 maps every `<element>` to a declaration whose {type
+  definition} is "The first of the following that applies: 1 The type
+  definition corresponding to the <simpleType> or <complexType> element
+  information item in the [children], if either is present. 2 The type
+  definition ·resolved· to by the ·actual value· of the type [attribute], if
+  it is present. 3 The declared {type definition} of the Element Declaration
+  ·resolved· to by the first QName in the ·actual value· of the
+  substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
+  without a type in a named attribute group was already taken as
+  `xs:anySimpleType`. Every earlier release has the defect.
 - Without the `xsd11` feature, a pattern facet accepted a value when one
   branch of a `|` outside parentheses matched its start or its end, and read
   `^` and `$` as anchors: `\d{5}|\d{5}-\d{4}` accepted `12345-67`, `123456`
