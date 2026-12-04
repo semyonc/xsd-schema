@@ -1075,7 +1075,7 @@ fn apply_text(state: &mut ParserState, text_content: &str, span: SourceSpan) -> 
     if let Some(mut frame) = state.frame_stack.pop() {
         if frame.accepts_text() {
             frame.on_text(text_content);
-        } else if !frame.is_skip_frame() && !text_content.trim().is_empty() {
+        } else if !frame.is_skip_frame() && !crate::validation::is_xml_white_space(text_content) {
             let source_ref = state.source_ref(span);
             state.frame_stack.push(frame);
             return state.recover_or_fail(SchemaError::structural(
@@ -1105,7 +1105,11 @@ fn handle_cdata(
             // CDATA content is significant — even whitespace-only CDATA represents
             // intentional text. In an XSD element that doesn't allow text content,
             // this is invalid.
-            let cdata_is_whitespace = cdata.trim().is_empty();
+            // Line ends normalized first, as for text (an XML 1.1 document
+            // reads NEL and LINE SEPARATOR as line feeds).
+            let cdata_is_whitespace = crate::validation::is_xml_white_space(
+                &cdata.xml_content(state.quick_xml_version()),
+            );
             if !cdata_is_whitespace {
                 let source_ref = state.source_ref(span);
                 state.frame_stack.push(frame);
@@ -1198,7 +1202,7 @@ fn should_skip_for_vc(
                 let is_type_check = matches!(local, "typeAvailable" | "typeUnavailable");
                 let mut available_count = 0usize;
                 let mut total_count = 0usize;
-                for token in attr.value.split_whitespace() {
+                for token in crate::types::facets::split_xml_whitespace(&attr.value) {
                     total_count += 1;
                     if vc_token_available(
                         token,

@@ -278,11 +278,11 @@ fn validate_derivation_set_tokens(
     attr: &str,
     elem: &str,
 ) -> SchemaResult<()> {
-    let trimmed = value.trim();
+    let trimmed = crate::types::facets::trim_xml_whitespace(value);
     if trimmed == "#all" {
         return Ok(());
     }
-    for token in trimmed.split_whitespace() {
+    for token in crate::types::facets::split_xml_whitespace(trimmed) {
         if !allowed.contains(&token) {
             return Err(SchemaError::structural(
                 "sch-props-correct",

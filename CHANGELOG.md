@@ -236,6 +236,28 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Schema documents were read as if any Unicode white space were XML white
+  space: text such as `&#xA0;` or a literal U+3000 between the children of
+  element-only content (`<xs:sequence>`, `<xs:complexType>`, …) and in a
+  CDATA section there was taken as white space and accepted, and the
+  QName-valued attributes (`type`, `ref`, `base`, `itemType`,
+  `substitutionGroup`, `refer`), the lists `memberTypes`, `namespace`,
+  `notNamespace` and `notQName`, the derivation sets `block`, `final`,
+  `blockDefault` and `finalDefault`, and the `vc:typeAvailable` family were
+  trimmed or split at it: `type="&#xA0;xs:string"` named `xs:string`,
+  `type="&#x1680;xs:string"` used the prefix `xs` (U+1680 is a name
+  character, so the prefix is `&#x1680;xs`), `block="extension&#xA0;restriction"`
+  was two methods, and `namespace="urn:a&#xA0;urn:b"` allowed `urn:a`. XML 1.0
+  §2.3 `S` and Datatypes §4.3.6 (`whiteSpace` collapse) name four
+  characters, #x20, #x9, #xA and #xD; such schema documents are now refused
+  (`sch-props-correct`, `src-qname`, `src-resolve`), and a namespace list
+  is separated by those four only (a CDATA section in an XML 1.1 schema
+  document has its line ends normalized first, as text has). With this,
+  the values of those QName-valued attributes and the items of `notQName`
+  are checked as QNames — a prefix and a local part that are NCNames
+  (Datatypes §3.3.18): `type="xs:1bad"` was accepted by an XSD 1.0 set
+  where the declaration was not used, and `notQName="1abc"` always; both
+  are now refused. Every earlier release has the defect.
 - `xsi:type` values, `xs:QName` and `xs:NOTATION` values (in element
   content, in attributes, as list items and union members, and as the
   literals of their enumerations), `xsi:schemaLocation`,

@@ -805,10 +805,12 @@ impl<'a> Builder<'a> {
         if !matches!(d.kind, IdentityKind::Unique) || d.ref_name.is_some() || d.fields.len() != 1 {
             return None;
         }
-        if d.selector.xpath.trim() != "./*" {
+        // XPath's white space is XML's `S` (the runtime's lexer).
+        if crate::types::facets::trim_xml_whitespace(&d.selector.xpath) != "./*" {
             return None;
         }
-        let attr = d.fields[0].xpath.trim().strip_prefix('@')?;
+        let attr =
+            crate::types::facets::trim_xml_whitespace(&d.fields[0].xpath).strip_prefix('@')?;
         let ncname = attr.bytes().enumerate().all(|(i, b)| {
             b.is_ascii_alphabetic()
                 || b == b'_'
