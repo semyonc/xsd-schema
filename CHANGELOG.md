@@ -236,6 +236,17 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- Under XSD 1.1, an element a wildcard took, governed by a global
+  declaration whose type derives from the element's ·locally declared type·,
+  was accepted even where that type's `block` (or the schema's
+  `blockDefault`) prohibits the derivation: with a local `a` of a type `B`
+  that has `block="extension"` and a global `a` of a type extending `B`,
+  `<r><a/><a x="y"/></r>` was valid, in the validator and in the generated
+  tables. Structures 1.1 §3.4.4.2 clause 5 asks that the governing type be
+  ·validly substitutable· for the locally declared type ·without limitation·,
+  and §3.3.4.2 counts a complex type's own {prohibited substitutions} there
+  ("the union of K and T.{prohibited substitutions}"). They now count. Every
+  earlier release has the defect.
 - After `xs:redefine` of a model group that references its original (`g` =
   (`g`, `b`)), the walks over a content model that look for its element
   declarations followed the reference back to the redefining group instead

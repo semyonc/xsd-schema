@@ -95,7 +95,22 @@ pub fn check_dynamic_edc_in(
         let Some(gov_type) = gov_type else {
             return EdcOutcome::Subsumes;
         };
-        if !schema_set.is_type_derived_from(gov_type, local_type, DerivationSet::empty()) {
+        // Element Locally Valid (Complex Type) clause 5: the governing type
+        // "is the same as, or is ·validly substitutable· for, the ·locally
+        // declared type·, ·without limitation·" — no keywords of the element
+        // (K is empty), but a complex type's own: S "is validly derived from
+        // T subject to the blocking keywords in the union of K and T.
+        // {prohibited substitutions}" (§3.3.4.2, the definition of ·validly
+        // substitutable·). A simple type has no {prohibited substitutions}.
+        let blocking = match local_type {
+            TypeKey::Complex(ck) => schema_set
+                .arenas
+                .complex_types
+                .get(ck)
+                .map_or(DerivationSet::empty(), |ct| ct.block.element_block_mask()),
+            TypeKey::Simple(_) => DerivationSet::empty(),
+        };
+        if !schema_set.is_type_derived_from(gov_type, local_type, blocking) {
             return EdcOutcome::Mismatch {
                 reason: "governing type is not validly substitutable for the local element's type"
                     .to_string(),
@@ -218,18 +233,27 @@ fn walk_particle(
                     resolved_type,
                 });
 
-            // Substitution-group members: their own QName resolves to the
-            // head's binding (head's resolved_type).
+            // Substitution-group members: the content model ·implicitly·
+            // contains them (§3.8.6.3: "A list of particles implicitly
+            // contains an element declaration if and only if a member of the
+            // list contains that element declaration in its ·substitution
+            // group·"), so a member's name has the member's own declared
+            // type as its ·locally declared type· (§3.4.4.1 clause 2: "the
+            // declared {type definition} of D"), not the head's.
             if let Some(map) = subst_groups {
                 if let Some(members) = map.get(&binding_key) {
                     for &(member_name, member_ns) in members.iter() {
                         if (member_ns, member_name) == (qname_ns, qname_local) {
                             continue;
                         }
+                        let member = schema_set.lookup_element(member_ns, member_name);
+                        let member_type = member
+                            .and_then(|k| schema_set.arenas.elements[k].resolved_type)
+                            .or(resolved_type);
                         out.entry((member_ns, member_name))
                             .or_insert(DefaultBinding::Element {
-                                key: binding_key,
-                                resolved_type,
+                                key: member.unwrap_or(binding_key),
+                                resolved_type: member_type,
                             });
                     }
                 }
