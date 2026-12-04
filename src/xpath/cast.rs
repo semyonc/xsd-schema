@@ -466,7 +466,16 @@ fn beyond_value_limits(target: XmlTypeCode, lexical: &str) -> Option<XPathError>
             let value: BigInt = year.parse().ok()?;
             let value = if negative { -value } else { value };
             if i32::try_from(&value).is_ok() {
-                return None;
+                // The end of the last day of the largest year held: its value
+                // is the first instant of the next year (Datatypes §3.3.7.2,
+                // `endOfDayFrag`), beyond the year range as a larger year is.
+                let past_last_day =
+                    matches!(target, XmlTypeCode::DateTime | XmlTypeCode::DateTimeStamp)
+                        && i32::try_from(&value) == Ok(i32::MAX)
+                        && rest.starts_with("-12-31T24:");
+                if !past_last_day {
+                    return None;
+                }
             }
             // A year of the same leap-year status (the Gregorian cycle is 400
             // years), positive and of four digits.

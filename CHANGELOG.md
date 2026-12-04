@@ -236,6 +236,19 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- A `dateTime` or `dateTimeStamp` value that ends the last day of the
+  largest year the validator holds, `2147483647-12-31T24:00:00`, was read as
+  the first instant of the year `-2147483648`: a release build accepted it
+  under `<xs:maxInclusive value="2000-01-01T00:00:00"/>`, as equal to a
+  `fixed` value or an enumeration of `-2147483648-01-01T00:00:00` and as a
+  duplicate of that value in a key, and a debug build panicked (also through
+  an XPath cast in an assertion, and through a generated module's
+  `validate`). Datatypes 1.1 §3.3.7.2: a time of `24:00:00` is the first
+  instant of the next day, whose year here is past the years the validator
+  holds; the value is now refused as a larger year
+  (`2147483648-01-01T00:00:00`) already was, with `cvc-datatype-valid` (an
+  XPath cast raises `FODT0001`), and a schema that writes it as a facet, an
+  enumeration or a value constraint is refused. Every earlier release has the defect.
 - Without the `xsd11` feature, a pattern facet accepted a value when one
   branch of a `|` outside parentheses matched its start or its end, and read
   `^` and `$` as anchors: `\d{5}|\d{5}-\d{4}` accepted `12345-67`, `123456`

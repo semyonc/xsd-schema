@@ -2615,6 +2615,24 @@ fn long_values_take_what_the_runtime_takes() {
             true,
         ),
         ("<n:dt>10739-03-04T25:00:00</n:dt>".into(), false, false),
+        // The end of the last day of the largest year the validator holds:
+        // its value's year is past that range, refused as a larger year is
+        // (never wrapped to the smallest year, which `to` would take).
+        (
+            "<n:dt>2147483647-12-31T24:00:00</n:dt>".into(),
+            false,
+            false,
+        ),
+        (
+            "<n:to>2147483647-12-31T24:00:00</n:to>".into(),
+            false,
+            false,
+        ),
+        (
+            "<n:dt>2147483647-12-30T24:00:00Z</n:dt>".into(),
+            true,
+            false,
+        ),
         (
             "<n:gy>10739</n:gy><n:gy>10739-05:00</n:gy><n:gy>123456789Z</n:gy>".into(),
             true,

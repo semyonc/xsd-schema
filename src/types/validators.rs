@@ -2397,7 +2397,17 @@ fn parse_datetime(s: &str) -> ValidationResult<DateTimeValue> {
                 message: "24:00:00 requires minute=0 and second=0".to_string(),
             });
         }
-        let (y, m, d) = add_one_day(date.0, date.1, date.2);
+        // The day after December 31 of the largest year held is beyond the
+        // years this implementation holds, as a larger year is.
+        let (y, m, d) =
+            add_one_day(date.0, date.1, date.2).ok_or_else(|| ValidationError::InvalidLexical {
+                value: s.to_string(),
+                type_name: "dateTime",
+                message: format!(
+                    "the day after {}-12-31 is beyond the years this implementation holds",
+                    i32::MAX
+                ),
+            })?;
         (y, m, d, 0u8)
     } else {
         (date.0, date.1, date.2, time.0)
@@ -2414,17 +2424,19 @@ fn parse_datetime(s: &str) -> ValidationResult<DateTimeValue> {
     })
 }
 
-/// Increment a date by one day, handling month/year boundaries.
-fn add_one_day(year: i32, month: u8, day: u8) -> (i32, u8, u8) {
+/// The day after a date, across month and year boundaries; `None` when that
+/// day's year is beyond the `i32` years the value structs hold (the day after
+/// `2147483647-12-31`), never a wrapped year.
+fn add_one_day(year: i32, month: u8, day: u8) -> Option<(i32, u8, u8)> {
     let dim = days_in_month(year, month);
-    if (day as u32) < dim {
-        (year, month, day + 1)
+    if u32::from(day) < dim {
+        Some((year, month, day + 1))
     } else if month < 12 {
-        (year, month + 1, 1)
+        Some((year, month + 1, 1))
     } else {
         // Year 0 is excluded in XSD 1.0 but valid in XSD 1.1; either way,
         // the next day after 12/31 of year Y is 1/1 of year Y+1.
-        (year + 1, 1, 1)
+        Some((year.checked_add(1)?, 1, 1))
     }
 }
 
@@ -4542,6 +4554,46 @@ mod tests {
                 validator.validate(&input).is_err(),
                 "expected invalid time {input:?} to be rejected"
             );
+        }
+    }
+
+    /// Datatypes 1.1 §3.3.7.2: `24:00:00` is the first instant of the next
+    /// day. The day after `2147483647-12-31` is past the `i32` years held: it
+    /// is refused as a larger year is, never wrapped to `-2147483648` (a
+    /// wrong value in a release build, an overflow in a debug build).
+    #[test]
+    fn the_end_of_the_largest_year_held_is_not_wrapped() {
+        for lexical in [
+            "2147483647-12-31T24:00:00",
+            "2147483647-12-31T24:00:00Z",
+            "2147483647-12-31T24:00:00.000-14:00",
+            "2147483647-12-31T24:00:00+14:00",
+        ] {
+            let error = DateTimeValidator.validate(lexical).expect_err(lexical);
+            assert!(error.to_string().contains("beyond the years"), "{error}");
+            assert!(DateTimeValidator
+                .validate_with_facets(lexical, &FacetSet::default())
+                .is_err());
+        }
+        assert!(DateTimeStampValidator
+            .validate("2147483647-12-31T24:00:00Z")
+            .is_err());
+        // The days before it, and the other ends of the range, keep their
+        // values.
+        for (lexical, (year, month, day)) in [
+            ("2147483647-12-30T24:00:00", (2147483647, 12, 31)),
+            ("2147483647-11-30T24:00:00", (2147483647, 12, 1)),
+            ("2147483646-12-31T24:00:00", (2147483647, 1, 1)),
+            ("-2147483648-12-31T24:00:00", (-2147483647, 1, 1)),
+            ("-2147483648-01-01T00:00:00+14:00", (-2147483648, 1, 1)),
+            ("2147483647-12-31T23:59:59-14:00", (2147483647, 12, 31)),
+        ] {
+            match DateTimeValidator.validate(lexical).expect(lexical).value {
+                XmlValueKind::Atomic(XmlAtomicValue::DateTime(v)) => {
+                    assert_eq!((v.year, v.month, v.day), (year, month, day), "{lexical}")
+                }
+                other => panic!("{lexical}: {other:?}"),
+            }
         }
     }
 
