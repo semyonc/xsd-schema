@@ -1179,6 +1179,12 @@ with the same failures by name as 0.3.2, the XSD 1.1 suite 2,314 of 2,319
   that is under 1 %, inside run-to-run spread. Streaming validation of a
   990-item NF-e document executes 0.7 % fewer. Schema documents are read the
   same way.
+- The reader loop of streaming validation drops each event's payload where it
+  is handled, and the type-alternative step of XSD 1.1 is kept out of the
+  end-of-attributes step of elements that have no type alternatives. This
+  takes back most of the instructions that the fixes of this release add to
+  each validated element (0.6 to 1.2 % of a document's validation in the
+  default release build). The verdicts are unchanged.
 
 ## [0.3.2] - 2026-11-24
 

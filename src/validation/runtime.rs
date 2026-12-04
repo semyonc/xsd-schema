@@ -4133,29 +4133,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         #[cfg(feature = "xsd11")]
         let (schema_type, cta_switched, cta_selected) = if has_type_alternatives {
-            self.evaluate_conditional_type_assignment(schema_type)
+            self.end_of_attributes_type_alternatives(schema_type)
         } else {
             (schema_type, false, false)
         };
-
-        // §3.12.4 / §3.3.4.4 (XSD 1.1): the `cvc-type.2` abstract-type check
-        // deferred from element start, re-run against the final governing type.
-        #[cfg(feature = "xsd11")]
-        if has_type_alternatives {
-            self.recheck_abstract_type_after_cta(schema_type);
-        }
-
-        // When attributes were deferred for CTA, always validate them
-        // against the (possibly unchanged) type.
-        #[cfg(feature = "xsd11")]
-        if has_type_alternatives {
-            // Re-detect assertions BEFORE draining collected_attributes,
-            // so redetect can replay them into the fragment builder.
-            if cta_switched {
-                self.redetect_assertions_after_cta(schema_type);
-            }
-            self.validate_deferred_attributes(schema_type);
-        }
 
         // Record inheritable attributes with default values for propagation (XSD 1.1).
         // Skipped wholesale when the schema declares no inheritable attribute —
@@ -4198,6 +4179,33 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             return EndOfAttributesOutcome::CtaUpdated;
         }
         EndOfAttributesOutcome::Done
+    }
+
+    /// The type-alternative part of the end-of-attributes step (XSD 1.1), for
+    /// an element whose declaration has type alternatives: the selection
+    /// ([`evaluate_conditional_type_assignment`](Self::evaluate_conditional_type_assignment),
+    /// whose result it returns), then the `cvc-type.2` abstract-type check
+    /// deferred from element start, re-run against the final governing type
+    /// (§3.12.4 / §3.3.4.4), then the attributes deferred for the selection,
+    /// validated against the (possibly unchanged) type. Out of line, so that
+    /// the end-of-attributes step of the other elements stays small enough to
+    /// be inlined into its callers.
+    #[cfg(feature = "xsd11")]
+    #[inline(never)]
+    fn end_of_attributes_type_alternatives(
+        &mut self,
+        schema_type: Option<TypeKey>,
+    ) -> (Option<TypeKey>, bool, bool) {
+        let (schema_type, cta_switched, cta_selected) =
+            self.evaluate_conditional_type_assignment(schema_type);
+        self.recheck_abstract_type_after_cta(schema_type);
+        // Re-detect assertions BEFORE draining collected_attributes,
+        // so redetect can replay them into the fragment builder.
+        if cta_switched {
+            self.redetect_assertions_after_cta(schema_type);
+        }
+        self.validate_deferred_attributes(schema_type);
+        (schema_type, cta_switched, cta_selected)
     }
 
     /// End-of-attributes step: conditional type assignment (§3.12.4).

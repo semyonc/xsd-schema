@@ -766,34 +766,48 @@ where
     // and defaulted attributes come with their typed values.
     let wants_values = handler.wants_typed_values();
 
+    // The events are taken apart by value: each arm then drops only the
+    // payload it holds, which the compiler sees whole. Matched by reference,
+    // the whole `Result<Event, _>` was dropped after every event, through a
+    // drop function that the release build did not always inline.
     loop {
         let event = xml_reader.next_event(buf);
         let event_start = xml_reader.event_start() as usize;
+        let event = match event {
+            Ok(event) => event,
+            Err(e) => {
+                // The text gathered so far is validated before the error, as
+                // before any other event.
+                flush_text_run(&mut pending_text, runtime, handler)?;
+                return Err(drive_error(e));
+            }
+        };
 
         // A run of character data containing `&amp;` or `&#65;` is reported as
         // Text / GeneralRef / Text, so gather the whole run before validating
         // it — splitting it would classify the pieces separately and report a
         // single ill-placed run more than once.
-        match &event {
-            Ok(Event::Text(e)) if depth > 0 => {
+        let event = match event {
+            Event::Text(e) if depth > 0 => {
                 // XML 1.0 / 1.1 line-end normalization (§2.11).
                 pending_text.push_str(&e.xml_content(xml_reader.quick_xml_version()));
                 continue;
             }
-            Ok(Event::GeneralRef(e)) if depth > 0 => {
+            Event::GeneralRef(e) if depth > 0 => {
                 pending_text.push_str(
-                    &resolve_general_ref(e)
+                    &resolve_general_ref(&e)
                         .map_err(|e| drive_error(xml_reader.recheck().decoding(e)))?,
                 );
                 continue;
             }
-            _ => flush_text_run(&mut pending_text, runtime, handler)?,
-        }
+            event => event,
+        };
+        flush_text_run(&mut pending_text, runtime, handler)?;
 
         match event {
-            Ok(Event::Start(ref e)) => {
+            Event::Start(e) => {
                 handle_start_or_empty(
-                    e,
+                    &e,
                     false,
                     event_start,
                     &xml_reader,
@@ -809,9 +823,9 @@ where
                     &mut root_validity,
                 )?;
             }
-            Ok(Event::Empty(ref e)) => {
+            Event::Empty(e) => {
                 handle_start_or_empty(
-                    e,
+                    &e,
                     true,
                     event_start,
                     &xml_reader,
@@ -827,7 +841,7 @@ where
                     &mut root_validity,
                 )?;
             }
-            Ok(Event::End(_)) => {
+            Event::End(_end) => {
                 let end_pos = xml_reader.buffer_position() as usize;
                 let end_validity = close_element(runtime, handler, wants_values, depth, end_pos)?;
                 if depth == 1 {
@@ -836,32 +850,32 @@ where
                 pop_xmlns_scope(&mut prefix_map, &mut scope_stack, &mut ns_snapshot);
                 depth = depth.saturating_sub(1);
             }
-            Ok(Event::CData(ref e)) if depth > 0 => {
+            Event::CData(e) if depth > 0 => {
                 // XML 1.0 / 1.1 line-end normalization (§2.11), as for text.
-                let s = crate::xml::reader::cdata_content(e, xml_reader.quick_xml_version());
+                let s = crate::xml::reader::cdata_content(&e, xml_reader.quick_xml_version());
                 runtime.validate_text(&s);
                 handler
                     .on_text(TextKind::CData, &s)
                     .map_err(DriveWithError::Hook)?;
             }
-            Ok(Event::Text(_) | Event::GeneralRef(_) | Event::CData(_)) => {
+            Event::Text(_) | Event::GeneralRef(_) | Event::CData(_) => {
                 // Outside any element: white space (the reader refuses
                 // anything else there) — significant for neither validator
                 // nor handler.
             }
-            Ok(Event::Comment(ref e)) => {
-                handler.on_comment(e).map_err(DriveWithError::Hook)?;
+            Event::Comment(e) => {
+                handler.on_comment(&e).map_err(DriveWithError::Hook)?;
             }
-            Ok(Event::PI(ref e)) => {
-                let (target, data) = parse_pi_content(e);
+            Event::PI(e) => {
+                let (target, data) = parse_pi_content(&e);
                 handler
                     .on_processing_instruction(target, data)
                     .map_err(DriveWithError::Hook)?;
             }
-            Ok(Event::DocType(ref e)) => {
+            Event::DocType(e) => {
                 // In the prolog (the reader refuses one anywhere else). The
                 // keyword is checked on the markup before the hook sees it.
-                let text = String::from(&**e);
+                let text = String::from(&*e);
                 xml_reader.confirm_doctype(buf).map_err(drive_error)?;
                 let name_end = text
                     .find([' ', '\t', '\n', '\r', '['])
@@ -874,14 +888,14 @@ where
                     })
                     .map_err(DriveWithError::Hook)?;
             }
-            Ok(Event::Decl(_)) => {
+            Event::Decl(_) => {
                 if let Some(declaration) = xml_reader.declaration() {
                     handler
                         .on_xml_declaration(&declaration.to_declaration())
                         .map_err(DriveWithError::Hook)?;
                 }
             }
-            Ok(Event::Eof) => {
+            Event::Eof => {
                 if depth != 0 {
                     // The reader refuses input that ends inside an element
                     // before it returns `Eof`.
@@ -889,7 +903,6 @@ where
                 }
                 break;
             }
-            Err(e) => return Err(drive_error(e)),
         }
     }
 
