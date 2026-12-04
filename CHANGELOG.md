@@ -236,6 +236,16 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- A `pattern` on a union type was matched against the value with its white
+  space collapsed, whichever member type took the value: for a restriction
+  of `xs:string xs:int` with the pattern `\d+|[a-c]+`, `" abc"` and `"12 "`
+  were valid. Datatypes §4.3.6: "the normalization behavior of ·union·
+  types is controlled by the value of whiteSpace on that one of the ·basic
+  members· against which the ·union· is successfully validated" — here
+  `xs:string`, which keeps the spaces, so neither value matches. The
+  pattern is now matched against the value as that member normalizes it,
+  in the validator and in the tables (which answered `Valid` for both).
+  Every earlier release has the defect.
 - `block="restriction"` (also `#all`, and through `blockDefault`) did not
   block an `xsi:type` naming a list or union type, a restriction of a list
   or union type, or a member of a union: for an element of a list type `I`

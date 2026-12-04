@@ -707,7 +707,8 @@ Besides content models, attribute uses and simple types, the tables cover:
   collapsed value, and each item checked against the item type;
 - union types whose member types the tables check: a value is valid when a
   member type takes it, each member reading it with its own white space, and
-  its collapsed form matches the union's own `pattern`;
+  the union's own `pattern` matches it as read by the member type that takes
+  it;
 - numbers and dates of any width the dynamic validator reads: integers of
   any size where the type's range is unbounded (`xs:integer`, and
   `xs:nonNegativeInteger` and the like on their open side), with

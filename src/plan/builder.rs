@@ -2103,10 +2103,11 @@ impl<'a> Builder<'a> {
     /// it (Datatypes §2.4.1.3): the member types are tried in order, the
     /// first that takes the value decides, and the union's own facets are
     /// checked on that member's value (`check_union_facets`). Its patterns
-    /// read the collapsed lexical value, whichever member took it; without an
-    /// enumeration or an assertion on the union, a value is therefore valid
-    /// when some member takes it and the collapsed value matches the
-    /// patterns. A member the plan does not check (an `xs:ID`, whose value
+    /// read the lexical value with that member's white space (Datatypes
+    /// §4.3.6); without an enumeration or an assertion on the union, a value
+    /// is therefore valid when some member takes it and the value matches the
+    /// patterns as that member normalizes it (`unions::check_union`: as each
+    /// member up to the one taken normalizes it). A member the plan does not check (an `xs:ID`, whose value
     /// would count at document level; a reference, a QName, a NOTATION)
     /// leaves the union uncovered, since the first member that takes a value
     /// decides what it is. A member only the delegating tier checks decides

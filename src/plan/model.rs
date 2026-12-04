@@ -251,7 +251,10 @@ pub enum CheckKind {
     List,
     /// A union type's value (Datatypes §2.4.1.3): valid when one of its
     /// member types' checks, `members[min_len..max_len]` in order, takes
-    /// it, and the collapsed value matches the union's own patterns. A
+    /// it, and the value matches the union's own patterns as the member
+    /// that takes it normalizes it (§4.3.6; as each member up to the first
+    /// one the plan takes normalizes it, since an earlier one may be the
+    /// runtime's). A
     /// member check that is [`CheckKind::Delegate`] decides nothing; the
     /// others are `Value`, `Any` and `List` checks. (After `List`, for the
     /// same reason.)

@@ -1868,8 +1868,14 @@ pub(crate) fn member_whitespace(
     while let XmlValueKind::Union(member) = &value.value {
         value = member;
     }
-    if matches!(value.value, XmlValueKind::List { .. }) {
-        return Some(WhitespaceMode::Collapse);
+    match value.value {
+        XmlValueKind::List { .. } => return Some(WhitespaceMode::Collapse),
+        // A member `xs:anySimpleType` validated it: Structures §3.1.4, "If
+        // the simple type definition used in an item's ·validation· is
+        // ·xs:anySimpleType·, then the ·normalized value· must be determined
+        // as in the preserve case".
+        XmlValueKind::UntypedAtomic(_) => return Some(WhitespaceMode::Preserve),
+        _ => {}
     }
     let member = value.schema_type?;
     match schema_set.arenas.simple_types.get(member)?.variety {
@@ -2644,11 +2650,19 @@ fn check_union_facets(
 ) -> Result<(), ValidationError> {
     let check_value = member.to_string_value();
     // §cvc-pattern-valid: patterns apply to the LEXICAL form (original value),
-    // not the canonical/parsed form (e.g. "-.5" must match "\-\.\d+" not "-0.5")
+    // not the canonical/parsed form (e.g. "-.5" must match "\-\.\d+" not "-0.5"),
+    // normalized as the ·basic member· that took the value normalizes it
+    // (Datatypes §4.3.6: "the normalization behavior of ·union· types is
+    // controlled by the value of whiteSpace on that one of the ·basic
+    // members· against which the ·union· is successfully validated"): an
+    // `xs:string` member keeps the spaces of " abc".
+    if !facets.patterns.is_empty() {
+        let member_ws = member_whitespace(member, schema_set).unwrap_or(WhitespaceMode::Collapse);
+        facets
+            .validate_patterns_only(&normalize_whitespace(value, member_ws))
+            .map_err(facet_error)?;
+    }
     let lex_value = normalize_whitespace(value, WhitespaceMode::Collapse);
-    facets
-        .validate_patterns_only(&lex_value)
-        .map_err(facet_error)?;
     let Some(enumeration) = &facets.enumeration else {
         return Ok(());
     };
