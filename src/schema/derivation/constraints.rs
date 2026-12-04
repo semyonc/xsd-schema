@@ -1343,6 +1343,10 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
         subst_index: &HashMap<ElementKey, Vec<ElementKey>>,
         out: &mut HashMap<(Option<NameId>, NameId), Vec<Entry>>,
         alone: &mut Vec<Entries>,
+        // The named model group whose particles these are (a redefining
+        // group's reference to itself is its original:
+        // `SchemaSet::model_group_ref_within`).
+        within: Option<crate::ids::ModelGroupKey>,
         depth: usize,
     ) {
         if depth > schema_set.recursion_bound(100) {
@@ -1366,6 +1370,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                 target_ns,
                 subst_index,
                 alone,
+                within,
                 depth + 1,
             );
             return;
@@ -1429,9 +1434,11 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                 if let Some(ref_qn) = &group.ref_name {
                     // Group refs don't advance the outer flat_idx; the
                     // model-group arena owns its own resolved_particle_elements.
-                    if let Some(group_key) =
-                        schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
-                    {
+                    if let Some(group_key) = schema_set.model_group_ref_within(
+                        within,
+                        ref_qn.namespace,
+                        ref_qn.local_name,
+                    ) {
                         let mg = &schema_set.arenas.model_groups[group_key];
                         let inner_ns = mg.target_namespace.or(target_ns);
                         let mut inner_idx = 0usize;
@@ -1445,6 +1452,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                                 subst_index,
                                 out,
                                 alone,
+                                Some(group_key),
                                 depth + 1,
                             );
                         }
@@ -1460,6 +1468,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                             subst_index,
                             out,
                             alone,
+                            within,
                             depth + 1,
                         );
                     }
@@ -1478,6 +1487,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
         target_ns: Option<NameId>,
         subst_index: &HashMap<ElementKey, Vec<ElementKey>>,
         alone: &mut Vec<Entries>,
+        within: Option<crate::ids::ModelGroupKey>,
         depth: usize,
     ) {
         if depth > schema_set.recursion_bound(100) {
@@ -1494,12 +1504,14 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                     target_ns,
                     subst_index,
                     alone,
+                    within,
                     depth + 1,
                 );
             }
             return;
         };
-        let Some(group_key) = schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
+        let Some(group_key) =
+            schema_set.model_group_ref_within(within, ref_qn.namespace, ref_qn.local_name)
         else {
             return;
         };
@@ -1517,6 +1529,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                 subst_index,
                 &mut own,
                 alone,
+                Some(group_key),
                 depth + 1,
             );
         }
@@ -1544,6 +1557,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
             &subst_index,
             &mut entries,
             &mut alone,
+            None,
             0,
         );
 
@@ -1579,6 +1593,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                         &subst_index,
                         &mut entries,
                         &mut alone,
+                        None,
                         0,
                     );
                 }
@@ -1636,6 +1651,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                 &subst_index,
                 &mut own,
                 &mut alone,
+                Some(mg_key),
                 0,
             );
         }

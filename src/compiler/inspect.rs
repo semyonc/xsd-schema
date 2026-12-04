@@ -864,9 +864,13 @@ impl ParticleWalker<'_> {
         // resolution arrays — exactly what `compile_model_group_data` does.
         if let Some(ref_name) = &group.ref_name {
             let name = qname(self.schema_set, ref_name.namespace, ref_name.local_name);
-            let key = self
-                .schema_set
-                .lookup_model_group(ref_name.namespace, ref_name.local_name);
+            // Inside a group `xs:redefine` redefines, a reference to its own
+            // name is the original group (`SchemaSet::model_group_ref_within`).
+            let key = self.schema_set.model_group_ref_within(
+                self.group_path.last().copied(),
+                ref_name.namespace,
+                ref_name.local_name,
+            );
             let Some(key) = key else {
                 return (
                     AuthoredKind::GroupRef(GroupRefView {

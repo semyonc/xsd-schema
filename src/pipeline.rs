@@ -764,7 +764,7 @@ fn validate_all_group_placement(schema_set: &SchemaSet) -> SchemaResult<()> {
         }
 
         let mut visited = std::collections::HashSet::new();
-        check_no_nested_all_group(particle, schema_set, &mut visited)?;
+        check_no_nested_all_group(particle, schema_set, &mut visited, None)?;
     }
     Ok(())
 }
@@ -773,6 +773,9 @@ fn check_no_nested_all_group(
     particle: &crate::parser::frames::ParticleResult,
     schema_set: &SchemaSet,
     visited: &mut std::collections::HashSet<crate::ids::ModelGroupKey>,
+    // The named model group whose particles these are: a redefining group's
+    // reference to itself is its original (`SchemaSet::model_group_ref_within`).
+    within: Option<crate::ids::ModelGroupKey>,
 ) -> SchemaResult<()> {
     use crate::parser::frames::{Compositor, ModelGroupDefResult, ParticleResult, ParticleTerm};
 
@@ -838,7 +841,7 @@ fn check_no_nested_all_group(
 
     if let Some(ref_name) = group.ref_name.as_ref() {
         if let Some(group_key) =
-            schema_set.lookup_model_group(ref_name.namespace, ref_name.local_name)
+            schema_set.model_group_ref_within(within, ref_name.namespace, ref_name.local_name)
         {
             if let Some(group_data) = schema_set.arenas.get_model_group(group_key) {
                 if group_data.compositor == Some(Compositor::All) {
@@ -846,7 +849,7 @@ fn check_no_nested_all_group(
                 }
                 if visited.insert(group_key) {
                     for child in &group_data.particles {
-                        check_no_nested_all_group(child, schema_set, visited)?;
+                        check_no_nested_all_group(child, schema_set, visited, Some(group_key))?;
                     }
                     visited.remove(&group_key);
                 }
@@ -854,7 +857,7 @@ fn check_no_nested_all_group(
         }
     } else {
         for child in &group.particles {
-            check_no_nested_all_group(child, schema_set, visited)?;
+            check_no_nested_all_group(child, schema_set, visited, within)?;
         }
     }
     Ok(())

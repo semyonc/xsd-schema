@@ -236,6 +236,22 @@ corpora give the same results.
   substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
   without a type in a named attribute group was already taken as
   `xs:anySimpleType`. Every earlier release has the defect.
+- After `xs:redefine` of a model group that references its original (`g` =
+  (`g`, `b`)), the walks over a content model that look for its element
+  declarations followed the reference back to the redefining group instead
+  of the original, until a depth limit. So under XSD 1.1 an element a
+  wildcard took did not get the ·locally declared type· the original's
+  declaration gives it (`<r><a>1</a><b/><a>x</a></r>` was valid with `a` of
+  `xs:int` in the original), in the validator and in the generated tables;
+  and under both versions two declarations of `a` with different types, one
+  in the original, were not reported as inconsistent, a restriction of a type
+  whose content uses the group was refused for exceeding the nesting limit,
+  and an all group in the original nested by the reference was not
+  reported. Structures §4.2.4 (Individual Component Redefinition, clause 2):
+  the self-reference resolves to the original definition. These walks now
+  follow it as the content-model compiler does, and the content-model report
+  (`inspect_content_model`) shows the original under the reference rather
+  than a recursive reference. Every earlier release has the defect.
 - Under XSD 1.1, a complex type with `mixed="true"` and no content model of
   its own (`<xs:complexType mixed="true"/>`, or with an empty sequence) did
   not get the schema's `<xs:defaultOpenContent appliesToEmpty="false">`:

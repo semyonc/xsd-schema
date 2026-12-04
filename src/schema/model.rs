@@ -574,6 +574,33 @@ impl SchemaSet {
         self.namespaces.get(&ns)?.model_groups.get(&name).copied()
     }
 
+    /// The model group a `<xs:group ref>` refers to when it is written among
+    /// the particles of the named group `within` (`None`: of no named group):
+    /// inside a group that `xs:redefine` redefines, a reference to the
+    /// group's own name is the original group. Structures §4.2.4, Individual
+    /// Component Redefinition clause 2: "except that if and when a
+    /// self-reference based on a ref [attribute] whose ·actual value· is the
+    /// same as the item's name plus target namespace is ·resolved·, a
+    /// component which corresponds to the top-level definition item of that
+    /// name and the appropriate kind in S2 is used". The content-model
+    /// compiler redirects the same way. Any other reference is looked up by
+    /// name.
+    pub(crate) fn model_group_ref_within(
+        &self,
+        within: Option<ModelGroupKey>,
+        ns: Option<NameId>,
+        name: NameId,
+    ) -> Option<ModelGroupKey> {
+        if let Some(group) = within.and_then(|k| self.arenas.model_groups.get(k)) {
+            if let (Some(original), Some(own)) = (group.redefine_original, group.name) {
+                if own == name && group.target_namespace == ns {
+                    return Some(original);
+                }
+            }
+        }
+        self.lookup_model_group(ns, name)
+    }
+
     /// Look up an attribute group by namespace and name
     pub fn lookup_attribute_group(
         &self,

@@ -237,6 +237,9 @@ pub fn validate_wildcard_element_type_table_consistency(
         local_elems: &mut Vec<Local>,
         wildcards: &mut Vec<&'a WildcardResult>,
         alone: &mut Vec<(Vec<Local>, Vec<&'a WildcardResult>)>,
+        // The named model group whose particles these are
+        // (`SchemaSet::model_group_ref_within`).
+        within: Option<crate::ids::ModelGroupKey>,
         depth: usize,
     ) {
         if depth > schema_set.recursion_bound(100) {
@@ -251,7 +254,14 @@ pub fn validate_wildcard_element_type_table_consistency(
             // inline compositor, keeps its {model group}, a component of its
             // own: its declarations and wildcards are checked together, apart
             // from this content model's.
-            collect_referenced_groups_alone(particle, target_ns, schema_set, alone, depth + 1);
+            collect_referenced_groups_alone(
+                particle,
+                target_ns,
+                schema_set,
+                alone,
+                within,
+                depth + 1,
+            );
             return;
         }
         match &particle.term {
@@ -274,9 +284,11 @@ pub fn validate_wildcard_element_type_table_consistency(
             }
             ParticleTerm::Group(group) => {
                 if let Some(ref_qn) = &group.ref_name {
-                    if let Some(group_key) =
-                        schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
-                    {
+                    if let Some(group_key) = schema_set.model_group_ref_within(
+                        within,
+                        ref_qn.namespace,
+                        ref_qn.local_name,
+                    ) {
                         let mg = &schema_set.arenas.model_groups[group_key];
                         let mg_ns = mg.target_namespace.or(target_ns);
                         let mut group_flat_idx = 0usize;
@@ -290,6 +302,7 @@ pub fn validate_wildcard_element_type_table_consistency(
                                 local_elems,
                                 wildcards,
                                 alone,
+                                Some(group_key),
                                 depth + 1,
                             );
                         }
@@ -307,6 +320,7 @@ pub fn validate_wildcard_element_type_table_consistency(
                             local_elems,
                             wildcards,
                             alone,
+                            within,
                             depth + 1,
                         );
                     }
@@ -323,6 +337,7 @@ pub fn validate_wildcard_element_type_table_consistency(
         target_ns: Option<NameId>,
         schema_set: &'a SchemaSet,
         alone: &mut Vec<(Vec<Local>, Vec<&'a WildcardResult>)>,
+        within: Option<crate::ids::ModelGroupKey>,
         depth: usize,
     ) {
         if depth > schema_set.recursion_bound(100) {
@@ -333,11 +348,19 @@ pub fn validate_wildcard_element_type_table_consistency(
         };
         let Some(ref_qn) = &group.ref_name else {
             for child in &group.particles {
-                collect_referenced_groups_alone(child, target_ns, schema_set, alone, depth + 1);
+                collect_referenced_groups_alone(
+                    child,
+                    target_ns,
+                    schema_set,
+                    alone,
+                    within,
+                    depth + 1,
+                );
             }
             return;
         };
-        let Some(group_key) = schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
+        let Some(group_key) =
+            schema_set.model_group_ref_within(within, ref_qn.namespace, ref_qn.local_name)
         else {
             return;
         };
@@ -355,6 +378,7 @@ pub fn validate_wildcard_element_type_table_consistency(
                 &mut own_elems,
                 &mut own_wildcards,
                 alone,
+                Some(group_key),
                 depth + 1,
             );
         }
@@ -493,6 +517,7 @@ pub fn validate_wildcard_element_type_table_consistency(
             &mut local_elems,
             &mut wildcards,
             &mut alone,
+            None,
             0,
         );
 
@@ -533,6 +558,7 @@ pub fn validate_wildcard_element_type_table_consistency(
                 &mut own_elems,
                 &mut own_wildcards,
                 &mut alone,
+                Some(mg_key),
                 0,
             );
         }

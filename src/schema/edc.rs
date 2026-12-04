@@ -134,6 +134,7 @@ pub fn collect_local_bindings(
                     &ct.resolved_content_particle_types,
                     &mut flat_idx,
                     &mut out,
+                    None,
                     0,
                 );
             }
@@ -150,6 +151,10 @@ pub fn collect_local_bindings(
 /// Walk a particle tree, recording each Element particle's binding into `out`.
 /// `flat_idx` and the parallel `local_keys` / `local_types` arrays follow the
 /// same flat depth-first scheme used by `allocate_content_particle_elements`.
+/// `within` is the named model group whose particles these are, if any: a
+/// redefining group's reference to its own name is its original
+/// ([`SchemaSet::model_group_ref_within`]), whose declarations the content
+/// model ·contains· (§3.4.4.1: "directly, indirectly, or implicitly").
 #[allow(clippy::too_many_arguments)]
 fn walk_particle(
     schema_set: &SchemaSet,
@@ -160,6 +165,7 @@ fn walk_particle(
     local_types: &[Option<TypeKey>],
     flat_idx: &mut usize,
     out: &mut HashMap<(Option<NameId>, NameId), DefaultBinding>,
+    within: Option<crate::ids::ModelGroupKey>,
     depth: usize,
 ) {
     if depth > schema_set.recursion_bound(64) {
@@ -232,7 +238,7 @@ fn walk_particle(
         ParticleTerm::Group(mg) => {
             if let Some(ref_qn) = &mg.ref_name {
                 if let Some(group_key) =
-                    schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
+                    schema_set.model_group_ref_within(within, ref_qn.namespace, ref_qn.local_name)
                 {
                     let group = &schema_set.arenas.model_groups[group_key];
                     let mut group_flat_idx = 0usize;
@@ -246,6 +252,7 @@ fn walk_particle(
                             &group.resolved_particle_types,
                             &mut group_flat_idx,
                             out,
+                            Some(group_key),
                             depth + 1,
                         );
                     }
@@ -263,6 +270,7 @@ fn walk_particle(
                         local_types,
                         flat_idx,
                         out,
+                        within,
                         depth + 1,
                     );
                 }
