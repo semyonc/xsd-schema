@@ -1062,6 +1062,13 @@ corpora give the same results.
 
 ### Performance
 
+- A value of a date, time, duration, boolean or binary type with an
+  `enumeration` facet is matched without parsing the enumeration's literals
+  when it is written as one of them (it then has that literal's value); a
+  value written otherwise is compared in the value space as before. Streaming
+  validation of 2,000 `xs:date` values against an 84-value enumeration
+  executes 26 million instructions instead of 211 million. The verdicts are
+  unchanged.
 - With `xsd11`, `xs:pattern` facets (XSD 1.0 and 1.1) are checked faster and
   without allocating: regexml-fork 0.4 answers whole-string matches of up to
   127 characters from sets of positions instead of backtracking. Streaming

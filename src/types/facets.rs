@@ -1785,6 +1785,19 @@ impl FacetSet {
         self.check_patterns(&normalized)
     }
 
+    /// Whether `value`, white space collapsed, is written exactly as one of the
+    /// `enumeration` literals (stored normalized): then it has that literal's
+    /// value, and the value-space comparison needs no parsing. Only for types
+    /// whose literal alone fixes the value and where equal literals give equal
+    /// values (not QName / NOTATION, whose value depends on the bindings; not
+    /// float / double, where `NaN` is not equal to itself).
+    #[inline]
+    pub(crate) fn enumeration_holds_lexically(&self, value: &str) -> bool {
+        self.enumeration
+            .as_ref()
+            .is_some_and(|e| enumeration_written(e, value))
+    }
+
     /// Validate enumeration in value space using a caller-supplied match predicate.
     /// `is_match(enum_str)` returns true if the instance value equals the given
     /// enumeration lexical value. `display` is used in the error message on failure.
@@ -2267,6 +2280,14 @@ pub(crate) fn trim_xml_whitespace(s: &str) -> &str {
 pub(crate) fn split_xml_whitespace(s: &str) -> impl Iterator<Item = &str> {
     s.split([' ', '\t', '\r', '\n'])
         .filter(|token| !token.is_empty())
+}
+
+/// [`FacetSet::enumeration_holds_lexically`] once there is an enumeration.
+#[inline(never)]
+fn enumeration_written(enumeration: &EnumerationFacet, value: &str) -> bool {
+    enumeration
+        .values
+        .contains(&*normalize_whitespace(value, WhitespaceMode::Collapse))
 }
 
 /// Apply whitespace normalization to a string.

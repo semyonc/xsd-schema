@@ -795,14 +795,16 @@ impl TypeValidator for BooleanValidator {
         facets.validate_patterns_only(value)?;
         // §cvc-enumeration-valid: compare in value space ("1" == "true" == true)
         if let XmlValueKind::Atomic(XmlAtomicValue::Boolean(b)) = result.value {
-            facets.validate_enum_value_space(
-                |s| match normalize_whitespace(s, WhitespaceMode::Collapse).as_ref() {
-                    "true" | "1" => b,
-                    "false" | "0" => !b,
-                    _ => false,
-                },
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    |s| match normalize_whitespace(s, WhitespaceMode::Collapse).as_ref() {
+                        "true" | "1" => b,
+                        "false" | "0" => !b,
+                        _ => false,
+                    },
+                    value,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1341,10 +1343,12 @@ impl TypeValidator for DurationValidator {
                 parse_duration(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
             // §cvc-enumeration-valid: compare in value space, not lexically
-            facets.validate_enum_value_space(
-                enum_matches_literal!(dur, value, parse_duration),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(dur, value, parse_duration),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -1397,10 +1401,12 @@ impl TypeValidator for DateTimeValidator {
             validate_bounds(dt, facets, "dateTime", value, |s| {
                 parse_datetime(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_literal!(dt, value, parse_datetime),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(dt, value, parse_datetime),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -1454,10 +1460,12 @@ impl TypeValidator for DateValidator {
             validate_bounds(d, facets, "date", value, |s| {
                 parse_date(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(d, parse_date, |a, b| date_value_eq(a, &b)),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(d, parse_date, |a, b| date_value_eq(a, &b)),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -1511,7 +1519,12 @@ impl TypeValidator for TimeValidator {
             validate_bounds(t, facets, "time", value, |s| {
                 parse_time(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(enum_matches_literal!(t, value, parse_time), value)?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(t, value, parse_time),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -1570,10 +1583,12 @@ impl TypeValidator for GYearMonthValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gyearmonth, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gyearmonth, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1631,10 +1646,12 @@ impl TypeValidator for GYearValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gyear, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gyear, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1692,10 +1709,12 @@ impl TypeValidator for GMonthDayValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gmonthday, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gmonthday, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1753,10 +1772,12 @@ impl TypeValidator for GDayValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gday, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gday, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1814,10 +1835,12 @@ impl TypeValidator for GMonthValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gmonth, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gmonth, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1881,13 +1904,15 @@ impl TypeValidator for HexBinaryValidator {
             facets.validate_patterns_only(&normalized)?;
             // §cvc-enumeration-valid: a value is a sequence of octets
             // (Datatypes §3.3.15.1), so `0A` is the value of `0a`.
-            facets.validate_enum_value_space(
-                |s| {
-                    hex::decode(normalize_whitespace(s, WhitespaceMode::Collapse).as_bytes())
-                        .is_ok_and(|octets| &octets == bytes)
-                },
-                &normalized,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    |s| {
+                        hex::decode(normalize_whitespace(s, WhitespaceMode::Collapse).as_bytes())
+                            .is_ok_and(|octets| &octets == bytes)
+                    },
+                    &normalized,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1966,15 +1991,17 @@ impl TypeValidator for Base64BinaryValidator {
             facets.validate_patterns_only(&normalized)?;
             // §cvc-enumeration-valid: a value is a sequence of octets
             // (Datatypes §3.3.16.1), compared as such.
-            facets.validate_enum_value_space(
-                |s| {
-                    self.validate(s).is_ok_and(|literal| {
-                        matches!(&literal.value,
-                            XmlValueKind::Atomic(XmlAtomicValue::Base64Binary(octets)) if octets == bytes)
-                    })
-                },
-                &normalized,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    |s| {
+                        self.validate(s).is_ok_and(|literal| {
+                            matches!(&literal.value,
+                                XmlValueKind::Atomic(XmlAtomicValue::Base64Binary(octets)) if octets == bytes)
+                        })
+                    },
+                    &normalized,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -4217,12 +4244,14 @@ impl TypeValidator for YearMonthDurationValidator {
             validate_bounds(dur, facets, "yearMonthDuration", value, |s| {
                 parse_year_month_duration(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(dur, parse_year_month_duration, |a, b| {
-                    year_month_duration_value_eq(a, &b)
-                }),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(dur, parse_year_month_duration, |a, b| {
+                        year_month_duration_value_eq(a, &b)
+                    }),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -4274,10 +4303,12 @@ impl TypeValidator for DayTimeDurationValidator {
             validate_bounds(dur, facets, "dayTimeDuration", value, |s| {
                 parse_day_time_duration(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_literal!(dur, value, parse_day_time_duration),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(dur, value, parse_day_time_duration),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -4383,10 +4414,12 @@ impl TypeValidator for DateTimeStampValidator {
             validate_bounds(dt, facets, "dateTimeStamp", value, |s| {
                 parse_datetime(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_literal!(dt, value, parse_datetime),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(dt, value, parse_datetime),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
