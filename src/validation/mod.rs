@@ -73,11 +73,27 @@ pub use identity::{KeyFieldValue, KeySequence, KeyTable};
 pub use navigator_driver::drive_buffer_document;
 pub use navigator_driver::drive_navigator;
 pub use quick_xml_driver::{
-    drive_quick_xml, drive_quick_xml_in, drive_quick_xml_with, drive_quick_xml_with_in,
-    AttributeView, DoctypeView, DriveError, DriveOutcome, DriveWithError, ElementStartView,
-    EndElementInfo, EndOfAttributesView, NoopHandler, TextKind, ValidationEventHandler,
+    drive_quick_xml, drive_quick_xml_bytes, drive_quick_xml_in, drive_quick_xml_with,
+    drive_quick_xml_with_bytes, drive_quick_xml_with_in, AttributeView, DoctypeView, DriveError,
+    DriveOutcome, DriveWithError, ElementStartView, EndElementInfo, EndElementValues,
+    EndOfAttributesView, NoopHandler, TextKind, ValidationEventHandler,
 };
 pub use runtime::ValidationRuntime;
 pub use validator::{
     CollectingValidationSink, ErrorOnlySink, SchemaValidator, ValidationSink, ValidationWarning,
 };
+
+/// Whether `text` holds nothing but XML white space: #x20, #x9, #xD and #xA
+/// (XML 1.0 and XML 1.1 production `S`), the white space element-only content
+/// takes (cvc-complex-type clause 2.3; Structures 1.1 §3.4.4.2 clause 1.3).
+/// Not `char::is_whitespace`, which also matches U+00A0, U+0085, U+2028,
+/// U+3000 and the other Unicode separators. The crate's readers normalize line
+/// ends in text and in CDATA sections before this test, so in an XML 1.1
+/// document a literal U+0085 or U+2028 has become #xA; one written as a
+/// character reference stays what it is, and so does a literal one in a tree
+/// roxmltree built (it reads every document as XML 1.0). The empty text counts
+/// as white space.
+pub(crate) fn is_xml_white_space(text: &str) -> bool {
+    text.bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+}

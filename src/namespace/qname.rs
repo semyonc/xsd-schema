@@ -116,7 +116,9 @@ pub fn parse_qname(
     ns_context: &mut NamespaceContext,
     use_default_ns: bool,
 ) -> Result<QualifiedName, QNameError> {
-    let qname = qname.trim();
+    // xs:QName's white space is collapse: the four XML characters only
+    // (Datatypes §3.3.18, §4.3.6); U+1680 is a name character.
+    let qname = crate::types::facets::trim_xml_whitespace(qname);
 
     if qname.is_empty() {
         return Err(QNameError::EmptyLocalName);
@@ -205,7 +207,9 @@ pub fn parse_qname_with_snapshot(
     name_table: &NameTable,
     use_default_ns: bool,
 ) -> Result<QualifiedName, QNameError> {
-    let qname = qname.trim();
+    // xs:QName's white space is collapse: the four XML characters only
+    // (Datatypes §3.3.18, §4.3.6); U+1680 is a name character.
+    let qname = crate::types::facets::trim_xml_whitespace(qname);
 
     if qname.is_empty() {
         return Err(QNameError::EmptyLocalName);
@@ -296,7 +300,7 @@ pub fn is_ncname(s: &str) -> bool {
 }
 
 /// Check if a character is a valid NameStartChar (per XML spec, excluding ':')
-fn is_name_start_char(c: char) -> bool {
+pub(crate) fn is_name_start_char(c: char) -> bool {
     matches!(c,
         'A'..='Z' |
         '_' |
@@ -317,7 +321,7 @@ fn is_name_start_char(c: char) -> bool {
 }
 
 /// Check if a character is a valid NameChar (per XML spec, excluding ':')
-fn is_name_char(c: char) -> bool {
+pub(crate) fn is_name_char(c: char) -> bool {
     is_name_start_char(c)
         || matches!(c,
             '-' |
@@ -466,5 +470,40 @@ mod tests {
         let (table, snapshot) = make_snapshot(&[("xs", "http://www.w3.org/2001/XMLSchema")], None);
         let result = parse_qname_with_snapshot("  xs:string  ", &snapshot, &table, true).unwrap();
         assert_eq!(table.resolve(result.local_name), "string");
+    }
+
+    /// xs:QName's white space is collapse (Datatypes §4.3.6): the four XML
+    /// characters only. U+1680 is a name character, so `\u{1680}xs` is
+    /// another prefix; U+00A0 and U+3000 are no name characters.
+    #[test]
+    fn only_xml_white_space_is_trimmed() {
+        let (table, snapshot) = make_snapshot(&[("xs", "http://www.w3.org/2001/XMLSchema")], None);
+        let parse = |s: &str| parse_qname_with_snapshot(s, &snapshot, &table, true);
+        let local = |s: &str| table.resolve(parse(s).unwrap().local_name).to_string();
+        assert_eq!(local("\t\r\n xs:string \n"), "string");
+        assert!(matches!(
+            parse("\u{1680}xs:string"),
+            Err(QNameError::UndefinedPrefix(p)) if p == "\u{1680}xs"
+        ));
+        assert_eq!(local("xs:string\u{1680}"), "string\u{1680}");
+        assert!(matches!(
+            parse("\u{1680}:string"),
+            Err(QNameError::UndefinedPrefix(p)) if p == "\u{1680}"
+        ));
+        for s in ["\u{a0}xs:string", "xs:string\u{3000}", "\u{2028}string"] {
+            assert!(
+                matches!(parse(s), Err(QNameError::InvalidLexical(_))),
+                "{s:?}"
+            );
+        }
+        let mut names = NameTable::new();
+        let mut context = NamespaceContext::new(&mut names);
+        context.push_scope();
+        context.add_namespace("xs", "http://www.w3.org/2001/XMLSchema");
+        assert!(matches!(
+            parse_qname("\u{1680}xs:string", &mut context, true),
+            Err(QNameError::UndefinedPrefix(_))
+        ));
+        assert!(parse_qname(" xs:string\t", &mut context, true).is_ok());
     }
 }

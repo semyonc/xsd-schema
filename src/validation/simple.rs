@@ -17,6 +17,7 @@ use crate::types::XmlTypeCode;
 use rust_decimal::Decimal;
 
 use super::errors::{self, ValidationError};
+use crate::clock::SharedClock;
 #[cfg(feature = "xsd11")]
 use crate::validation::compiled_xpath::AssertionFacetsOwner;
 
@@ -48,7 +49,7 @@ pub fn validate_simple_type(
     type_key: TypeKey,
     schema_set: &SchemaSet,
 ) -> Result<SimpleTypeResult, ValidationError> {
-    validate_simple_type_inner(value, type_key, schema_set, None)
+    validate_simple_type_inner(value, type_key, schema_set, None, None)
 }
 
 /// How simple-type validation resolves the prefix of an `xs:QName` /
@@ -93,7 +94,45 @@ pub(crate) fn validate_simple_type_in(
     schema_set: &SchemaSet,
     resolver: Option<PrefixResolver<'_>>,
 ) -> Result<SimpleTypeResult, ValidationError> {
-    validate_simple_type_inner(value, type_key, schema_set, resolver)
+    validate_simple_type_inner(value, type_key, schema_set, resolver, None)
+}
+
+/// [`validate_simple_type_in`] as part of a validation run: the XSD 1.1
+/// assertions on the value (`xs:assertion` facets, also those of list item
+/// and union member types, and of enumeration literals read for comparison)
+/// report the run's current dateTime, `clock` — XSD 1.1 Structures §3.13.4.2
+/// clause 6: "The current dateTime is ·implementation-defined·, but is
+/// constant during an ·assessment· episode". Without a run
+/// ([`validate_simple_type_in`]) each assertion reads the system clock for
+/// itself, as a standalone XPath evaluation does.
+pub(crate) fn validate_simple_type_at(
+    value: &str,
+    type_key: TypeKey,
+    schema_set: &SchemaSet,
+    resolver: Option<PrefixResolver<'_>>,
+    clock: Option<&SharedClock>,
+) -> Result<SimpleTypeResult, ValidationError> {
+    validate_simple_type_inner(value, type_key, schema_set, resolver, clock)
+}
+
+/// A literal of the schema set's own — a facet value, an enumeration value,
+/// a `default` / `fixed` value — validated against `type_key` at the instant
+/// the set reads its literals (its `schema_clock`): such a value is a schema
+/// property, the same on every path and in every validation run, whatever an
+/// XSD 1.1 assertion of its type reads from `fn:current-dateTime`.
+pub(crate) fn validate_schema_literal(
+    value: &str,
+    type_key: TypeKey,
+    schema_set: &SchemaSet,
+    resolver: Option<PrefixResolver<'_>>,
+) -> Result<SimpleTypeResult, ValidationError> {
+    validate_simple_type_inner(
+        value,
+        type_key,
+        schema_set,
+        resolver,
+        Some(schema_set.schema_clock()),
+    )
 }
 
 /// [`validate_simple_type_in`] for a caller that discards the PSVI
@@ -106,6 +145,7 @@ pub(crate) fn validate_simple_type_in_without_normalized(
     type_key: TypeKey,
     schema_set: &SchemaSet,
     resolver: Option<PrefixResolver<'_>>,
+    clock: Option<&SharedClock>,
 ) -> Result<SimpleTypeResult, ValidationError> {
     if let TypeKey::Simple(sk) = type_key {
         if schema_set
@@ -114,10 +154,10 @@ pub(crate) fn validate_simple_type_in_without_normalized(
             .get(sk)
             .is_some_and(|st| st.variety == SimpleTypeVariety::Atomic)
         {
-            return validate_atomic_type_with(value, sk, schema_set, resolver, false);
+            return validate_atomic_type_with(value, sk, schema_set, resolver, false, clock);
         }
     }
-    validate_simple_type_inner(value, type_key, schema_set, resolver)
+    validate_simple_type_inner(value, type_key, schema_set, resolver, clock)
 }
 
 /// Whether `value` holds an `xs:QName` / `xs:NOTATION` value in the value
@@ -151,8 +191,9 @@ pub(crate) fn holds_lexical_qname(value: &XmlValue) -> bool {
 /// type can, a union with such a member type, a complex type whose simple
 /// content can.
 pub(crate) fn type_has_qname_values(type_key: TypeKey, schema_set: &SchemaSet) -> bool {
-    fn walk(type_key: TypeKey, schema_set: &SchemaSet, depth: u32) -> bool {
-        if depth > 64 {
+    fn walk(type_key: TypeKey, schema_set: &SchemaSet, depth: usize) -> bool {
+        // Every chain is read to its end (`SchemaSet::past_type_chain`).
+        if schema_set.past_type_chain(depth) {
             return false;
         }
         match type_key {
@@ -187,6 +228,27 @@ pub(crate) fn type_has_qname_values(type_key: TypeKey, schema_set: &SchemaSet) -
     walk(type_key, schema_set, 0)
 }
 
+/// Whether the spelling of the valid value `instance` of `type_key` says too
+/// little to compare it by: the value is a union's or a list's, of a type
+/// whose values can hold QNames ([`type_has_qname_values`]). One spelling is
+/// then a QName where the bindings put it in the type's QName member and
+/// another member's value elsewhere, and two spellings can be one value.
+///
+/// An atomic value needs no such care, and no look at its type: of an
+/// atomic QName type every value is a QName, which is compared by expanded
+/// name wherever a value is compared, and of any other atomic type equal
+/// spellings are equal values.
+pub(crate) fn value_mixes_qname_values(
+    instance: &XmlValue,
+    type_key: TypeKey,
+    schema_set: &SchemaSet,
+) -> bool {
+    matches!(
+        instance.value,
+        XmlValueKind::Union(_) | XmlValueKind::List { .. }
+    ) && type_has_qname_values(type_key, schema_set)
+}
+
 /// Whether values of the simple type `type_key` can be (or contain) `xs:ID`,
 /// `xs:IDREF` or `xs:ENTITY` values — the ones the ID/IDREF table
 /// (Structures §3.17.5.2: "is or is derived from ID, IDREF or IDREFS") and the
@@ -194,8 +256,9 @@ pub(crate) fn type_has_qname_values(type_key: TypeKey, schema_set: &SchemaSet) -
 /// item type can (`xs:IDREFS`, `xs:ENTITIES` included), a union with such a
 /// member type. Which members a value has is then decided by its typed value.
 pub(crate) fn type_has_id_family_values(type_key: TypeKey, schema_set: &SchemaSet) -> bool {
-    fn walk(type_key: TypeKey, schema_set: &SchemaSet, depth: u32) -> bool {
-        if depth > 64 {
+    fn walk(type_key: TypeKey, schema_set: &SchemaSet, depth: usize) -> bool {
+        // Every chain is read to its end (`SchemaSet::past_type_chain`).
+        if schema_set.past_type_chain(depth) {
             return false;
         }
         let TypeKey::Simple(sk) = type_key else {
@@ -247,8 +310,13 @@ pub(crate) fn fixed_values_equal_in(
     schema_set: &SchemaSet,
 ) -> bool {
     match resolved_pair(a, a_ns, b, b_ns, type_key, schema_set) {
-        Some((a, b)) => typed_values_equal(&a, &b),
-        None => fixed_values_equal(a, b, type_key, schema_set),
+        Some((a_value, b_value)) => {
+            typed_literals_equal(schema_set.is_xsd10(), &a_value, a, &b_value, b)
+        }
+        None => {
+            let schema = Some(schema_set.schema_clock());
+            fixed_values_equal_with(a, schema, b, schema, type_key, schema_set)
+        }
     }
 }
 
@@ -263,18 +331,24 @@ pub(crate) fn fixed_values_identical_in(
     schema_set: &SchemaSet,
 ) -> Option<bool> {
     match resolved_pair(a, a_ns, b, b_ns, Some(type_key), schema_set) {
-        Some((a, b)) => Some(if schema_set.is_xsd10() {
-            typed_values_equal(&a, &b)
+        Some((a_value, b_value)) => Some(if schema_set.is_xsd10() {
+            typed_literals_equal(schema_set.is_xsd10(), &a_value, a, &b_value, b)
         } else {
-            super::identity::values_identical(&a, &b)
+            super::identity::literal_values_identical(&a_value, a, &b_value, b)
         }),
         None => fixed_values_identical(a, b, type_key, schema_set),
     }
 }
 
-/// The typed values of two QName-valued literals, each validated with the
-/// bindings it was written with; `None` unless the type has QName values,
-/// both snapshots are known and both literals resolve.
+/// The typed values of two literals of a type with QName values, each
+/// validated with the bindings it was written with; `None` unless the type
+/// has QName values, both snapshots are known and both literals map to a
+/// value there (a prefix bound nowhere leaves a QName in its lexical form).
+///
+/// The pair is given whatever the two values are: under a union one literal
+/// can be a QName and the other, spelled alike under other bindings, a value
+/// of another member type — two values, which a comparison of the spellings
+/// would take for one.
 fn resolved_pair(
     a: &str,
     a_ns: Option<&NamespaceContextSnapshot>,
@@ -292,9 +366,9 @@ fn resolved_pair(
         snapshot_prefixes(a_ns, names),
         snapshot_prefixes(b_ns, names),
     );
-    let a = validate_simple_type_in(a, type_key, schema_set, Some(&ra)).ok()?;
-    let b = validate_simple_type_in(b, type_key, schema_set, Some(&rb)).ok()?;
-    (holds_qname_value(&a.typed_value) && holds_qname_value(&b.typed_value))
+    let a = validate_schema_literal(a, type_key, schema_set, Some(&ra)).ok()?;
+    let b = validate_schema_literal(b, type_key, schema_set, Some(&rb)).ok()?;
+    (!holds_lexical_qname(&a.typed_value) && !holds_lexical_qname(&b.typed_value))
         .then_some((a.typed_value, b.typed_value))
 }
 
@@ -307,6 +381,20 @@ fn resolved_pair(
 /// D.{value constraint}.{value}", the {value} being "the ·actual value· …
 /// of the [attribute]" on the declaration. Otherwise (or when the literal does
 /// not resolve) as [`fixed_matches_typed`].
+///
+/// `values_only` is for a type whose literal, written alike, can be another
+/// value in the instance than where the declaration stands, and for no other
+/// (`ValidationRuntime::fixed_compared_by_value`): a union's or a list's
+/// value of a type whose values can hold QNames
+/// ([`value_mixes_qname_values`]: the bindings differ, and a union gives the
+/// spelling of a QName to another member type; an atomic QName is compared
+/// by expanded name below),
+/// and a type one of whose XSD 1.1 assertions reads the current dateTime
+/// (`ArenasGuard::reads_clock`: the instance is read at the run's instant,
+/// the literal at the schema set's, [`validate_schema_literal`]). For these
+/// the two values are always compared ([`fixed_matches_by_value`]). Every
+/// other type takes the path above, whatever XPath expressions the schema
+/// set has elsewhere.
 pub(crate) fn fixed_matches_typed_in(
     instance_raw: &str,
     instance_typed: &XmlValue,
@@ -314,18 +402,87 @@ pub(crate) fn fixed_matches_typed_in(
     fixed_ns: Option<&NamespaceContextSnapshot>,
     type_key: Option<TypeKey>,
     schema_set: &SchemaSet,
+    values_only: bool,
 ) -> bool {
+    if values_only {
+        if let Some(matches) = fixed_matches_by_value(
+            instance_raw,
+            instance_typed,
+            fixed,
+            fixed_ns,
+            type_key,
+            schema_set,
+        ) {
+            return matches;
+        }
+    }
     if let (Some(fixed_ns), Some(tk)) = (fixed_ns, type_key) {
         if holds_qname_value(instance_typed) {
             let resolver = snapshot_prefixes(fixed_ns, &schema_set.name_table);
-            if let Ok(fixed) = validate_simple_type_in(fixed, tk, schema_set, Some(&resolver)) {
+            if let Ok(fixed) = validate_schema_literal(fixed, tk, schema_set, Some(&resolver)) {
                 if holds_qname_value(&fixed.typed_value) {
-                    return typed_values_equal(instance_typed, &fixed.typed_value);
+                    return typed_values_equal(
+                        schema_set.is_xsd10(),
+                        instance_typed,
+                        &fixed.typed_value,
+                    );
                 }
             }
         }
     }
-    fixed_matches_typed(instance_raw, instance_typed, fixed, type_key, schema_set)
+    // The literal at the schema set's instant here too (it matters only to a
+    // type that reads a clock and has no {value} to compare by).
+    fixed_matches_typed_at(
+        instance_raw,
+        instance_typed,
+        fixed,
+        type_key,
+        schema_set,
+        Some(schema_set.schema_clock()),
+    )
+}
+
+/// Whether the instance value `instance_typed` (written `instance_raw`) is
+/// equal or identical to the {value} of the fixed literal `fixed`, comparing
+/// the two values and never their spellings: the literal is read as the
+/// schema property it is — at the schema set's instant
+/// ([`validate_schema_literal`]) and with the bindings `fixed_ns` of the
+/// declaration it was written on, whichever member type the instance's value
+/// took, so that a union decides the literal's member as it does where the
+/// literal stands.
+///
+/// `None` when the literal has no {value} to compare by — no type, or a
+/// QName / NOTATION whose prefix the declaration binds nowhere (kept in its
+/// lexical form): the caller then compares as it does for any other type. A
+/// literal that is not valid for the type at the schema set's instant matches
+/// nothing.
+fn fixed_matches_by_value(
+    instance_raw: &str,
+    instance_typed: &XmlValue,
+    fixed: &str,
+    fixed_ns: Option<&NamespaceContextSnapshot>,
+    type_key: Option<TypeKey>,
+    schema_set: &SchemaSet,
+) -> Option<bool> {
+    let type_key = type_key?;
+    let resolver = fixed_ns.map(|ns| snapshot_prefixes(ns, &schema_set.name_table));
+    let resolver = resolver.as_ref().map(|r| r as PrefixResolver<'_>);
+    let Ok(literal) = validate_schema_literal(fixed, type_key, schema_set, resolver) else {
+        return Some(false);
+    };
+    if holds_lexical_qname(&literal.typed_value) {
+        return None;
+    }
+    // With the literals beside the values: a date/time member whose seconds
+    // have more fraction digits than its value holds is compared as written,
+    // in a list with QNames as anywhere else.
+    Some(typed_literals_equal(
+        schema_set.is_xsd10(),
+        instance_typed,
+        instance_raw,
+        &literal.typed_value,
+        fixed,
+    ))
 }
 
 /// Whether the enumeration literal `literal` (an `xs:QName` / `xs:NOTATION`
@@ -338,7 +495,7 @@ fn qname_literal_denotes(
     local: &str,
     names: &NameTable,
 ) -> bool {
-    let literal = literal.trim();
+    let literal = crate::types::facets::trim_xml_whitespace(literal);
     let (prefix, literal_local) = match literal.split_once(':') {
         Some((prefix, local)) => (Some(prefix), local),
         None => (None, literal),
@@ -426,7 +583,7 @@ pub(crate) fn qname_literal_enumerated(
     if contexts.peek().is_none() {
         return target.values.contains(literal);
     }
-    let lexical = literal.trim();
+    let lexical = crate::types::facets::trim_xml_whitespace(literal);
     let (prefix, local) = match lexical.split_once(':') {
         Some((prefix, local)) => (Some(prefix), local),
         None => (None, lexical),
@@ -518,19 +675,53 @@ pub fn fixed_values_equal(
     type_key: Option<TypeKey>,
     schema_set: &SchemaSet,
 ) -> bool {
+    fixed_values_equal_with(a, None, b, None, type_key, schema_set)
+}
+
+/// [`fixed_values_equal`] in a validation run, for an instance value
+/// `instance` and a `fixed` literal: the instance is validated with the run's
+/// current dateTime, `clock`, the literal at the schema set's instant, as the
+/// schema property it is ([`validate_schema_literal`]).
+pub(crate) fn fixed_values_equal_at(
+    instance: &str,
+    fixed: &str,
+    type_key: Option<TypeKey>,
+    schema_set: &SchemaSet,
+    clock: Option<&SharedClock>,
+) -> bool {
+    let schema = Some(schema_set.schema_clock());
+    fixed_values_equal_with(instance, clock, fixed, schema, type_key, schema_set)
+}
+
+/// [`fixed_values_equal`] with `a` read at `a_clock`'s instant and `b` at
+/// `b_clock`'s (`None`: each assertion reads the system clock for itself).
+fn fixed_values_equal_with(
+    a: &str,
+    a_clock: Option<&SharedClock>,
+    b: &str,
+    b_clock: Option<&SharedClock>,
+    type_key: Option<TypeKey>,
+    schema_set: &SchemaSet,
+) -> bool {
     if a == b {
         return true;
     }
     let Some(tk) = type_key else {
         return false;
     };
-    let Ok(a_result) = validate_simple_type(a, tk, schema_set) else {
+    let Ok(a_result) = validate_simple_type_inner(a, tk, schema_set, None, a_clock) else {
         return false;
     };
-    let Ok(b_result) = validate_simple_type(b, tk, schema_set) else {
+    let Ok(b_result) = validate_simple_type_inner(b, tk, schema_set, None, b_clock) else {
         return false;
     };
-    typed_literals_equal(&a_result.typed_value, a, &b_result.typed_value, b)
+    typed_literals_equal(
+        schema_set.is_xsd10(),
+        &a_result.typed_value,
+        a,
+        &b_result.typed_value,
+        b,
+    )
 }
 
 /// Whether two lexical forms of `type_key` denote **identical** values — the
@@ -550,10 +741,16 @@ pub(crate) fn fixed_values_identical(
     if a == b {
         return Some(true);
     }
-    let a_result = validate_simple_type(a, type_key, schema_set).ok()?;
-    let b_result = validate_simple_type(b, type_key, schema_set).ok()?;
+    let a_result = validate_schema_literal(a, type_key, schema_set, None).ok()?;
+    let b_result = validate_schema_literal(b, type_key, schema_set, None).ok()?;
     Some(if schema_set.is_xsd10() {
-        typed_literals_equal(&a_result.typed_value, a, &b_result.typed_value, b)
+        typed_literals_equal(
+            schema_set.is_xsd10(),
+            &a_result.typed_value,
+            a,
+            &b_result.typed_value,
+            b,
+        )
     } else {
         super::identity::literal_values_identical(
             &a_result.typed_value,
@@ -579,8 +776,8 @@ pub(crate) fn fixed_values_identical(
 /// member for member, and which restriction or union member type validated a
 /// value never matters (Datatypes §2.2.1: restrictions "do not create new
 /// values"). A structurally equal pair is decided without that walk.
-pub(crate) fn typed_values_equal(a: &XmlValue, b: &XmlValue) -> bool {
-    a == b || super::identity::values_equal_or_identical(a, b)
+pub(crate) fn typed_values_equal(xsd10: bool, a: &XmlValue, b: &XmlValue) -> bool {
+    a == b || super::identity::values_equal_or_identical_in(xsd10, a, b)
 }
 
 /// XSD 1.0's Element Locally Valid (Element) clause 5.2.2.2.2 under a
@@ -633,10 +830,11 @@ pub(crate) fn xsd10_fixed_matches(
     }
     let collapse = |c: &str| normalize_whitespace(c, WhitespaceMode::Collapse).into_owned();
     let (a, v) = (member(actual), member(value));
-    let a_texts: Vec<&str> = actual_text.split_ascii_whitespace().collect();
+    let a_texts: Vec<&str> = crate::types::facets::split_xml_whitespace(actual_text).collect();
     match (items(a), items(v)) {
         (Some(a_items), Some(v_items)) => {
-            let v_texts: Vec<&str> = value_lexical.split_ascii_whitespace().collect();
+            let v_texts: Vec<&str> =
+                crate::types::facets::split_xml_whitespace(value_lexical).collect();
             a_items.len() == v_items.len()
                 && a_texts.len() == a_items.len()
                 && v_texts.len() == v_items.len()
@@ -656,7 +854,7 @@ pub(crate) fn xsd10_fixed_matches(
         // form, read as the list reads it (collapsed, member by member).
         (Some(a_items), None) => {
             let canonical = xsd10_canonical_form(v, value_lexical);
-            let forms: Vec<&str> = canonical.split_ascii_whitespace().collect();
+            let forms: Vec<&str> = crate::types::facets::split_xml_whitespace(&canonical).collect();
             a_items.len() == forms.len()
                 && a_texts.len() == a_items.len()
                 && (0..a_items.len()).all(|i| {
@@ -673,7 +871,7 @@ pub(crate) fn xsd10_fixed_matches(
         // (its members' forms joined by single spaces).
         (None, Some(_)) => {
             let canonical = xsd10_canonical_form(v, value_lexical);
-            let normalized = governing_normalized(&canonical, governing, schema_set);
+            let normalized = governing_normalized(&canonical, governing, actual, schema_set);
             read_and_compare_10(a, actual_text, &normalized, value_ns, schema_set)
         }
         (None, None) => atomic_matches_10(
@@ -683,17 +881,30 @@ pub(crate) fn xsd10_fixed_matches(
             value_lexical,
             value_ns,
             schema_set,
-            |c| governing_normalized(c, governing, schema_set),
+            |c| governing_normalized(c, governing, actual, schema_set),
         ),
     }
 }
 
-/// `literal` normalized with the white space of the governing type.
+/// `literal` normalized with the white space of the governing type, for the
+/// comparison with the item's value `actual`. A union has none of its own:
+/// "the normalization behavior of ·union· types is controlled by the value
+/// of whiteSpace on that one of the ·memberTypes· against which the ·union·
+/// is successfully validated" (Datatypes 1.0 §4.3.6) — the member type the
+/// item's value was read as ([`member_whitespace`]). Validating the literal
+/// against the members again would have no namespace bindings, and take a
+/// prefixed name for a QName member where the item's is a string.
 fn governing_normalized(
     literal: &str,
     governing: Option<TypeKey>,
+    actual: &XmlValue,
     schema_set: &SchemaSet,
 ) -> String {
+    if matches!(actual.value, XmlValueKind::Union(_)) {
+        if let Some(mode) = member_whitespace(actual, schema_set) {
+            return normalize_whitespace(literal, mode).into_owned();
+        }
+    }
     match governing {
         Some(tk) => normalized_literal(literal, tk, schema_set)
             .map(|n| n.into_owned())
@@ -722,7 +933,13 @@ fn atomic_matches_10(
             && primitive == value.primitive_type()
             && primitive != Some(crate::types::PrimitiveTypeCode::String))
     {
-        return typed_literals_equal(actual, actual_text, value, value_lexical);
+        return typed_literals_equal(
+            schema_set.is_xsd10(),
+            actual,
+            actual_text,
+            value,
+            value_lexical,
+        );
     }
     let canonical = normalize(&xsd10_canonical_form(value, value_lexical));
     read_and_compare_10(actual, actual_text, &canonical, value_ns, schema_set)
@@ -755,7 +972,13 @@ fn read_and_compare_10(
         schema_set,
         resolver.as_ref().map(|r| r as PrefixResolver<'_>),
     ) {
-        Ok(read) => typed_literals_equal(actual, actual_text, &read.typed_value, form),
+        Ok(read) => typed_literals_equal(
+            schema_set.is_xsd10(),
+            actual,
+            actual_text,
+            &read.typed_value,
+            form,
+        ),
         Err(_) => false,
     }
 }
@@ -814,7 +1037,7 @@ pub(crate) fn xsd10_canonical_form(value: &XmlValue, lexical: &str) -> String {
     match &value.value {
         XmlValueKind::Union(inner) => xsd10_canonical_form(inner, lexical),
         XmlValueKind::List { items, .. } => {
-            let texts: Vec<&str> = lexical.split_ascii_whitespace().collect();
+            let texts: Vec<&str> = crate::types::facets::split_xml_whitespace(lexical).collect();
             items
                 .iter()
                 .enumerate()
@@ -1021,6 +1244,7 @@ fn xsd10_duration_form(d: &crate::types::value::DurationValue, lexical: &str) ->
 /// as written
 /// ([`literal_values_equal_or_identical`](super::identity::literal_values_equal_or_identical)).
 pub(crate) fn typed_literals_equal(
+    xsd10: bool,
     a: &XmlValue,
     a_lexical: &str,
     b: &XmlValue,
@@ -1028,9 +1252,9 @@ pub(crate) fn typed_literals_equal(
 ) -> bool {
     use crate::types::validators::seconds_beyond_capacity;
     if seconds_beyond_capacity(a_lexical) || seconds_beyond_capacity(b_lexical) {
-        super::identity::literal_values_equal_or_identical(a, a_lexical, b, b_lexical)
+        super::identity::literal_values_equal_or_identical_in(xsd10, a, a_lexical, b, b_lexical)
     } else {
-        typed_values_equal(a, b)
+        typed_values_equal(xsd10, a, b)
     }
 }
 
@@ -1063,14 +1287,14 @@ pub(crate) fn capacity_seconds(value: &XmlValue, text: &str) -> Option<String> {
             | XmlAtomicValue::Duration(_)
             | XmlAtomicValue::DayTimeDuration(_),
         ) => {
-            let text = text.trim();
+            let text = crate::types::facets::trim_xml_whitespace(text);
             crate::types::validators::seconds_beyond_capacity(text).then(|| text.to_owned())
         }
         XmlValueKind::Atomic(_) | XmlValueKind::UntypedAtomic(_) => None,
         XmlValueKind::Union(inner) => capacity_seconds(inner, text),
         XmlValueKind::List { items, .. } => items
             .iter()
-            .zip(text.split_ascii_whitespace())
+            .zip(crate::types::facets::split_xml_whitespace(text))
             .find_map(|(item, token)| capacity_seconds(item, token)),
     }
 }
@@ -1088,16 +1312,38 @@ pub fn fixed_matches_typed(
     type_key: Option<TypeKey>,
     schema_set: &SchemaSet,
 ) -> bool {
+    fixed_matches_typed_at(
+        instance_raw,
+        instance_typed,
+        fixed,
+        type_key,
+        schema_set,
+        None,
+    )
+}
+
+/// [`fixed_matches_typed`] with the fixed literal read at `clock`'s instant
+/// (the schema set's, for a validation run: see [`fixed_matches_typed_in`]);
+/// `None`: each assertion of the type reads the system clock for itself.
+fn fixed_matches_typed_at(
+    instance_raw: &str,
+    instance_typed: &XmlValue,
+    fixed: &str,
+    type_key: Option<TypeKey>,
+    schema_set: &SchemaSet,
+    clock: Option<&SharedClock>,
+) -> bool {
     if instance_raw == fixed {
         return true;
     }
     let Some(tk) = type_key else {
         return false;
     };
-    let Ok(fixed_result) = validate_simple_type(fixed, tk, schema_set) else {
+    let Ok(fixed_result) = validate_simple_type_inner(fixed, tk, schema_set, None, clock) else {
         return false;
     };
     typed_literals_equal(
+        schema_set.is_xsd10(),
         instance_typed,
         instance_raw,
         &fixed_result.typed_value,
@@ -1138,6 +1384,9 @@ pub fn fixed_matches_typed(
 ///   out-of-range values via native parse / `RangeError`, not via bound facets.
 ///   See [`validate_numeric_lexical`]. Floats/doubles, lists, and unions also
 ///   fall back.
+///
+/// This resolves the type (its built-in type code and effective facets) and
+/// hands the rest to [`lexical_only_verdict`], which needs no `SchemaSet`.
 pub(crate) fn try_validate_lexical_only(
     value: &str,
     type_key: TypeKey,
@@ -1151,15 +1400,40 @@ pub(crate) fn try_validate_lexical_only(
         return None;
     }
     let code = resolve_type_code(sk, schema_set)?;
-    let is_string = matches!(
-        code,
-        XmlTypeCode::String | XmlTypeCode::NormalizedString | XmlTypeCode::Token
-    );
-    let is_numeric = is_numeric_fast_eligible(code);
-    if !is_string && !is_numeric {
+    if !is_lexical_only_eligible(code) {
         return None;
     }
     let facets = schema_set.effective_facets(sk);
+    lexical_only_verdict(code, value, &facets)
+}
+
+/// Whether [`lexical_only_verdict`] can decide a value of an atomic type
+/// whose built-in type code is `code`: the string family and the numeric
+/// family of [`try_validate_lexical_only`].
+pub(crate) fn is_lexical_only_eligible(code: XmlTypeCode) -> bool {
+    is_lexical_only_string(code) || is_numeric_fast_eligible(code)
+}
+
+fn is_lexical_only_string(code: XmlTypeCode) -> bool {
+    matches!(
+        code,
+        XmlTypeCode::String | XmlTypeCode::NormalizedString | XmlTypeCode::Token
+    )
+}
+
+/// The part of [`try_validate_lexical_only`] that needs no `SchemaSet`: the
+/// verdict on `value` for an atomic type with built-in type code `code` and
+/// effective facets `facets`, with the same answers (`None` for a type that is
+/// not eligible, and for a numeric value the fast check cannot accept).
+pub(crate) fn lexical_only_verdict(
+    code: XmlTypeCode,
+    value: &str,
+    facets: &FacetSet,
+) -> Option<Result<(), ValidationError>> {
+    let is_string = is_lexical_only_string(code);
+    if !is_string && !is_numeric_fast_eligible(code) {
+        return None;
+    }
     // XSD 1.1 assertions bind `$value`; they need the materialized value.
     #[cfg(feature = "xsd11")]
     if !facets.assertions.is_empty() {
@@ -1174,7 +1448,7 @@ pub(crate) fn try_validate_lexical_only(
         // Reuse the registered validator's facet logic for identical semantics,
         // discarding the produced value.
         let validator = VALIDATOR_REGISTRY.get_by_code(code)?;
-        return Some(match validator.validate_with_facets(value, &facets) {
+        return Some(match validator.validate_with_facets(value, facets) {
             Ok(_) => Ok(()),
             Err(type_err) => Err(errors::from_value_error_default(type_err, None)),
         });
@@ -1184,13 +1458,13 @@ pub(crate) fn try_validate_lexical_only(
     // a `BigInt` / `XmlValue`; defer everything else (including errors) to the
     // full path so diagnostics stay identical to the PSVI-on path.
     let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
-    validate_numeric_lexical(code, &normalized, &facets).map(|()| Ok(()))
+    validate_numeric_lexical(code, &normalized, facets).map(|()| Ok(()))
 }
 
 /// Integer-hierarchy and `xs:decimal` atomic codes eligible for the Phase 3
 /// allocation-free numeric fast path (PERF_LAZY_PSVI). `Float`/`Double` are
 /// excluded (already `Copy`/heap-free, and their NaN/INF facet semantics differ).
-fn is_numeric_fast_eligible(code: XmlTypeCode) -> bool {
+pub(crate) fn is_numeric_fast_eligible(code: XmlTypeCode) -> bool {
     matches!(
         code,
         XmlTypeCode::Decimal
@@ -1210,6 +1484,33 @@ fn is_numeric_fast_eligible(code: XmlTypeCode) -> bool {
     )
 }
 
+/// The integer-lexical gate of [`validate_numeric_lexical`]: the value of a
+/// whitespace-collapsed literal of the integer hierarchy, when `parse::<i128>`
+/// reads it. `parse::<i128>` accepts exactly the XSD integer lexical space
+/// and rejects fractional/garbage input; `None` is either an invalid lexical
+/// or an integer that does not fit `i128`, and both defer to the full
+/// (`BigInt`) path.
+pub(crate) fn integer_lexical_value(normalized: &str) -> Option<i128> {
+    normalized.parse::<i128>().ok()
+}
+
+/// The lexical gates of [`validate_numeric_lexical`] for the built-in type
+/// code `code` (`xs:decimal` or the integer hierarchy) and a
+/// whitespace-collapsed literal: [`integer_lexical_value`] for the integer
+/// hierarchy, and for `xs:decimal` the XSD decimal lexical form
+/// ([`is_valid_xsd_decimal_lexical`](crate::types::validators::is_valid_xsd_decimal_lexical)):
+/// the `rust_decimal` parse that follows it is NOT a lexical check —
+/// `rust_decimal` accepts forms outside the XSD decimal lexical space
+/// (scientific notation as of 1.42) — so those defer to the full path, where
+/// `DecimalValidator` rejects them with the proper diagnostic.
+pub(crate) fn numeric_lexical_gate(code: XmlTypeCode, normalized: &str) -> bool {
+    if code == XmlTypeCode::Decimal {
+        crate::types::validators::is_valid_xsd_decimal_lexical(normalized)
+    } else {
+        integer_lexical_value(normalized).is_some()
+    }
+}
+
 /// Phase 3 numeric fast path: decide whether a whitespace-collapsed
 /// integer-hierarchy or `xs:decimal` lexical is *definitively valid* against
 /// `facets`, without building a `BigInt` or an `XmlValue`.
@@ -1223,25 +1524,12 @@ fn is_numeric_fast_eligible(code: XmlTypeCode) -> bool {
 /// built-in integer validators reject out-of-range values via native parse /
 /// `RangeError` (e.g. `cvc-datatype-valid`), not via the bound facets this fast
 /// check consults. The win is on the common valid path; the error path is cold.
-fn validate_numeric_lexical(
+pub(crate) fn validate_numeric_lexical(
     code: XmlTypeCode,
     normalized: &str,
     facets: &crate::types::facets::FacetSet,
 ) -> Option<()> {
-    // Integer-lexical gate: `parse::<i128>` accepts exactly the XSD integer
-    // lexical space and rejects fractional/garbage input. `Err` is either an
-    // invalid lexical or an integer that does not fit `i128`; both defer to the
-    // full (`BigInt`) path. (`xs:decimal` is gated separately just below.)
-    if code != XmlTypeCode::Decimal && normalized.parse::<i128>().is_err() {
-        return None;
-    }
-    // `xs:decimal` lexical gate: `parse::<Decimal>` below is NOT a lexical
-    // check — `rust_decimal` accepts forms outside the XSD decimal lexical
-    // space (scientific notation as of 1.42). Defer those to the full path,
-    // where `DecimalValidator` rejects them with the proper diagnostic.
-    if code == XmlTypeCode::Decimal
-        && !crate::types::validators::is_valid_xsd_decimal_lexical(normalized)
-    {
+    if !numeric_lexical_gate(code, normalized) {
         return None;
     }
 
@@ -1276,6 +1564,7 @@ fn validate_simple_type_inner(
     type_key: TypeKey,
     schema_set: &SchemaSet,
     resolver: Option<PrefixResolver<'_>>,
+    clock: Option<&SharedClock>,
 ) -> Result<SimpleTypeResult, ValidationError> {
     match type_key {
         TypeKey::Simple(sk) => {
@@ -1290,9 +1579,15 @@ fn validate_simple_type_inner(
                 }
             };
             match st_data.variety {
-                SimpleTypeVariety::Atomic => validate_atomic_type(value, sk, schema_set, resolver),
-                SimpleTypeVariety::List => validate_list_type(value, sk, schema_set, resolver),
-                SimpleTypeVariety::Union => validate_union_type(value, sk, schema_set, resolver),
+                SimpleTypeVariety::Atomic => {
+                    validate_atomic_type(value, sk, schema_set, resolver, clock)
+                }
+                SimpleTypeVariety::List => {
+                    validate_list_type(value, sk, schema_set, resolver, clock)
+                }
+                SimpleTypeVariety::Union => {
+                    validate_union_type(value, sk, schema_set, resolver, clock)
+                }
             }
         }
         TypeKey::Complex(ck) => {
@@ -1333,9 +1628,9 @@ fn validate_simple_type_inner(
             };
             let value = value.as_ref();
             let mut result = if let Some(inline_st) = ct_data.resolved_simple_content_type {
-                validate_simple_type_inner(value, inline_st, schema_set, resolver)?
+                validate_simple_type_inner(value, inline_st, schema_set, resolver, clock)?
             } else if let Some(base_key) = ct_data.resolved_base_type {
-                validate_simple_type_inner(value, base_key, schema_set, resolver)?
+                validate_simple_type_inner(value, base_key, schema_set, resolver, clock)?
             } else {
                 // No base type — treat as anySimpleType (accept any value)
                 SimpleTypeResult {
@@ -1356,13 +1651,20 @@ fn validate_simple_type_inner(
             if let Some(sc) = restriction {
                 if !sc.facets.is_empty() {
                     let lex = result.normalized_value.as_deref().unwrap_or(value);
-                    check_simple_content_facets(lex, &result.typed_value, &sc.facets, schema_set)?;
+                    check_simple_content_facets(
+                        lex,
+                        &result.typed_value,
+                        &sc.facets,
+                        ck,
+                        schema_set,
+                    )?;
                     #[cfg(feature = "xsd11")]
                     evaluate_assertion_facets(
                         &result.typed_value,
                         &sc.facets,
                         AssertionFacetsOwner::SimpleContent(ck),
                         schema_set,
+                        clock,
                     )?;
                 }
             }
@@ -1386,7 +1688,7 @@ fn facet_error(error: crate::error::FacetError) -> ValidationError {
 /// datatype but `string`), and `preserve` without a datatype (Structures
 /// §3.1.4: for `xs:anySimpleType` "the ·normalized value· must be determined
 /// as in the preserve case").
-fn atomic_whitespace(sk: SimpleTypeKey, schema_set: &SchemaSet) -> WhitespaceMode {
+pub(crate) fn atomic_whitespace(sk: SimpleTypeKey, schema_set: &SchemaSet) -> WhitespaceMode {
     schema_set
         .effective_facets(sk)
         .whitespace
@@ -1417,8 +1719,30 @@ pub(crate) fn normalized_literal<'a>(
     type_key: TypeKey,
     schema_set: &SchemaSet,
 ) -> Option<std::borrow::Cow<'a, str>> {
+    normalized_literal_at(
+        literal,
+        type_key,
+        schema_set,
+        Some(schema_set.schema_clock()),
+    )
+}
+
+/// [`normalized_literal`] as part of a validation run: a union's members are
+/// tried with the run's current dateTime, `clock` ([`validate_simple_type_at`]),
+/// so that the member that accepts the literal is the one the run's own
+/// validation found.
+fn normalized_literal_at<'a>(
+    literal: &'a str,
+    type_key: TypeKey,
+    schema_set: &SchemaSet,
+    clock: Option<&SharedClock>,
+) -> Option<std::borrow::Cow<'a, str>> {
     let mut current = type_key;
-    for _ in 0..100 {
+    // To the simple type at the end of the content's chain, however long
+    // (`SchemaSet::past_type_chain`).
+    let mut steps = 0;
+    while !schema_set.past_type_chain(steps) {
+        steps += 1;
         match current {
             TypeKey::Simple(sk) => {
                 let st = schema_set.arenas.simple_types.get(sk)?;
@@ -1432,9 +1756,10 @@ pub(crate) fn normalized_literal<'a>(
                     }
                     SimpleTypeVariety::Union => {
                         st.resolved_member_types.iter().find_map(|&member| {
-                            let result =
-                                validate_simple_type_inner(literal, member, schema_set, None)
-                                    .ok()?;
+                            let result = validate_simple_type_inner(
+                                literal, member, schema_set, None, clock,
+                            )
+                            .ok()?;
                             Some(match result.normalized_value {
                                 Some(normalized) if normalized != literal => {
                                     std::borrow::Cow::Owned(normalized)
@@ -1475,7 +1800,11 @@ pub(crate) fn content_whitespace(
     schema_set: &SchemaSet,
 ) -> Option<WhitespaceMode> {
     let mut current = type_key;
-    for _ in 0..100 {
+    // To the simple type at the end of the content's chain, however long
+    // (`SchemaSet::past_type_chain`).
+    let mut steps = 0;
+    while !schema_set.past_type_chain(steps) {
+        steps += 1;
         match current {
             TypeKey::Simple(sk) => {
                 return match schema_set.arenas.simple_types.get(sk)?.variety {
@@ -1516,18 +1845,76 @@ pub(crate) fn whitespace_changes(text: &str, mode: WhitespaceMode) -> Option<Str
 /// ·normalized value· with respect to the type's whiteSpace (as
 /// [`normalized_literal`] gives it) — when it differs from `text`; `None` when
 /// `text` is already normalized.
+///
+/// Every type but a union normalizes by its whiteSpace alone. A union's
+/// normalization is that of the member type that accepts the value
+/// (Datatypes §4.3.6), found by validating `text` against the members
+/// ([`normalized_literal`]) — a pure function of the text for every union but
+/// one that reads the current dateTime (`ArenasGuard::reads_clock`) and one
+/// with a member type of QName values ([`type_has_qname_values`]: which
+/// member takes a prefixed name depends on the bindings where it is written,
+/// and that second validation has none). For such
+/// a union a second validation could take another member than the validation
+/// run did, so the normalization comes from what the run found: the member
+/// of the run's typed value, `typed` ([`member_whitespace`]), or the run's
+/// own `[schema normalized value]`, `validated`; without either the value is
+/// validated again, with the run's current dateTime, `clock` (`None` outside
+/// a run).
 #[cfg(feature = "xsd11")]
-pub(crate) fn schema_normalized(
+pub(crate) fn validated_normalized(
     text: &str,
     type_key: TypeKey,
     schema_set: &SchemaSet,
+    typed: Option<&XmlValue>,
+    validated: Option<&str>,
+    clock: Option<&SharedClock>,
 ) -> Option<String> {
-    match content_whitespace(type_key, schema_set) {
-        Some(mode) => whitespace_changes(text, mode),
-        None => {
-            let normalized = normalized_literal(text, type_key, schema_set)?;
-            (normalized != text).then(|| normalized.into_owned())
-        }
+    if let Some(mode) = content_whitespace(type_key, schema_set) {
+        return whitespace_changes(text, mode);
+    }
+    if !schema_set.arenas.reads_clock(type_key) && !type_has_qname_values(type_key, schema_set) {
+        let normalized = normalized_literal(text, type_key, schema_set)?;
+        return (normalized != text).then(|| normalized.into_owned());
+    }
+    if let Some(mode) = typed.and_then(|typed| member_whitespace(typed, schema_set)) {
+        return whitespace_changes(text, mode);
+    }
+    let normalized = match validated {
+        Some(validated) => std::borrow::Cow::Borrowed(validated),
+        None => normalized_literal_at(text, type_key, schema_set, clock)?,
+    };
+    (normalized != text).then(|| normalized.into_owned())
+}
+
+/// The whiteSpace a valid value of a union type was normalized with: that of
+/// the ·basic member· that accepted it (Datatypes §4.3.6: "the normalization
+/// behavior of ·union· types is controlled by the value of whiteSpace on that
+/// one of the ·basic members· against which the ·union· is successfully
+/// validated"), read from the typed value its validation gave — the member's
+/// value inside the union value (inside each nested union's), `collapse` for
+/// a list member. `None` when the value does not say (no member type on it).
+pub(crate) fn member_whitespace(
+    typed: &XmlValue,
+    schema_set: &SchemaSet,
+) -> Option<WhitespaceMode> {
+    let mut value = typed;
+    while let XmlValueKind::Union(member) = &value.value {
+        value = member;
+    }
+    match value.value {
+        XmlValueKind::List { .. } => return Some(WhitespaceMode::Collapse),
+        // A member `xs:anySimpleType` validated it: Structures §3.1.4, "If
+        // the simple type definition used in an item's ·validation· is
+        // ·xs:anySimpleType·, then the ·normalized value· must be determined
+        // as in the preserve case".
+        XmlValueKind::UntypedAtomic(_) => return Some(WhitespaceMode::Preserve),
+        _ => {}
+    }
+    let member = value.schema_type?;
+    match schema_set.arenas.simple_types.get(member)?.variety {
+        SimpleTypeVariety::Atomic => Some(atomic_whitespace(member, schema_set)),
+        SimpleTypeVariety::List => Some(WhitespaceMode::Collapse),
+        SimpleTypeVariety::Union => None,
     }
 }
 
@@ -1548,6 +1935,7 @@ fn check_simple_content_facets(
     lex: &str,
     typed: &XmlValue,
     facets: &FacetSet,
+    owner: crate::ids::ComplexTypeKey,
     schema_set: &SchemaSet,
 ) -> Result<(), ValidationError> {
     let base_type = typed
@@ -1567,7 +1955,7 @@ fn check_simple_content_facets(
         XmlValueKind::Union(member) => match base_type {
             Some(st) => check_union_facets(
                 facets,
-                None,
+                UnionFacetsOwner::SimpleContent(owner),
                 lex,
                 member,
                 &st.resolved_member_types,
@@ -1673,7 +2061,8 @@ fn xsd10_year_facets(
     ) {
         return None;
     }
-    let negative = |literal: &str| literal.trim_start().starts_with('-');
+    let negative =
+        |literal: &str| crate::types::facets::trim_xml_whitespace(literal).starts_with('-');
     let bounds = [
         facets.min_inclusive.as_ref().map(|f| f.value.as_str()),
         facets.max_inclusive.as_ref().map(|f| f.value.as_str()),
@@ -1765,10 +2154,17 @@ fn check_xsd10_year_facets(
 }
 
 /// Walk the resolved_base_type chain from `sk` until we find a built-in type code.
-/// Returns `None` if no built-in ancestor is found (cycle guard at depth 100).
-fn resolve_type_code(sk: SimpleTypeKey, schema_set: &SchemaSet) -> Option<XmlTypeCode> {
+///
+/// The chain is read to its end, however long: the step count
+/// (`SchemaSet::past_type_chain`) only keeps a broken arena from looping.
+/// `None` when the chain reaches no built-in type — a base that did not
+/// resolve; never the answer for a type of a compiled schema set, and never
+/// to be read as "any value is valid".
+pub(crate) fn resolve_type_code(sk: SimpleTypeKey, schema_set: &SchemaSet) -> Option<XmlTypeCode> {
     let mut current = sk;
-    for _ in 0..100 {
+    let mut steps = 0;
+    while !schema_set.past_type_chain(steps) {
+        steps += 1;
         if let Some(code) = schema_set.get_type_code(current) {
             return Some(code);
         }
@@ -1794,8 +2190,9 @@ fn validate_atomic_type(
     sk: SimpleTypeKey,
     schema_set: &SchemaSet,
     resolver: Option<PrefixResolver<'_>>,
+    clock: Option<&SharedClock>,
 ) -> Result<SimpleTypeResult, ValidationError> {
-    validate_atomic_type_with(value, sk, schema_set, resolver, true)
+    validate_atomic_type_with(value, sk, schema_set, resolver, true, clock)
 }
 
 /// [`validate_atomic_type`]; `keep_normalized` = `false` leaves the result's
@@ -1806,21 +2203,29 @@ fn validate_atomic_type_with(
     schema_set: &SchemaSet,
     resolver: Option<PrefixResolver<'_>>,
     keep_normalized: bool,
+    clock: Option<&SharedClock>,
 ) -> Result<SimpleTypeResult, ValidationError> {
-    let type_code = resolve_type_code(sk, schema_set);
+    // A chain that reaches no built-in datatype says nothing about the
+    // type's values: no value is valid against it (not "every value").
+    let Some(type_code) = resolve_type_code(sk, schema_set) else {
+        return Err(errors::error(
+            "cvc-datatype-valid",
+            "The simple type is derived from no built-in datatype",
+            None,
+        ));
+    };
 
     // Short-circuit for abstract base types — accept as untyped
-    match type_code {
-        Some(XmlTypeCode::AnySimpleType) | Some(XmlTypeCode::AnyAtomicType) | None => {
-            return Ok(SimpleTypeResult {
-                typed_value: XmlValue::untyped(value),
-                member_type: None,
-                normalized_value: None,
-            });
-        }
-        _ => {}
+    if matches!(
+        type_code,
+        XmlTypeCode::AnySimpleType | XmlTypeCode::AnyAtomicType
+    ) {
+        return Ok(SimpleTypeResult {
+            typed_value: XmlValue::untyped(value),
+            member_type: None,
+            normalized_value: None,
+        });
     }
-    let type_code = type_code.unwrap();
 
     let validator = match VALIDATOR_REGISTRY.get_by_code(type_code) {
         Some(v) => v,
@@ -1854,7 +2259,7 @@ fn validate_atomic_type_with(
     // resolve is validated in the value space.
     if let (Some(resolver), XmlTypeCode::QName | XmlTypeCode::Notation) = (resolver, type_code) {
         if let Some(result) = validate_resolved_qname(
-            value, sk, type_code, validator, &facets, resolver, schema_set,
+            value, sk, type_code, validator, &facets, resolver, schema_set, clock,
         )? {
             return Ok(result);
         }
@@ -1907,6 +2312,7 @@ fn validate_atomic_type_with(
             // float / double lexicals enumerated by XSD 1.1 §3.3.16/17.
             if schema_set.is_xsd10() {
                 check_xsd10_year_zero(&val, value)?;
+                xsd10_end_of_day_into_year_one(&mut val);
                 check_xsd10_plus_inf(&val, value)?;
                 if year_facets.is_some() {
                     check_xsd10_year_facets(&val, &facets, type_code, value)?;
@@ -1914,7 +2320,13 @@ fn validate_atomic_type_with(
             }
             // XSD 1.1: evaluate assertion facets
             #[cfg(feature = "xsd11")]
-            evaluate_assertion_facets(&val, &facets, AssertionFacetsOwner::Simple(sk), schema_set)?;
+            evaluate_assertion_facets(
+                &val,
+                &facets,
+                AssertionFacetsOwner::Simple(sk),
+                schema_set,
+                clock,
+            )?;
             Ok(SimpleTypeResult {
                 typed_value: val,
                 member_type: None,
@@ -1932,6 +2344,7 @@ fn validate_atomic_type_with(
 /// ([`check_qname_facets`]) and the assertions the QName (NOTATION) value.
 /// `Ok(None)` when `resolver` binds the prefix nowhere: the value is then
 /// validated in its lexical form, as without bindings.
+#[allow(clippy::too_many_arguments)]
 fn validate_resolved_qname(
     value: &str,
     sk: SimpleTypeKey,
@@ -1940,6 +2353,7 @@ fn validate_resolved_qname(
     facets: &FacetSet,
     resolver: PrefixResolver<'_>,
     schema_set: &SchemaSet,
+    #[cfg_attr(not(feature = "xsd11"), allow(unused_variables))] clock: Option<&SharedClock>,
 ) -> Result<Option<SimpleTypeResult>, ValidationError> {
     let lexical = validator
         .validate(value)
@@ -1977,6 +2391,7 @@ fn validate_resolved_qname(
         facets,
         AssertionFacetsOwner::Simple(sk),
         schema_set,
+        clock,
     )?;
     Ok(Some(SimpleTypeResult {
         typed_value,
@@ -2017,15 +2432,44 @@ fn check_xsd10_plus_inf(val: &XmlValue, raw: &str) -> Result<(), ValidationError
     }
 }
 
-/// XSD 1.0 §3.2.7.2: reject year 0000 in dateTime / date / gYear / gYearMonth.
+/// XSD 1.0 has no year 0: "'-0001' is the lexical representation of the
+/// year 1 Before Common Era" (§3.2.7), and "'24' is permitted if the minutes
+/// and seconds represented are zero, and the dateTime value so represented
+/// is the first instant of the following day" (§3.2.7.1). The validators
+/// count years as XSD 1.1 does when they move `24:00:00` into the next day,
+/// so `-0001-12-31T24:00:00` reaches the year 0; in the 1.0 numbering the
+/// day after 1 BCE's last is 0001-01-01. (A lexical `0000` is refused
+/// before this: [`check_xsd10_year_zero`].)
+fn xsd10_end_of_day_into_year_one(val: &mut XmlValue) {
+    use crate::types::value::XmlAtomicValue;
+    if let XmlValueKind::Atomic(XmlAtomicValue::DateTime(v)) = &mut val.value {
+        if v.year == 0 {
+            v.year = 1;
+        }
+    }
+}
+
+/// XSD 1.0 §3.2.7.1: "'-'? yyyy is a four-or-more digit optionally
+/// negative-signed numeral that represents the year; … '0000' is prohibited"
+/// — in dateTime, date, gYear and gYearMonth. Read from the lexical form, so
+/// before `24:00:00` moves `0000-12-31T24:00:00` into the next year.
 fn check_xsd10_year_zero(val: &XmlValue, raw: &str) -> Result<(), ValidationError> {
     use crate::types::value::XmlAtomicValue;
-    let year_zero = match &val.value {
-        XmlValueKind::Atomic(XmlAtomicValue::DateTime(v)) => v.year == 0,
-        XmlValueKind::Atomic(XmlAtomicValue::Date(v)) => v.year == 0,
-        XmlValueKind::Atomic(XmlAtomicValue::GYear(v)) => v.year == 0,
-        XmlValueKind::Atomic(XmlAtomicValue::GYearMonth(v)) => v.year == 0,
-        _ => false,
+    let year = match &val.value {
+        XmlValueKind::Atomic(XmlAtomicValue::DateTime(v)) => Some(v.year),
+        XmlValueKind::Atomic(XmlAtomicValue::Date(v)) => Some(v.year),
+        XmlValueKind::Atomic(XmlAtomicValue::GYear(v)) => Some(v.year),
+        XmlValueKind::Atomic(XmlAtomicValue::GYearMonth(v)) => Some(v.year),
+        _ => None,
+    };
+    // The values keep the year as written, except that `24:00:00` on the
+    // last day of a year moves into the next: a written `0000` is the year
+    // 0 or 1 there, so the lexical form is read only for those.
+    let year_zero = matches!(year, Some(0 | 1)) && {
+        let lexical = crate::types::facets::trim_xml_whitespace(raw);
+        let unsigned = lexical.strip_prefix('-').unwrap_or(lexical);
+        let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && unsigned.as_bytes()[..digits].iter().all(|&b| b == b'0')
     };
     if year_zero {
         Err(errors::error(
@@ -2050,6 +2494,7 @@ fn validate_list_type(
     sk: SimpleTypeKey,
     schema_set: &SchemaSet,
     resolver: Option<PrefixResolver<'_>>,
+    clock: Option<&SharedClock>,
 ) -> Result<SimpleTypeResult, ValidationError> {
     let st_data = match schema_set.arenas.simple_types.get(sk) {
         Some(d) => d,
@@ -2092,7 +2537,8 @@ fn validate_list_type(
     // the node will be an instance of one of the member types of the union").
     let mut items = Vec::with_capacity(items_str.len());
     for item_str in &items_str {
-        let result = validate_simple_type_inner(item_str, item_type_key, schema_set, resolver)?;
+        let result =
+            validate_simple_type_inner(item_str, item_type_key, schema_set, resolver, clock)?;
         items.push(list_member(result.typed_value));
     }
     // The declared item type's code; a union's is that of its base type,
@@ -2132,6 +2578,7 @@ fn validate_list_type(
         &facets,
         AssertionFacetsOwner::Simple(sk),
         schema_set,
+        clock,
     )?;
 
     Ok(SimpleTypeResult {
@@ -2179,6 +2626,8 @@ fn check_list_facets(
                 .validate_enum_value_space(
                     |literal| {
                         literal_readings(enumeration, literal, &schema_set.name_table, &|reading| {
+                            // An enumeration's values are schema
+                            // properties: read at the schema set's instant.
                             list_literal_matches(
                                 literal,
                                 items,
@@ -2186,6 +2635,7 @@ fn check_list_facets(
                                 item_type_key,
                                 schema_set,
                                 reading,
+                                Some(schema_set.schema_clock()),
                             )
                         })
                     },
@@ -2209,6 +2659,7 @@ fn list_literal_matches(
     item_type_key: TypeKey,
     schema_set: &SchemaSet,
     resolver: Option<PrefixResolver<'_>>,
+    clock: Option<&SharedClock>,
 ) -> bool {
     let collapsed = normalize_whitespace(literal, WhitespaceMode::Collapse);
     let tokens: Vec<&str> = if collapsed.is_empty() {
@@ -2219,18 +2670,22 @@ fn list_literal_matches(
     tokens.len() == members.len()
         && tokens
             .iter()
-            .zip(members.iter().zip(instance.split_ascii_whitespace()))
+            .zip(
+                members
+                    .iter()
+                    .zip(crate::types::facets::split_xml_whitespace(instance)),
+            )
             .all(|(token, (member, member_lexical))| {
-                validate_simple_type_inner(token, item_type_key, schema_set, resolver).is_ok_and(
-                    |item| {
-                        super::identity::literal_values_equal_or_identical(
+                validate_simple_type_inner(token, item_type_key, schema_set, resolver, clock)
+                    .is_ok_and(|item| {
+                        super::identity::literal_values_equal_or_identical_in(
+                            schema_set.is_xsd10(),
                             &list_member(item.typed_value),
                             token,
                             member,
                             member_lexical,
                         )
-                    },
-                )
+                    })
             })
 }
 
@@ -2251,7 +2706,7 @@ fn list_literal_matches(
 /// before (the caller reports the prefix).
 fn check_union_facets(
     facets: &FacetSet,
-    key: Option<SimpleTypeKey>,
+    owner: UnionFacetsOwner,
     value: &str,
     member: &XmlValue,
     member_types: &[TypeKey],
@@ -2259,11 +2714,19 @@ fn check_union_facets(
 ) -> Result<(), ValidationError> {
     let check_value = member.to_string_value();
     // §cvc-pattern-valid: patterns apply to the LEXICAL form (original value),
-    // not the canonical/parsed form (e.g. "-.5" must match "\-\.\d+" not "-0.5")
+    // not the canonical/parsed form (e.g. "-.5" must match "\-\.\d+" not "-0.5"),
+    // normalized as the ·basic member· that took the value normalizes it
+    // (Datatypes §4.3.6: "the normalization behavior of ·union· types is
+    // controlled by the value of whiteSpace on that one of the ·basic
+    // members· against which the ·union· is successfully validated"): an
+    // `xs:string` member keeps the spaces of " abc".
+    if !facets.patterns.is_empty() {
+        let member_ws = member_whitespace(member, schema_set).unwrap_or(WhitespaceMode::Collapse);
+        facets
+            .validate_patterns_only(&normalize_whitespace(value, member_ws))
+            .map_err(facet_error)?;
+    }
     let lex_value = normalize_whitespace(value, WhitespaceMode::Collapse);
-    facets
-        .validate_patterns_only(&lex_value)
-        .map_err(facet_error)?;
     let Some(enumeration) = &facets.enumeration else {
         return Ok(());
     };
@@ -2280,13 +2743,18 @@ fn check_union_facets(
             )
             .map_err(facet_error);
     }
-    let index = match key.and_then(|sk| schema_set.enumeration_index(sk)) {
-        Some(index) => index,
-        None => std::sync::Arc::new(union_enumeration_index(
-            enumeration,
-            member_types,
-            schema_set,
-        )),
+    // An enumeration's values are schema properties: the index is computed
+    // once per schema set, for a simple type and for a simple content
+    // restriction alike.
+    let build = || union_enumeration_index(enumeration, member_types, schema_set);
+    let index = match owner {
+        UnionFacetsOwner::Simple(sk) => match schema_set.enumeration_index(sk) {
+            Some(index) => index,
+            None => std::sync::Arc::new(build()),
+        },
+        UnionFacetsOwner::SimpleContent(ck) => schema_set
+            .arenas
+            .simple_content_enumeration_index(ck, build),
     };
     let admitted = match &unwrap_unions(member).value {
         XmlValueKind::Atomic(XmlAtomicValue::QName(name)) => {
@@ -2298,7 +2766,13 @@ fn check_union_facets(
             index.admits(&check_value, true, name.namespace_uri, name.local_name)
         }
         _ => index.values().iter().any(|(literal, literal_value)| {
-            union_literal_equals(literal_value, literal, member, &lex_value)
+            union_literal_equals(
+                schema_set.is_xsd10(),
+                literal_value,
+                literal,
+                member,
+                &lex_value,
+            )
         }),
     };
     if admitted {
@@ -2328,9 +2802,17 @@ pub(crate) fn union_enumeration_index(
     }
     let value_of = |literal: &str, resolver: Option<PrefixResolver<'_>>| {
         member_types.iter().find_map(|&member| {
-            validate_simple_type_inner(literal, member, schema_set, resolver)
-                .ok()
-                .map(|result| result.typed_value)
+            // An enumeration's values are schema properties: the literals are
+            // read at the schema set's instant, the index computed once.
+            validate_simple_type_inner(
+                literal,
+                member,
+                schema_set,
+                resolver,
+                Some(schema_set.schema_clock()),
+            )
+            .ok()
+            .map(|result| result.typed_value)
         })
     };
     let mut index = crate::types::facets::EnumerationIndex::default();
@@ -2368,12 +2850,14 @@ pub(crate) fn union_enumeration_index(
 /// by months and seconds, QName / NOTATION values by expanded name — as an
 /// atomic type's own `enumeration` compares them.
 fn union_literal_equals(
+    xsd10: bool,
     literal: &XmlValue,
     literal_lexical: &str,
     value: &XmlValue,
     value_lexical: &str,
 ) -> bool {
-    super::identity::literal_values_equal_or_identical(
+    super::identity::literal_values_equal_or_identical_in(
+        xsd10,
         literal,
         literal_lexical,
         value,
@@ -2420,6 +2904,7 @@ fn validate_union_type(
     sk: SimpleTypeKey,
     schema_set: &SchemaSet,
     resolver: Option<PrefixResolver<'_>>,
+    clock: Option<&SharedClock>,
 ) -> Result<SimpleTypeResult, ValidationError> {
     let st_data = match schema_set.arenas.simple_types.get(sk) {
         Some(d) => d,
@@ -2441,18 +2926,20 @@ fn validate_union_type(
     // member matches.
     let mut unbound: Option<(SimpleTypeResult, TypeKey)> = None;
     for &member_key in &st_data.resolved_member_types {
-        if let Ok(result) = validate_simple_type_inner(value, member_key, schema_set, resolver) {
+        if let Ok(result) =
+            validate_simple_type_inner(value, member_key, schema_set, resolver, clock)
+        {
             if resolver.is_some() && holds_lexical_qname(&result.typed_value) {
                 if unbound.is_none() {
                     unbound = Some((result, member_key));
                 }
                 continue;
             }
-            return union_member_result(value, sk, schema_set, result, member_key);
+            return union_member_result(value, sk, schema_set, result, member_key, clock);
         }
     }
     if let Some((result, member_key)) = unbound {
-        return union_member_result(value, sk, schema_set, result, member_key);
+        return union_member_result(value, sk, schema_set, result, member_key, clock);
     }
 
     // No member matched
@@ -2466,6 +2953,14 @@ fn validate_union_type(
     ))
 }
 
+/// Whose union facets [`check_union_facets`] checks: a union simple type's,
+/// or a complex type's simple content restriction of a union.
+#[derive(Debug, Clone, Copy)]
+enum UnionFacetsOwner {
+    Simple(SimpleTypeKey),
+    SimpleContent(crate::ids::ComplexTypeKey),
+}
+
 /// The union value of `sk` for the value `result` its member type
 /// `member_key` gave: the union-level facets (pattern, enumeration) and
 /// assertions on it, the member's typed value wrapped as the union's.
@@ -2475,6 +2970,7 @@ fn union_member_result(
     schema_set: &SchemaSet,
     result: SimpleTypeResult,
     member_key: TypeKey,
+    #[cfg_attr(not(feature = "xsd11"), allow(unused_variables))] clock: Option<&SharedClock>,
 ) -> Result<SimpleTypeResult, ValidationError> {
     let st_data = schema_set.arenas.simple_types.get(sk);
     let members = st_data
@@ -2484,7 +2980,7 @@ fn union_member_result(
     if !facets.is_empty() {
         check_union_facets(
             &facets,
-            Some(sk),
+            UnionFacetsOwner::Simple(sk),
             value,
             &result.typed_value,
             members,
@@ -2505,6 +3001,7 @@ fn union_member_result(
         &facets,
         AssertionFacetsOwner::Simple(sk),
         schema_set,
+        clock,
     )?;
 
     Ok(SimpleTypeResult {
@@ -2553,12 +3050,17 @@ pub(crate) fn resolve_assertion_default_ns(
 /// Assertion facets on simpleType restrictions receive only the `$value`
 /// variable (the typed value being validated). No context node or DOM
 /// access is needed, so this evaluates inline during streaming validation.
+/// `clock` is the clock of the validation run the value belongs to: its
+/// instant is the assertions' current dateTime (XSD 1.1 Structures §3.13.4.2
+/// clause 6); `None` outside a run, where each assertion reads the system
+/// clock for itself.
 #[cfg(feature = "xsd11")]
 pub(crate) fn evaluate_assertion_facets(
     typed_value: &XmlValue,
     facets: &FacetSet,
     owner: AssertionFacetsOwner,
     schema_set: &SchemaSet,
+    clock: Option<&SharedClock>,
 ) -> Result<(), ValidationError> {
     use crate::xpath::functions::effective_boolean_value;
     use crate::xpath::RoXmlNavigator;
@@ -2606,6 +3108,7 @@ pub(crate) fn evaluate_assertion_facets(
         let outcome = crate::xpath::operators::with_decimal_capacity_marks(|| {
             expr.evaluator(&ctx)
                 .with_warnings(&warnings)
+                .with_run_clock(clock)
                 .run_with::<RoXmlNavigator<'static>, _>(|eval| {
                     eval.set_variable_by_name("value", xpath_value).unwrap();
                 })

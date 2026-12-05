@@ -88,6 +88,44 @@ allowed to overflow the stack: an `xs:pattern` facet is an invalid pattern
 `fn:tokenize` raise `FORX0002`. Real expressions nest a few levels; the
 deepest in the W3C XML Schema test suite nests 15.
 
+In an XSD 1.0 schema, in either build, a character outside the Basic
+Multilingual Plane (beyond U+FFFF) matches neither `\d` nor `\D`, and neither
+`\w` nor `\W`; an unassigned character of the plane matches neither `\w` nor
+`\W`. The four escapes read the Unicode 3.0 categories of the plane, as the
+W3C XSD 1.0 tests expect, while Datatypes 1.0 defines `\D` as `[^\d]` and `\W`
+as `[^\w]`, which hold every character the other leaves out.
+
+### Without the `xsd11` feature
+
+The build without `xsd11` has no checker for the syntax of XSD regular
+expressions: it accepts schemas with a malformed `xs:pattern` that the
+Recommendation refuses (292 schemas of the W3C XML Schema test suite), and
+reads them as the `regex` crate reads their translation. Patterns are
+translated for the `regex` crate: `\i`, `\c`, `\I`, `\C` as XML's name
+characters, `\s`, `\S` as the four XML white-space characters, `.` as every
+character but line feed and carriage return, and the category escapes of an
+XSD 1.0 schema as Unicode 3.0 ranges; `\w`, `\W`, `\d`, `\D` and `\p{…}` of
+an XSD 1.1 schema keep the `regex` crate's own Unicode data. The compiled
+form of a pattern is bounded by the `regex` crate's size limit, and a
+schema whose pattern exceeds it is refused: a counted repetition of a large
+class, such as `\w{1000}`, or `\c{1,5000}` (XML's name characters are some
+hundreds of ranges, so a few thousand repetitions of `\i` or `\c` reach
+it). For conformance-grade patterns (the Recommendation's syntax and
+character classes), build with `xsd11`.
+
+An XSD 1.1 schema set (`SchemaSet::xsd11()`) in the build without `xsd11`
+refuses the schema components that need it (`xs:assert`, `xs:assertion`,
+`xs:alternative`, `xs:explicitTimezone`, `xs:openContent`,
+`xs:defaultOpenContent`, `xs:override`, `xpathDefaultNamespace`, `notNamespace`
+and `notQName` on `xs:any` and `xs:anyAttribute`, and an `xs:all` extension of
+an `xs:all`). One difference is silent there: it does not give an element a
+wildcard takes its ·locally declared type· (Structures 1.1 §3.4.4.1) nor
+check it against a declaration of its name in the content model (§3.4.4.2
+clause 5): with a local `a` of `xs:int` followed by a lax wildcard,
+`<r><a>1</a><a>x</a></r>` is valid there and invalid with `xsd11`. (An
+attribute's locally declared type is applied in both builds.) For XSD 1.1,
+build with `xsd11`.
+
 ## 4. XML input
 
 Every reader of XML text in the crate — the streaming validation driver, the
@@ -139,6 +177,12 @@ the byte position (XML 1.0 §1.2: a fatal error); the checks are always on.
   is never read, a reference to an entity the internal subset declares is
   refused (only `amp`, `lt`, `gt`, `apos` and `quot` are known), and
   attribute defaults and types declared in it are not applied.
+- So the validator knows no unparsed entity: an `xs:ENTITY` or `xs:ENTITIES`
+  value is checked for its lexical form only (an NCName, a list of them), not
+  for naming an unparsed entity the document declares. Structures §3.16.4,
+  String Valid, clause 3 ("Every ·ENTITY value· in V is a ·declared entity
+  name·") is not enforced. The generated tables do not decide such values
+  (`Unknown`).
 
 ### Parse limits
 
@@ -160,11 +204,18 @@ the byte position (XML 1.0 §1.2: a fatal error); the checks are always on.
 
 ### Known gaps
 
-- Line ends inside CDATA sections, comments and processing instructions are
-  passed as written: a carriage return (CR LF, or a lone CR) is not
-  normalized to a line feed, and in an XML 1.1 document NEL and LINE
-  SEPARATOR stay as they are there. Character data and attribute values are
+- Line ends inside comments and processing instructions are passed as
+  written: a carriage return (CR LF, or a lone CR) is not normalized to a
+  line feed, and in an XML 1.1 document NEL and LINE SEPARATOR stay as they
+  are there. Character data, CDATA sections and attribute values are
   normalized.
+- `RoXmlNavigator` walks the tree roxmltree 0.19 parsed, and roxmltree reads
+  every document as XML 1.0: in a document declared `version="1.1"` a NEL or
+  LINE SEPARATOR is not a line end for it but the character itself, in text,
+  in CDATA sections and in attribute values, where the crate's own readers
+  see a line feed (in an attribute value, a space). A
+  host that validates XML 1.1 documents over that navigator gets the
+  verdicts of the XML 1.0 reading of them.
 
 ## 5. Dates, times and durations
 
@@ -202,16 +253,75 @@ documentation has the details.
 - **Casts** of a literal beyond the integer limits raise `FODT0001` (date/time
   types) or `FODT0002` (durations), F&O §17.1.1.
 - **Year numbering**: as XSD 1.0, `-0001` is the year before `0001`; a year
-  `0000`, which the XSD 1.1 lexical space admits, is read as `0001` (F&O
-  §10.1.1: "The results of operations on dates that cross the year 0000 are
-  implementation-defined").
+  `0000`, which the XSD 1.1 lexical space admits (as 1 BCE, Datatypes 1.1
+  §3.3.7.1), is read as `0001` by every XPath comparison and arithmetic
+  operation: in an assertion, `xs:date('0000-01-01') eq
+  xs:date('0001-01-01')` is true and `xs:date('0000-02-29') +
+  xs:dayTimeDuration('P1D')` is `0001-03-02`, while the facets, `fixed`
+  values and identity constraints order and compare these values in the XSD
+  1.1 numbering (F&O §10.1.1: "The results of operations on dates that cross
+  the year 0000 are implementation-defined").
 - **The implicit timezone** comes from the dynamic context
   (`DynamicContext::implicit_timezone`, F&O §10.4). A context without one
-  uses the host's local offset (the process's `TZ`), read once per
-  evaluation together with the instant `fn:current-dateTime` reports. The
-  functions that take no dynamic context (`operators::value_eq`, `eval_binary`,
-  …) read the host's offset when they compare a date/time value;
-  `operators::eval_binary_with_timezone` takes the timezone explicitly.
+  uses UTC (`Z`), whatever the `TZ` of the process; so do the functions that
+  take no dynamic context (`operators::value_eq`, `eval_binary`, …), and so
+  does schema validation, which sets none. A host that wants its local time
+  sets the offset itself (`XPathContext::with_implicit_timezone`);
+  `operators::eval_binary_with_timezone` takes the timezone explicitly. F&O
+  §16.6 and XSD 1.1 Structures §3.13.4.2 clause 7 leave the implicit timezone
+  implementation-defined.
+- **The current dateTime** is `DynamicContext::current_datetime` when the host
+  sets it; otherwise the system clock (`std::time::SystemTime`), read the
+  first time `fn:current-dateTime`, `fn:current-date` or `fn:current-time` is
+  called in a dynamic context and kept for the rest of its evaluation (F&O
+  §16.3, ·stable·), with the clock's fractional seconds, in the implicit
+  timezone. On `wasm32-unknown-unknown`, whose standard library has no clock,
+  these functions raise `XPDY0002` unless the host sets `current_datetime`.
+- **The current dateTime of a validation run** (XSD 1.1) is one instant for
+  the whole run (Structures §3.13.4.2 clause 6): the host's
+  (`ValidationRuntime::set_current_time`), or the system clock read the first
+  time an expression of the run asks for it — a run that evaluates no
+  `fn:current-dateTime` reads no clock. Every assertion, assertion facet and
+  type alternative of the run reports it, and so do the typed values the
+  assertion's data model computes (`$value`, `fn:data`, also of the nodes
+  `fn:id` and `fn:idref` return); its ids, idrefs and union whitespace are
+  those the run found. A typed build holds what its run found as well — ids,
+  defaulted values, the whitespace of a union that reads the current dateTime
+  — whatever the retention flags (`BUILD_PSVI_TYPED_VALUES`) say and whichever
+  entry point drives it (`document::build_typed_document_with`, or a
+  `TypedBuilderHandler` driven with `drive_quick_xml_with`): the driver lends
+  the handler the run's values at each element end
+  (`ValidationEventHandler::wants_typed_values`).
+- **A schema set's own literals** — the values of an `enumeration`, the
+  {value} of a `default` or `fixed` value constraint, the literals the
+  schema-time checks compare — are schema properties, read at one instant of
+  the schema set's own: the system clock, read the first time one of them
+  needs it (an XSD 1.1 assertion of the literal's type that calls
+  `fn:current-dateTime`), then kept. Within one schema set a literal reads the
+  same on every path and in every run, whatever the wall clock; a run compares
+  its instance values, read at its own instant, with them. Only a type that
+  reads the current dateTime can tell the two instants apart — a type one of
+  whose `xs:assertion` facets (its own, a base type's, a list item type's, a
+  union member type's, a simple content's) names `fn:current-dateTime`,
+  `fn:current-date` or `fn:current-time` — and only for such a type are value
+  constraints handled otherwise than they always were: a fixed value is
+  compared by value with the recorded {value} (the literal read with its
+  declaration's bindings), also where the instance is written as the literal
+  is, and an empty element takes the recorded {lexical form}. Two schema sets
+  built at different times can read such a literal differently. A host cannot
+  give a schema set its instant; on `wasm32-unknown-unknown` such a literal
+  raises `XPDY0002` and is not valid.
+- **Outside a run** each evaluation reads the clock for itself, as a
+  standalone XPath evaluation does: a typed value a navigator computes over a
+  typed document after its build or over a host's own bindings,
+  `validation::validate_simple_type`, `fixed_values_equal` and
+  `fixed_matches_typed`. A handler that wraps a `TypedBuilderHandler` and
+  forwards neither `wants_typed_values` nor `after_end_element_values` hides
+  the builder's request from the driver: the builder then gets element ends
+  without the run's values and validates each element's content again, with
+  the system clock, so that for a type that reads the current dateTime the
+  document can hold another member's whitespace or miss an id that the run
+  accepted — the run's verdict is not affected.
 
 ## 6. Nesting
 
@@ -271,3 +381,43 @@ so of the trees it builds. The parser of a third-party tree is its own: roxmltre
 0.19, behind `RoXmlNavigator`, recurses once per element level as it parses
 (about 3,000 levels fit in 2 MiB in an optimized build).
 
+
+## 7. Where the W3C tests and the text read differently
+
+In three places the wording of the Recommendation and the result a test of
+the W3C XML Schema test suite expects point different ways. In each the crate
+gives the result the test expects.
+
+- **XSD 1.0: `xs:anySimpleType` as an item type or a member type.**
+  Structures 1.1 §3.16.6.2 forbids it (clause 2.1: a list's {item type
+  definition} "is not a special type definition"; clause 3.1:
+  "D.{member type definitions} does not contain a special type definition"),
+  and under XSD 1.1 such a schema is refused. Structures 1.0 has no such
+  clause, and the W3C XSD 1.0 test `stE053`
+  (`<xs:union memberTypes="xs:anySimpleType"/>`) expects the schema to be
+  valid. Under XSD 1.0 the schema compiles.
+- **XSD 1.0: an `xsi:type` that names a member of a union with facets.**
+  Structures 1.1 lets a member type stand for a union only under a condition
+  on the union's facets (§3.16.6.3, Type Derivation OK (Simple), clause
+  2.2.4.3: "The {facets} property of B and of any intervening union
+  datatypes is empty"). The constraint of Structures
+  1.0 has no such condition: by its letter, `xsi:type="xs:integer"` is
+  allowed on an element whose type restricts a union of `xs:integer` and
+  `xs:string` with an `enumeration`, and the value then escapes the
+  enumeration. The W3C XSD 1.0 test `stZ073b` expects such a document
+  (`stZ073b.i`) to be invalid. The crate applies the condition under both
+  versions, so the document is invalid.
+- **XSD 1.1: an `xsi:type` that does not override a locally declared type.**
+  For an element that a wildcard takes while its parent's type declares an
+  element of the same name, §3.3.4.6 lists as the governing type definition
+  "An ·instance-specified type definition· which ·overrides· the ·locally
+  declared type·" (clause 6) and then "The ·locally declared type·" (clause
+  7). Read by the letter, an `xsi:type` that names a type not derived from
+  the locally declared one is passed over, and the locally declared type
+  governs. The W3C XSD 1.1 test `wild062` expects such a document
+  (`wild062.n3.xml`: a second `f` with `xsi:type="xs:time"` beside a local
+  `f` of type `xs:string`) to be invalid. The crate reports the element
+  invalid.
+
+The first reading accepts a schema that the text gives no meaning; the other
+two refuse a document that the text, read by the letter, could accept.

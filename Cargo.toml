@@ -1,8 +1,8 @@
 [package]
 name = "xsd-schema"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["semyonc"]
 description = "XML Schema (XSD 1.0/1.1) validator with PSVI and a built-in XPath 2.0 engine"
 license = "MIT OR Apache-2.0"
@@ -10,6 +10,10 @@ repository = "https://github.com/semyonc/xsd-schema"
 readme = "README.md"
 keywords = ["xsd", "xml", "schema", "validation", "xpath"]
 categories = ["parser-implementations", "data-structures"]
+# The tests of generated validation modules build the crate under
+# `tests/codegen-fixture`, which is a package of its own and so is not in
+# this one: without it they could only fail.
+exclude = ["tests/codegen_fixture.rs", "tests/guide_examples.rs"]
 
 [package.metadata.docs.rs]
 # Document every public API: XSD 1.1 and XPath (`xsd11`), composition
@@ -20,7 +24,7 @@ all-features = true
 
 [dependencies]
 # XML parsing
-quick-xml = "0.41"           # Streaming XML parser with byte position tracking
+quick-xml = "0.42"           # Streaming XML parser with byte position tracking
 roxmltree = "0.19"           # Read-only tree for W3C test suite parsing
 
 # Data structures
@@ -34,9 +38,6 @@ thiserror = "1.0"            # Error derive macros
 # Pattern matching and validation
 regex = "1.10"               # Pattern facet validation
 
-# Date/time types (for Phase 2 - type system)
-chrono = "0.4"               # Date/time types
-
 # Precision decimals (for Phase 2 - type system)
 rust_decimal = "1.33"        # xs:decimal precision
 
@@ -49,13 +50,13 @@ hex = "0.4"                  # Hex encoding/decoding
 futures = { version = "0.3", optional = true }
 
 # XPath parser (LALRPOP runtime) - only needed with xsd11
-lalrpop-util = { version = "0.22.2", optional = true }
+lalrpop-util = { version = "0.23.2", optional = true }
 
 # Lazy statics (used by validator registry and xpath function registry)
 once_cell = "1.19"
 
 # Arena allocator for BufferDocument (only with xsd11)
-bumpalo = { version = "3", features = ["collections"], optional = true }
+bumpalo = { version = "3.11.1", features = ["collections"], optional = true }
 
 # Unicode normalization (for fn:normalize-unicode)
 unicode-normalization = { version = "0.1", optional = true }
@@ -63,10 +64,15 @@ unicode-normalization = { version = "0.1", optional = true }
 # XML Schema 1.1 regex engine (native XSD/XPath regex with ICU4X Unicode).
 # The maintained fork of `regexml`, published as `regexml-fork`; renamed back
 # so the code keeps the name `regexml`.
-regexml = { package = "regexml-fork", version = "0.3", optional = true }
+regexml = { package = "regexml-fork", version = "0.4", optional = true }
+
+# Generation-time pattern DFAs for the validation plan (feature `plan-build`,
+# host side only). Already in the build through `regex`; the DFA builder
+# needs the `dfa-build` feature, which `regex` does not enable.
+regex-automata = { version = "0.4", optional = true, default-features = false, features = ["std", "syntax", "unicode", "dfa-build"] }
 
 [build-dependencies]
-lalrpop = { version = "0.22.2", optional = true }
+lalrpop = { version = "0.23.2", optional = true }
 
 [dev-dependencies]
 pretty_assertions = "1.4"    # Better assertion output in tests
@@ -80,6 +86,18 @@ xsd11 = ["dep:lalrpop-util", "dep:lalrpop", "dep:bumpalo", "dep:regexml"]
 compose = ["xsd11"]
 unicode-normalization = ["dep:unicode-normalization"]
 async = ["dep:futures"]
+# Generated validation, in the crate that includes the modules: the
+# interpreter of their tables, `include_validator!`, the `plan` module and the
+# modules' fallback to the dynamic validator (no new dependency).
+plan = []
+# Validation plan builder and emitter: plans from a SchemaSet, as data or as
+# Rust source (implies `plan`); with or without `xsd11`. Support for the
+# generator and this crate's tests, not a public API.
+plan-build = ["plan", "dep:regex-automata"]
+# The generator of validation modules, for a build script
+# (`codegen::Configuration`). It reads a schema as the `xsd11` build does, so
+# it implies it.
+codegen = ["plan-build", "xsd11"]
 
 [lib]
 name = "xsd_schema"
@@ -89,6 +107,17 @@ path = "src/lib.rs"
 name = "conformance"
 path = "tests/conformance/driver.rs"
 harness = false
+
+[[test]]
+name = "plan_differential"
+path = "tests/plan_differential.rs"
+harness = false
+required-features = ["plan-build"]
+
+[[test]]
+name = "codegen_fixture"
+path = "tests/codegen_fixture.rs"
+required-features = ["codegen"]
 
 [[test]]
 name = "xpath_integration"

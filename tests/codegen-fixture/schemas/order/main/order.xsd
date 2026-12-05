@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The fixture's main schema document: it imports one from another
+     directory, one by a remote location the build script maps to a file of
+     the crate, and the XML namespace's (embedded in xsd-schema), and it
+     includes one more. -->
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:o="urn:fixture:order" xmlns:c="urn:fixture:common"
+    xmlns:v="urn:fixture:vendor"
+    targetNamespace="urn:fixture:order" elementFormDefault="qualified">
+  <xs:import namespace="urn:fixture:common" schemaLocation="../common/common.xsd"/>
+  <xs:import namespace="urn:fixture:vendor"
+      schemaLocation="https://example.com/fixture/vendor.xsd"/>
+  <xs:import namespace="http://www.w3.org/XML/1998/namespace"/>
+  <xs:include schemaLocation="parts.xsd"/>
+
+  <xs:element name="order">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="id" type="c:Code"/>
+        <xs:choice>
+          <xs:element name="person" type="c:Name"/>
+          <xs:element name="company" type="c:Name"/>
+        </xs:choice>
+        <xs:element name="line" type="o:Line" maxOccurs="3"/>
+        <xs:element name="note" type="xs:token" minOccurs="0" nillable="true"/>
+        <xs:element name="total" type="o:Amount"/>
+        <xs:element name="issued" type="o:Moment"/>
+        <xs:element name="greeting" type="xs:string" minOccurs="0" default="caf&#xE9; &quot;&#x5C;&quot; &#x202E;&#x10FFFF;"/>
+        <xs:element ref="v:stamp" minOccurs="0"/>
+      </xs:sequence>
+      <xs:attribute name="kind" type="o:Kind" use="required"/>
+      <xs:attribute name="version" type="xs:string" fixed="1.0"/>
+      <xs:attribute name="debt" type="xs:nonPositiveInteger"/>
+      <xs:attribute ref="xml:lang"/>
+    </xs:complexType>
+    <xs:unique name="sku">
+      <xs:selector xpath="./*"/>
+      <xs:field xpath="@sku"/>
+    </xs:unique>
+  </xs:element>
+
+  <xs:simpleType name="Kind">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="plain"/>
+      <xs:enumeration value="a&quot;b\c"/>
+      <xs:enumeration value="&lt;&amp;&gt;"/>
+      <xs:enumeration value="caf&#xE9;"/>
+      <xs:enumeration value="tab&#x9;x"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="Amount">
+    <xs:restriction base="xs:decimal">
+      <xs:minInclusive value="-99999999999999999999999999999999.9999"/>
+      <xs:maxExclusive value="99999999999999999999999999999999.9999"/>
+      <xs:fractionDigits value="4"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="Moment">
+    <xs:restriction base="xs:dateTime">
+      <xs:minInclusive value="2000-01-01T00:00:00.125Z"/>
+      <xs:maxInclusive value="2099-12-31T23:59:59.999999Z"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>

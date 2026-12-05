@@ -3,7 +3,9 @@
 This document is a short introduction to the public API in `xsd-schema`.
 It is intentionally smaller than rustdoc: use it to find the right entry
 points first, then drill into rustdoc for method-level details. Coming from
-0.2.x? [Upgrading to 0.3](UPGRADING_0_3.md) lists what changed.
+0.3.x? [What's New in 0.4](WHATS_NEW.md) is the overview and
+[Upgrading to 0.4](UPGRADING_0_4.md) lists what changed (from 0.2.x:
+[Upgrading to 0.3](UPGRADING_0_3.md)).
 
 ## Feature Sets
 
@@ -17,6 +19,9 @@ The public surface changes mainly through the `xsd11` and `async` features.
 | XSD 1.1 | `features = ["xsd11"]` | Full XSD 1.1 mode: XSD 1.1 processing, XPath 2.0 engine, `regexml`, Unicode normalization, and `BufferDocument` / typed document support. |
 | XSD 1.1 + async | `features = ["xsd11", "async"]` | Full XSD 1.1 surface plus async schema-loading/directive-resolution APIs. |
 | XSD 1.1 + composition | `features = ["compose"]` | Full XSD 1.1 mode plus the `compose` module: the `xpath!` and `form!` macros, iterator pipelines and the composition layer of section 9. `compose` implies `xsd11`. |
+| Generated validation, in the program | `features = ["plan"]` (with `"xsd11"` for an XSD 1.1 schema) | The validation modules a build script wrote: `include_validator!` and the `plan` module (`Verdict`, `Scratch`, `ValidateError`); each module's `check`, `validate` and `with_schema_set`. No new dependency. Section 10. |
+| Generated validation, in the build script | `features = ["codegen"]` on the build dependency | `codegen::Configuration`: compiles a schema when the project is built and writes its module. Implies `xsd11` and `plan-build`, for the build dependency only (with Cargo's feature resolver 2, see the notes). |
+| The plan builder alone | `features = ["plan-build"]` | The generator's builder without the generator, with or without `xsd11`: support for this crate's tests, not a public API in this release. |
 
 Notes:
 
@@ -24,6 +29,13 @@ Notes:
 - `async` does not make the whole pipeline async. It only affects schema loading
   and directive resolution I/O.
 - If you just want the smallest build, use XSD 1.0 without default features.
+- `plan` and `codegen` are set on two lines of `Cargo.toml`, `[dependencies]`
+  and `[build-dependencies]`. With Cargo's feature resolver 2 (the default
+  from edition 2021, or `resolver = "2"`) Cargo builds the build dependency
+  apart, so the `xsd11` that `codegen` brings does not reach the program.
+  With resolver 1 (editions 2015 and 2018 without that setting) the features
+  unify: the program is built with `codegen` and `xsd11` too, links the
+  generator, and its modules fall back to the `xsd11` engine.
 - If you need XSD 1.0 validation with the XPath engine (or full `regexml`-backed
   XSD regex features like character-class subtraction), enable the `xsd11`
   feature and create your schema set with `SchemaSet::new()` (XSD 1.0 mode).
@@ -51,6 +63,7 @@ Notes:
 | XPath evaluation | `xpath::XPathContext`, `xpath::XPathExpr`, `RoXmlNavigator` | — |
 | External schema resolution | `SchemaResolver`, `SchemaLoader`, `LoaderChain`, `SchemaCatalog` | `AsyncSchemaLoader`, `SchemaResolver::load_schema_async` |
 | Traverse compiled schema model | `SchemaSet`, `schema_set.namespaces`, `schema_set.arenas`, `schema::build_dependency_graph` | — |
+| Validate documents of a schema known when the project is built | `codegen::Configuration` in `build.rs`, `include_validator!`, the module's `validate` and `check` (section 10) | — |
 
 ## 1. Schema Loading
 
@@ -512,6 +525,7 @@ hooks are:
 | `skip_attribute(view) -> bool` | Between the two, for every attribute outside the `xsi` namespace: return `true` to have the attribute recorded but not validated **if the element's type does not declare it** (as if a `processContents="skip"` wildcard matched it — see `ValidationRuntime::skip_attribute`); a declared attribute is validated regardless. Default `false`. |
 | `after_end_of_attributes(view)` | After `validate_end_of_attributes`. `view.info` is the EOA `SchemaInfo` (CTA-selected type lives here); under `xsd11`, `view.deferred_attribute_results` carries any CTA-revalidated per-attribute results, in original encounter order. |
 | `after_end_element(end_info, depth)` | After `validate_end_element`, with the depth of the element that just closed (1 = root close). |
+| `wants_typed_values() -> bool` / `after_end_element_values(end_info, values, depth)` | Opt-in, asked once before the first event. When `true`, the element end calls `after_end_element_values` **in place of** `after_end_element`, lending the element's typed value and \[schema normalized value\] as the run found them (`EndElementValues`), and every defaulted attribute in `after_end_of_attributes` has its `typed_value`, whatever `BUILD_PSVI_TYPED_VALUES` says. Default `false`: verdicts only. |
 | `on_text(kind, text)` / `on_comment(text)` / `on_processing_instruction(target, data)` | Body events. `kind` distinguishes whitespace text, character text, and CDATA. |
 | `on_xml_declaration(declaration)` | The document's XML declaration (version, encoding, standalone), before anything else. The readers read UTF-8 whatever `encoding` says; return an error to refuse an encoding you did not decode. |
 | `on_doctype(view)` | A document type declaration in the prolog, once its grammar has been checked (one anywhere else is refused as not well-formed). Return an error to refuse documents that carry one. |
@@ -798,8 +812,8 @@ atomization), the first item of a sequence where a function expects one.
 A date/time value without a time zone is compared, subtracted and adjusted with
 the *implicit timezone* of the dynamic context (F&O §10.4), which also gives
 `fn:implicit-timezone()` and the zone of `fn:current-dateTime()`. Set it on the
-static context; without one the host's local offset applies, read once per
-evaluation:
+static context; without one it is UTC, whatever the `TZ` of the process (a host
+that wants its local time sets the local offset it computes):
 
 ```rust
 # #[cfg(feature = "xsd11")] {
@@ -1103,11 +1117,13 @@ Concretely, `LenientMs` does three things:
 
 1. **Skips** `validate_xml_pattern_syntax` — the XSD 1.0 §F hyphen rule
    gate (rejects forms like `[a-c-1]`).
-2. **Skips** the XSD dialect of the `xsd11` engine — in `Strict` mode a
-   pattern is compiled with regexml's `Regex::xsd(...)`, which rejects
-   XPath-only constructs and reads `^` and `$` as ordinary characters,
-   as XSD Part 2 §F/§G define them; under `LenientMs` it is compiled with
-   regexml's XPath dialect, `Regex::xpath(...)`, where `^` and `$` anchor.
+2. **Reads `^` and `$` as anchors.** In `Strict` mode they are ordinary
+   characters outside a character class, as XSD Part 2 §F/§G define them, in
+   both builds; under `LenientMs` they anchor. With the `xsd11` feature a
+   `Strict` pattern is compiled with regexml's `Regex::xsd(...)`, which also
+   rejects XPath-only constructs, and a `LenientMs` one with regexml's XPath
+   dialect, `Regex::xpath(...)`; without it the translation for Rust `regex`
+   escapes `^` and `$` under `Strict` and keeps them under `LenientMs`.
 3. **Strips** `(?#...)` comments textually before compilation, because
    neither Rust `regex` nor regexml's `xpath()` recognise that .NET
    syntax. Comments inside character classes are left alone.
@@ -1388,6 +1404,49 @@ the error variants and the v1 limits — is in its own guide:
 1.0 test suite is rewritten query by query in `tests/compose_usecase_r.rs`,
 and `examples/xquery_without_xquery.rs` runs three of them end to end.
 
+## 10. Generated Validation
+
+A usual business application works with a fixed set of schemas that is known
+when the project is created: the documents it accepts are defined by schemas
+that are part of the project and change with a release, not while it runs.
+Such a schema can be compiled when the project is built. A build script writes
+a validation module: tables that answer valid documents without a `SchemaSet`,
+and the schema documents themselves, from which the module's `validate`
+compiles the dynamic validator for every other document. So the schema is
+checked by the build, there is no schema file to deploy, and every error
+message is the dynamic validator's.
+
+`build.rs` names the schema and the module (the build dependency has the
+feature `codegen`):
+
+```rust,no_run
+# #[cfg(feature = "codegen")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    xsd_schema::codegen::Configuration::new()
+        .schema("schemas/invoice.xsd")
+        .module("invoice")
+        .process()
+}
+# #[cfg(not(feature = "codegen"))]
+# fn main() {}
+```
+
+and the crate (feature `plan` on the dependency) declares and uses it:
+
+```rust,ignore
+xsd_schema::include_validator!(pub invoice);
+
+fn accept(document: &[u8]) -> Result<(), xsd_schema::plan::ValidateError> {
+    invoice::validate(document)
+}
+```
+
+`invoice::check` is the tables alone (`Verdict::Valid`, or `Unknown`: ask the
+dynamic validator), and `invoice::with_schema_set` lends the module's set.
+[Generated Validation](GENERATED_VALIDATION.md) has the whole set-up, with
+examples, what the tables cover and what they cost; the [Architecture
+Overview](OVERVIEW.md) has where they sit in the crate.
+
 ## Recommended Reading Order
 
 If you are new to the crate, this sequence usually works well:
@@ -1399,3 +1458,6 @@ If you are new to the crate, this sequence usually works well:
    only when you need custom loading or custom analysis.
 5. Add `Composer`, `xpath!` and `form!` if you need to build XML out of query
    results (section 9).
+6. If your schemas are known when the project is built, generate validation
+   modules from them (section 10 and
+   [Generated Validation](GENERATED_VALIDATION.md)).

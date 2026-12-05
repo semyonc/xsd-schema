@@ -212,6 +212,31 @@ pub fn particle_is_explicit_empty(p: &ParticleResult) -> bool {
     }
 }
 
+/// Whether `p` has minOccurs = maxOccurs = 0: an `<element>`, `<group ref>`,
+/// `<all>`, `<choice>`, `<sequence>` or `<any>` that "corresponds to no
+/// component at all" (Structures §3.3.2, §3.7.2, §3.8.2, §3.10.2; XSD 1.0
+/// alike). Nothing in it is a particle or a declaration of the content model,
+/// so the constraints on particles and declarations leave it out.
+pub(crate) fn particle_is_no_component(p: &ParticleResult) -> bool {
+    p.min_occurs == 0 && p.max_occurs == Some(0)
+}
+
+/// The slots `p` holds in its owner's flat list of particle elements
+/// (`resolved_content_particle_elements`, `resolved_particle_elements`;
+/// `allocate_content_particle_elements`): one per element, local or a
+/// reference, counted through inline groups. A group reference numbers its
+/// elements in its own list and a wildcard has none. A walk that leaves out a
+/// particle steps its index over these slots.
+pub(crate) fn particle_element_slots(p: &ParticleResult) -> usize {
+    match &p.term {
+        ParticleTerm::Element(_) => 1,
+        ParticleTerm::Group(group) if group.ref_name.is_none() => {
+            group.particles.iter().map(particle_element_slots).sum()
+        }
+        ParticleTerm::Group(_) | ParticleTerm::Any(_) => 0,
+    }
+}
+
 /// Simple content definition result
 #[derive(Debug, Clone)]
 pub struct SimpleContentDefResult {

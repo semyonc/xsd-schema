@@ -1,0 +1,4 @@
+<event xmlns="urn:fixture:v11" code="abc1">
+  <at>2026-11-28T10:00:00Z</at>
+  <span>P3D</span>
+</event>

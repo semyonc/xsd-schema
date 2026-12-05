@@ -108,8 +108,14 @@ fn build_substitution_group_map_inner(
             }
         }
 
-        let (effective_block, effective_final) =
-            effective_element_constraints(schema_set, head_elem);
+        // §3.3.6.3 clause 2.3 blocks by the head's {disallowed
+        // substitutions} and the types' {prohibited substitutions} only: the
+        // head's {substitution group exclusions} (`final`) are not among
+        // them — e-props-correct.4 applies them to each direct affiliation
+        // (`check_substitution_group_affiliation`), not to a member of a
+        // member.
+        let (effective_block, _) = effective_element_constraints(schema_set, head_elem);
+        let effective_final = DerivationSet::empty();
         if !effective_block.contains_substitution() {
             let head_type = head_elem.resolved_type;
             // Clause 2.3 item (2): fold in the head type's {prohibited
@@ -125,6 +131,13 @@ fn build_substitution_group_map_inner(
                 }
                 if let Some(member) = resolved_element(schema_set, member_key) {
                     if let Some(name) = member.name {
+                        // Clause 2.3 item (3): the intermediate types' too.
+                        let exclude = exclude
+                            | intermediate_prohibited_substitutions(
+                                schema_set,
+                                head_type,
+                                member.resolved_type,
+                            );
                         if (!member.is_abstract || include_abstract)
                             && is_substitutable(
                                 schema_set,
@@ -191,12 +204,14 @@ pub(crate) fn derivation_exclusions(
     effective_block: DerivationSet,
     effective_final: DerivationSet,
 ) -> DerivationSet {
-    // Per §3.3.6.3 / §3.9.6 the exclusion set is built solely from the
-    // head *element's* {substitution group exclusions} (element `final`)
-    // and, for instance-time checks, its `block` attribute.  The head
-    // *type's* {final} is intentionally excluded here: is_type_derived_from
-    // walks the full derivation chain and the type's own finality is a
-    // property of the type hierarchy, not the element declaration.
+    // The blocking keywords of a substitution check, masked to the
+    // derivation methods: for e-props-correct.4 (a direct affiliation), the
+    // head element's {substitution group exclusions} (`final`) alone; for
+    // Substitution Group OK (Transitive) (§3.3.6.3 clause 2.3), the head's
+    // {disallowed substitutions} (`block`) with the types' {prohibited
+    // substitutions}, and no `final` (the callers pass it empty). The head
+    // *type's* {final} is not among them: it is a property of the type
+    // hierarchy, checked where a type is derived.
     (effective_block | effective_final) & derivation_mask()
 }
 
@@ -247,6 +262,49 @@ pub(crate) fn head_type_prohibited_substitutions(
             .unwrap_or_else(DerivationSet::empty),
         _ => DerivationSet::empty(),
     }
+}
+
+/// §3.3.6.3 Substitution Group OK (Transitive) clause 2.3, item (3): "the
+/// {prohibited substitutions} (respectively the empty set) of any
+/// intermediate declared {type definition}s in the ·derivation· of
+/// M.{type definition} from H.{type definition}" — the complex types
+/// strictly between the member's type and the head's on the member's
+/// {base type definition} chain (a simple type contributes the empty set).
+/// When the head's type is not on that chain (it is a union the member's
+/// type reaches through its membership, or the member's type does not
+/// derive from it), the complex types collected up to a simple type or
+/// `xs:anyType` are returned; the derivation check decides the rest.
+pub(crate) fn intermediate_prohibited_substitutions(
+    schema_set: &SchemaSet,
+    head_type: Option<TypeKey>,
+    member_type: Option<TypeKey>,
+) -> DerivationSet {
+    let any_type = TypeKey::Complex(schema_set.any_type_key());
+    let head_type = head_type.unwrap_or(any_type);
+    let Some(TypeKey::Complex(mut current)) = member_type else {
+        return DerivationSet::empty();
+    };
+    let mut blocked = DerivationSet::empty();
+    let mut steps = 0;
+    while !schema_set.past_type_chain(steps) {
+        steps += 1;
+        let Some(ct) = schema_set.arenas.complex_types.get(current) else {
+            break;
+        };
+        match ct.resolved_base_type {
+            Some(base) if base == head_type => return blocked & derivation_mask(),
+            Some(TypeKey::Complex(base)) if base != schema_set.any_type_key() => {
+                if let Some(base_ct) = schema_set.arenas.complex_types.get(base) {
+                    blocked |= base_ct.block;
+                }
+                current = base;
+            }
+            // `xs:anyType` or a simple type: no complex intermediate type
+            // further up.
+            _ => break,
+        }
+    }
+    blocked & derivation_mask()
 }
 
 /// Whether `candidate_key` is a member, directly or transitively, of the
@@ -303,16 +361,24 @@ pub(crate) fn is_element_substitutable_for(
         return false;
     }
 
-    // Check block constraints on the head element
-    let (effective_block, effective_final) = effective_element_constraints(schema_set, head_elem);
+    // Check block constraints on the head element (not its `final`: see
+    // `build_substitution_group_map_inner`).
+    let (effective_block, _) = effective_element_constraints(schema_set, head_elem);
+    let effective_final = DerivationSet::empty();
     if effective_block.contains_substitution() {
         return false;
     }
 
-    // Check type derivation with exclusion mask (clause 2.3 items (1)+(2):
-    // head element block ∪ head type {prohibited substitutions}).
+    // Check type derivation with exclusion mask (clause 2.3 items (1)–(3):
+    // head element block ∪ head type {prohibited substitutions} ∪ those of
+    // the intermediate types).
     let type_block = head_type_prohibited_substitutions(schema_set, head_elem.resolved_type);
-    let exclude = derivation_exclusions(effective_block | type_block, effective_final);
+    let exclude = derivation_exclusions(effective_block | type_block, effective_final)
+        | intermediate_prohibited_substitutions(
+            schema_set,
+            head_elem.resolved_type,
+            candidate_elem.resolved_type,
+        );
     is_substitutable(
         schema_set,
         head_elem.resolved_type,
@@ -543,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn test_substitution_group_element_final_blocks_member() {
+    fn test_substitution_group_element_final_is_left_to_the_affiliation_check() {
         let mut schema_set = SchemaSet::new();
         let head_name = schema_set.name_table.add("head");
         let member_name = schema_set.name_table.add("member");
@@ -567,10 +633,13 @@ mod tests {
             .push(head_key);
 
         let map = build_substitution_group_map(&schema_set);
-        // The member is blocked, so the head's substitutable set collapses to
-        // the trivial self-match — which the builder prunes (an absent entry
-        // means "matches only its own name" to every consumer).
-        assert!(!map.contains_key(&head_key));
+        // The head's {substitution group exclusions} are not part of
+        // Substitution Group OK (Transitive) (§3.3.6.3 clause 2.3): the map
+        // keeps the member. A compiled schema never has this affiliation:
+        // e-props-correct.4 refuses it (`check_substitution_group_affiliation`).
+        assert!(map
+            .get(&head_key)
+            .is_some_and(|names| names.contains(&(member_name, None))));
     }
 
     // Per §3.3.4 the {substitution group exclusions} are derived solely from the
@@ -684,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn test_substitution_group_final_default_blocks_member() {
+    fn test_substitution_group_final_default_is_left_to_the_affiliation_check() {
         // Assembly would apply finalDefault to elements without an explicit final.
         // This test simulates that: head.final_derivation = RESTRICTION (inherited from finalDefault).
         let mut schema_set = SchemaSet::new();
@@ -710,9 +779,12 @@ mod tests {
             .push(head_key);
 
         let map = build_substitution_group_map(&schema_set);
-        // The member is blocked, so the head's substitutable set collapses to
-        // the trivial self-match — which the builder prunes (an absent entry
-        // means "matches only its own name" to every consumer).
-        assert!(!map.contains_key(&head_key));
+        // The head's {substitution group exclusions} are not part of
+        // Substitution Group OK (Transitive) (§3.3.6.3 clause 2.3): the map
+        // keeps the member. A compiled schema never has this affiliation:
+        // e-props-correct.4 refuses it (`check_substitution_group_affiliation`).
+        assert!(map
+            .get(&head_key)
+            .is_some_and(|names| names.contains(&(member_name, None))));
     }
 }

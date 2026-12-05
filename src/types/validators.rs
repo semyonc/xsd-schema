@@ -497,7 +497,7 @@ impl TypeValidator for NmTokenValidator {
 
     fn validate(&self, value: &str) -> ValidationResult<XmlValue> {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
-        if normalized.is_empty() || !normalized.chars().all(is_name_char) {
+        if !is_valid_nmtoken(&normalized) {
             return Err(ValidationError::InvalidLexical {
                 value: value.to_string(),
                 type_name: "NMTOKEN",
@@ -795,14 +795,16 @@ impl TypeValidator for BooleanValidator {
         facets.validate_patterns_only(value)?;
         // §cvc-enumeration-valid: compare in value space ("1" == "true" == true)
         if let XmlValueKind::Atomic(XmlAtomicValue::Boolean(b)) = result.value {
-            facets.validate_enum_value_space(
-                |s| match normalize_whitespace(s, WhitespaceMode::Collapse).as_ref() {
-                    "true" | "1" => b,
-                    "false" | "0" => !b,
-                    _ => false,
-                },
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    |s| match normalize_whitespace(s, WhitespaceMode::Collapse).as_ref() {
+                        "true" | "1" => b,
+                        "false" | "0" => !b,
+                        _ => false,
+                    },
+                    value,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -852,6 +854,41 @@ pub fn is_valid_xsd_decimal_lexical(s: &str) -> bool {
         return false;
     }
     i == bytes.len()
+}
+
+/// Validate strict XSD lexical form for `xs:integer` and the types derived
+/// from it.
+///
+/// Datatypes 1.1 §3.4.13.1: "integer has a lexical representation consisting
+/// of a finite-length sequence of one or more decimal digits (#x30-#x39) with
+/// an optional leading sign" (`noDecimalPtNumeral`, production \[47\]).
+/// `num_bigint`'s `FromStr` also accepts `_` between and after the digits
+/// (`1_000`), so a value is checked here before that parser sees it.
+pub(crate) fn is_valid_xsd_integer_lexical(s: &str) -> bool {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The `BigInt` of an `xs:integer`-family literal (`normalized` after white
+/// space collapse), rejecting what [`is_valid_xsd_integer_lexical`] rejects.
+fn parse_xsd_integer(
+    raw: &str,
+    normalized: &str,
+    type_name: &'static str,
+) -> ValidationResult<BigInt> {
+    let invalid = |message: String| ValidationError::InvalidLexical {
+        value: raw.to_string(),
+        type_name,
+        message,
+    };
+    if !is_valid_xsd_integer_lexical(normalized) {
+        return Err(invalid(format!(
+            "Invalid xs:{type_name} lexical form: '{normalized}'"
+        )));
+    }
+    normalized
+        .parse::<BigInt>()
+        .map_err(|e| invalid(e.to_string()))
 }
 
 /// The typed value of an `xs:decimal` lexical form (`raw` before, `normalized`
@@ -951,14 +988,7 @@ impl TypeValidator for IntegerValidator {
 
     fn validate(&self, value: &str) -> ValidationResult<XmlValue> {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
-        normalized
-            .parse::<BigInt>()
-            .map(XmlValue::integer)
-            .map_err(|e| ValidationError::InvalidLexical {
-                value: value.to_string(),
-                type_name: "integer",
-                message: e.to_string(),
-            })
+        parse_xsd_integer(value, &normalized, "integer").map(XmlValue::integer)
     }
 
     fn validate_with_facets(&self, value: &str, facets: &FacetSet) -> ValidationResult<XmlValue> {
@@ -1313,10 +1343,12 @@ impl TypeValidator for DurationValidator {
                 parse_duration(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
             // §cvc-enumeration-valid: compare in value space, not lexically
-            facets.validate_enum_value_space(
-                enum_matches_literal!(dur, value, parse_duration),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(dur, value, parse_duration),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -1369,10 +1401,12 @@ impl TypeValidator for DateTimeValidator {
             validate_bounds(dt, facets, "dateTime", value, |s| {
                 parse_datetime(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_literal!(dt, value, parse_datetime),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(dt, value, parse_datetime),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -1426,10 +1460,12 @@ impl TypeValidator for DateValidator {
             validate_bounds(d, facets, "date", value, |s| {
                 parse_date(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(d, parse_date, |a, b| date_value_eq(a, &b)),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(d, parse_date, |a, b| date_value_eq(a, &b)),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -1483,7 +1519,12 @@ impl TypeValidator for TimeValidator {
             validate_bounds(t, facets, "time", value, |s| {
                 parse_time(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(enum_matches_literal!(t, value, parse_time), value)?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(t, value, parse_time),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -1542,10 +1583,12 @@ impl TypeValidator for GYearMonthValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gyearmonth, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gyearmonth, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1603,10 +1646,12 @@ impl TypeValidator for GYearValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gyear, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gyear, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1664,10 +1709,12 @@ impl TypeValidator for GMonthDayValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gmonthday, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gmonthday, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1725,10 +1772,12 @@ impl TypeValidator for GDayValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gday, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gday, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1786,10 +1835,12 @@ impl TypeValidator for GMonthValidator {
             // the normalized value, not the canonical representation.
             facets
                 .validate_patterns_only(&normalize_whitespace(value, WhitespaceMode::Collapse))?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(v, parse_gmonth, |a, b| g_value_eq(a, &b)),
-                &canonical,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(v, parse_gmonth, |a, b| g_value_eq(a, &b)),
+                    &canonical,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1853,13 +1904,15 @@ impl TypeValidator for HexBinaryValidator {
             facets.validate_patterns_only(&normalized)?;
             // §cvc-enumeration-valid: a value is a sequence of octets
             // (Datatypes §3.3.15.1), so `0A` is the value of `0a`.
-            facets.validate_enum_value_space(
-                |s| {
-                    hex::decode(normalize_whitespace(s, WhitespaceMode::Collapse).as_bytes())
-                        .is_ok_and(|octets| &octets == bytes)
-                },
-                &normalized,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    |s| {
+                        hex::decode(normalize_whitespace(s, WhitespaceMode::Collapse).as_bytes())
+                            .is_ok_and(|octets| &octets == bytes)
+                    },
+                    &normalized,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1891,9 +1944,32 @@ impl TypeValidator for Base64BinaryValidator {
 
     fn validate(&self, value: &str) -> ValidationResult<XmlValue> {
         use base64::Engine;
-        let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
-        base64::engine::general_purpose::STANDARD
-            .decode(normalized.as_bytes())
+        // Datatypes §3.3.16.2: "the 65 characters of the Base64 Alphabet …
+        // together with the space character (#x20)" — after each character
+        // but the last, [33] `B64 ::= B64char #x20?` (also [35], [37], and
+        // between the two `=` of [32]). whiteSpace is `collapse`, so a
+        // literal wrapped in lines arrives here with single spaces: "Any
+        // string compatible with either RFC can occur in an element or
+        // attribute validated by this type". The spaces carry no data; the
+        // rest is the Base64 encoding the decoder checks (a multiple of four
+        // characters, `=` only at the end, [36] and [38] for the last
+        // character before it).
+        //
+        // Collapsing leaves one space where the literal had white space and
+        // none around it, and the grammar takes a space after any character
+        // but the last: so the literal is in the lexical space exactly when
+        // its characters other than XML white space are that encoding. A
+        // literal without white space is decoded where it stands; any other
+        // is decoded once, without it.
+        let xml_space = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+        let engine = &base64::engine::general_purpose::STANDARD;
+        let decoded = if value.as_bytes().iter().any(xml_space) {
+            let packed: Vec<u8> = value.bytes().filter(|byte| !xml_space(byte)).collect();
+            engine.decode(packed)
+        } else {
+            engine.decode(value.as_bytes())
+        };
+        decoded
             .map(|bytes| {
                 XmlValue::new(
                     XmlTypeCode::Base64Binary,
@@ -1915,15 +1991,17 @@ impl TypeValidator for Base64BinaryValidator {
             facets.validate_patterns_only(&normalized)?;
             // §cvc-enumeration-valid: a value is a sequence of octets
             // (Datatypes §3.3.16.1), compared as such.
-            facets.validate_enum_value_space(
-                |s| {
-                    self.validate(s).is_ok_and(|literal| {
-                        matches!(&literal.value,
-                            XmlValueKind::Atomic(XmlAtomicValue::Base64Binary(octets)) if octets == bytes)
-                    })
-                },
-                &normalized,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    |s| {
+                        self.validate(s).is_ok_and(|literal| {
+                            matches!(&literal.value,
+                                XmlValueKind::Atomic(XmlAtomicValue::Base64Binary(octets)) if octets == bytes)
+                        })
+                    },
+                    &normalized,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -2346,7 +2424,17 @@ fn parse_datetime(s: &str) -> ValidationResult<DateTimeValue> {
                 message: "24:00:00 requires minute=0 and second=0".to_string(),
             });
         }
-        let (y, m, d) = add_one_day(date.0, date.1, date.2);
+        // The day after December 31 of the largest year held is beyond the
+        // years this implementation holds, as a larger year is.
+        let (y, m, d) =
+            add_one_day(date.0, date.1, date.2).ok_or_else(|| ValidationError::InvalidLexical {
+                value: s.to_string(),
+                type_name: "dateTime",
+                message: format!(
+                    "the day after {}-12-31 is beyond the years this implementation holds",
+                    i32::MAX
+                ),
+            })?;
         (y, m, d, 0u8)
     } else {
         (date.0, date.1, date.2, time.0)
@@ -2363,17 +2451,19 @@ fn parse_datetime(s: &str) -> ValidationResult<DateTimeValue> {
     })
 }
 
-/// Increment a date by one day, handling month/year boundaries.
-fn add_one_day(year: i32, month: u8, day: u8) -> (i32, u8, u8) {
+/// The day after a date, across month and year boundaries; `None` when that
+/// day's year is beyond the `i32` years the value structs hold (the day after
+/// `2147483647-12-31`), never a wrapped year.
+fn add_one_day(year: i32, month: u8, day: u8) -> Option<(i32, u8, u8)> {
     let dim = days_in_month(year, month);
-    if (day as u32) < dim {
-        (year, month, day + 1)
+    if u32::from(day) < dim {
+        Some((year, month, day + 1))
     } else if month < 12 {
-        (year, month + 1, 1)
+        Some((year, month + 1, 1))
     } else {
         // Year 0 is excluded in XSD 1.0 but valid in XSD 1.1; either way,
         // the next day after 12/31 of year Y is 1/1 of year Y+1.
-        (year + 1, 1, 1)
+        Some((year.checked_add(1)?, 1, 1))
     }
 }
 
@@ -2628,6 +2718,20 @@ fn parse_time_part(s: &str, type_name: &'static str) -> ValidationResult<(u8, u8
             value: s.to_string(),
             type_name,
             message: "Time out of range".to_string(),
+        });
+    }
+    // Datatypes 1.1 §D.2.2 [62]: "endOfDayFrag ::= '24:00:00' ('.' '0'+)?".
+    // Decided on the seconds as written: `second` may have lost fraction
+    // digits beyond what a `Decimal` holds (`parse_seconds`), so
+    // `24:00:00.000…01` can read as zero seconds.
+    if hour == 24
+        && (minute != 0
+            || !(sec_int == "00" && sec_frac.is_none_or(|f| f.bytes().all(|b| b == b'0'))))
+    {
+        return Err(ValidationError::InvalidLexical {
+            value: s.to_string(),
+            type_name,
+            message: "24:00:00 requires minute=0 and second=0".to_string(),
         });
     }
 
@@ -2995,7 +3099,7 @@ fn is_name_start_char(c: char) -> bool {
 }
 
 /// Check if a character is a valid XML name character
-fn is_name_char(c: char) -> bool {
+pub(crate) fn is_name_char(c: char) -> bool {
     is_name_start_char(c)
         || matches!(c,
             '-' | '.' | '0'..='9' | '\u{B7}' |
@@ -3014,7 +3118,7 @@ fn is_ncname_char(c: char) -> bool {
 }
 
 /// Validate an XML Name
-fn is_valid_name(s: &str) -> bool {
+pub(crate) fn is_valid_name(s: &str) -> bool {
     let mut chars = s.chars();
     match chars.next() {
         Some(c) if is_name_start_char(c) => chars.all(is_name_char),
@@ -3023,7 +3127,7 @@ fn is_valid_name(s: &str) -> bool {
 }
 
 /// Validate an NCName (Name without colons)
-fn is_valid_ncname(s: &str) -> bool {
+pub(crate) fn is_valid_ncname(s: &str) -> bool {
     let mut chars = s.chars();
     match chars.next() {
         Some(c) if is_ncname_start_char(c) => chars.all(is_ncname_char),
@@ -3031,27 +3135,27 @@ fn is_valid_ncname(s: &str) -> bool {
     }
 }
 
+/// Validate an NMTOKEN: one or more name characters (the lexical check of
+/// [`NmTokenValidator`], on the whitespace-collapsed value).
+pub(crate) fn is_valid_nmtoken(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(is_name_char)
+}
+
 /// Validate a language tag (RFC 3066 / BCP 47 simplified)
 pub fn is_valid_language(s: &str) -> bool {
     if s.is_empty() {
         return false;
     }
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.is_empty() {
-        return false;
-    }
+    let mut parts = s.split('-');
     // First subtag: 1-8 letters
-    let first = parts[0];
+    let first = parts.next().unwrap_or_default();
     if first.is_empty() || first.len() > 8 || !first.chars().all(|c| c.is_ascii_alphabetic()) {
         return false;
     }
     // Subsequent subtags: 1-8 alphanumeric characters
-    for part in parts.iter().skip(1) {
-        if part.is_empty() || part.len() > 8 || !part.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return false;
-        }
-    }
-    true
+    parts.all(|part| {
+        !part.is_empty() && part.len() <= 8 && part.chars().all(|c| c.is_ascii_alphanumeric())
+    })
 }
 
 // ============================================================================
@@ -3301,13 +3405,7 @@ impl TypeValidator for NonNegativeIntegerValidator {
 
     fn validate(&self, value: &str) -> ValidationResult<XmlValue> {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
-        let bigint = normalized
-            .parse::<BigInt>()
-            .map_err(|e| ValidationError::InvalidLexical {
-                value: value.to_string(),
-                type_name: "nonNegativeInteger",
-                message: e.to_string(),
-            })?;
+        let bigint = parse_xsd_integer(value, &normalized, "nonNegativeInteger")?;
         if bigint < BigInt::from(0) {
             return Err(ValidationError::RangeError {
                 value: value.to_string(),
@@ -3361,13 +3459,7 @@ impl TypeValidator for PositiveIntegerValidator {
 
     fn validate(&self, value: &str) -> ValidationResult<XmlValue> {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
-        let bigint = normalized
-            .parse::<BigInt>()
-            .map_err(|e| ValidationError::InvalidLexical {
-                value: value.to_string(),
-                type_name: "positiveInteger",
-                message: e.to_string(),
-            })?;
+        let bigint = parse_xsd_integer(value, &normalized, "positiveInteger")?;
         if bigint <= BigInt::from(0) {
             return Err(ValidationError::RangeError {
                 value: value.to_string(),
@@ -3421,13 +3513,7 @@ impl TypeValidator for NonPositiveIntegerValidator {
 
     fn validate(&self, value: &str) -> ValidationResult<XmlValue> {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
-        let bigint = normalized
-            .parse::<BigInt>()
-            .map_err(|e| ValidationError::InvalidLexical {
-                value: value.to_string(),
-                type_name: "nonPositiveInteger",
-                message: e.to_string(),
-            })?;
+        let bigint = parse_xsd_integer(value, &normalized, "nonPositiveInteger")?;
         if bigint > BigInt::from(0) {
             return Err(ValidationError::RangeError {
                 value: value.to_string(),
@@ -3481,13 +3567,7 @@ impl TypeValidator for NegativeIntegerValidator {
 
     fn validate(&self, value: &str) -> ValidationResult<XmlValue> {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
-        let bigint = normalized
-            .parse::<BigInt>()
-            .map_err(|e| ValidationError::InvalidLexical {
-                value: value.to_string(),
-                type_name: "negativeInteger",
-                message: e.to_string(),
-            })?;
+        let bigint = parse_xsd_integer(value, &normalized, "negativeInteger")?;
         if bigint >= BigInt::from(0) {
             return Err(ValidationError::RangeError {
                 value: value.to_string(),
@@ -3948,7 +4028,9 @@ impl TypeValidator for NmTokensValidator {
         }
 
         let mut items = Vec::new();
-        for token in normalized.split_whitespace() {
+        // Collapsed: the items are separated by single spaces (U+1680 is a
+        // name character, U+00A0 is no separator).
+        for token in normalized.split(' ') {
             if !token.chars().all(is_name_char) {
                 return Err(ValidationError::InvalidLexical {
                     value: value.to_string(),
@@ -4015,7 +4097,9 @@ impl TypeValidator for IdRefsValidator {
         }
 
         let mut items = Vec::new();
-        for token in normalized.split_whitespace() {
+        // Collapsed: the items are separated by single spaces (U+1680 is a
+        // name character, U+00A0 is no separator).
+        for token in normalized.split(' ') {
             if !is_valid_ncname(token) {
                 return Err(ValidationError::InvalidLexical {
                     value: value.to_string(),
@@ -4082,7 +4166,9 @@ impl TypeValidator for EntitiesValidator {
         }
 
         let mut items = Vec::new();
-        for token in normalized.split_whitespace() {
+        // Collapsed: the items are separated by single spaces (U+1680 is a
+        // name character, U+00A0 is no separator).
+        for token in normalized.split(' ') {
             if !is_valid_ncname(token) {
                 return Err(ValidationError::InvalidLexical {
                     value: value.to_string(),
@@ -4158,12 +4244,14 @@ impl TypeValidator for YearMonthDurationValidator {
             validate_bounds(dur, facets, "yearMonthDuration", value, |s| {
                 parse_year_month_duration(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_value_space!(dur, parse_year_month_duration, |a, b| {
-                    year_month_duration_value_eq(a, &b)
-                }),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_value_space!(dur, parse_year_month_duration, |a, b| {
+                        year_month_duration_value_eq(a, &b)
+                    }),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -4215,10 +4303,12 @@ impl TypeValidator for DayTimeDurationValidator {
             validate_bounds(dur, facets, "dayTimeDuration", value, |s| {
                 parse_day_time_duration(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_literal!(dur, value, parse_day_time_duration),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(dur, value, parse_day_time_duration),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -4324,10 +4414,12 @@ impl TypeValidator for DateTimeStampValidator {
             validate_bounds(dt, facets, "dateTimeStamp", value, |s| {
                 parse_datetime(&normalize_whitespace(s, WhitespaceMode::Collapse)).ok()
             })?;
-            facets.validate_enum_value_space(
-                enum_matches_literal!(dt, value, parse_datetime),
-                value,
-            )?;
+            if !facets.enumeration_holds_lexically(value) {
+                facets.validate_enum_value_space(
+                    enum_matches_literal!(dt, value, parse_datetime),
+                    value,
+                )?;
+            }
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
@@ -4504,6 +4596,72 @@ mod tests {
         }
     }
 
+    /// Datatypes §4.3.6: the items of `NMTOKENS`, `IDREFS` and `ENTITIES` are
+    /// separated by XML white space only. U+00A0 is no separator (and no name
+    /// character); U+1680 is a name character.
+    #[test]
+    fn the_built_in_lists_split_on_xml_white_space_only() {
+        let items = |code: XmlTypeCode, value: &str| match VALIDATOR_REGISTRY
+            .validate(code, value)
+            .map(|v| v.value)
+        {
+            Ok(XmlValueKind::List { items, .. }) => Ok(items.len()),
+            Ok(other) => panic!("{value:?}: {other:?}"),
+            Err(e) => Err(e.to_string()),
+        };
+        for code in [
+            XmlTypeCode::NmTokens,
+            XmlTypeCode::IdRefs,
+            XmlTypeCode::Entities,
+        ] {
+            assert!(items(code, "a\u{a0}b").is_err(), "{code:?}");
+            assert!(items(code, "a b\u{3000}").is_err(), "{code:?}");
+            assert_eq!(items(code, "a\u{1680}b"), Ok(1), "{code:?}");
+            assert_eq!(items(code, " a\tb\r\nc "), Ok(3), "{code:?}");
+        }
+        assert_eq!(items(XmlTypeCode::NmTokens, "\u{1680}"), Ok(1));
+    }
+
+    /// Datatypes 1.1 §3.3.7.2: `24:00:00` is the first instant of the next
+    /// day. The day after `2147483647-12-31` is past the `i32` years held: it
+    /// is refused as a larger year is, never wrapped to `-2147483648` (a
+    /// wrong value in a release build, an overflow in a debug build).
+    #[test]
+    fn the_end_of_the_largest_year_held_is_not_wrapped() {
+        for lexical in [
+            "2147483647-12-31T24:00:00",
+            "2147483647-12-31T24:00:00Z",
+            "2147483647-12-31T24:00:00.000-14:00",
+            "2147483647-12-31T24:00:00+14:00",
+        ] {
+            let error = DateTimeValidator.validate(lexical).expect_err(lexical);
+            assert!(error.to_string().contains("beyond the years"), "{error}");
+            assert!(DateTimeValidator
+                .validate_with_facets(lexical, &FacetSet::default())
+                .is_err());
+        }
+        assert!(DateTimeStampValidator
+            .validate("2147483647-12-31T24:00:00Z")
+            .is_err());
+        // The days before it, and the other ends of the range, keep their
+        // values.
+        for (lexical, (year, month, day)) in [
+            ("2147483647-12-30T24:00:00", (2147483647, 12, 31)),
+            ("2147483647-11-30T24:00:00", (2147483647, 12, 1)),
+            ("2147483646-12-31T24:00:00", (2147483647, 1, 1)),
+            ("-2147483648-12-31T24:00:00", (-2147483647, 1, 1)),
+            ("-2147483648-01-01T00:00:00+14:00", (-2147483648, 1, 1)),
+            ("2147483647-12-31T23:59:59-14:00", (2147483647, 12, 31)),
+        ] {
+            match DateTimeValidator.validate(lexical).expect(lexical).value {
+                XmlValueKind::Atomic(XmlAtomicValue::DateTime(v)) => {
+                    assert_eq!((v.year, v.month, v.day), (year, month, day), "{lexical}")
+                }
+                other => panic!("{lexical}: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn test_negative_year_rejects_trailing_segments() {
         // A negative year must not let an unaccepted timezone (or anything
@@ -4595,6 +4753,93 @@ mod tests {
         let v = Base64BinaryValidator;
         let result = v.validate("SGVsbG8=").unwrap();
         assert_eq!(result.type_code, XmlTypeCode::Base64Binary);
+    }
+
+    /// Datatypes §3.3.16.2: a space may follow each character but the last
+    /// (\[33\] `B64 ::= B64char #x20?`, \[35\], \[37\], and between the
+    /// two `=` of \[32\]), and whiteSpace is `collapse` — so Base64 wrapped
+    /// in lines, as RFC 2045 writes it, is a lexical representation.
+    #[test]
+    fn base64_binary_takes_the_spaces_of_the_grammar() {
+        let octets = |input: &str| match Base64BinaryValidator.validate(input) {
+            Ok(XmlValue {
+                value: XmlValueKind::Atomic(XmlAtomicValue::Base64Binary(octets)),
+                ..
+            }) => Some(octets),
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => None,
+        };
+        let abc = Some(b"abcdefghijklmnop".to_vec());
+        for input in [
+            "YWJjZGVmZ2hpamtsbW5vcA==",
+            "  YWJjZGVmZ2hpamtsbW5vcA==\n",
+            "YWJjZGVmZ2hp\namtsbW5vcA==",
+            "YWJjZGVmZ2hp\r\n      amtsbW5vcA==",
+            "Y W J j Z G V m Z 2 h p a m t s b W 5 v c A = =",
+            "YWJjZGVmZ2hpamtsbW5vcA= =",
+            "YWJjZGVmZ2hpamtsbW5vcA ==",
+        ] {
+            assert_eq!(octets(input), abc, "{input:?}");
+        }
+        assert_eq!(octets("YW Jj"), Some(b"abc".to_vec()));
+        assert_eq!(octets("YWI ="), Some(b"ab".to_vec()));
+        assert_eq!(octets(""), Some(Vec::new()));
+        assert_eq!(octets(" \n "), Some(Vec::new()));
+        for input in [
+            // Not a multiple of four characters; `=` before the end.
+            "YW J",
+            "YQ==YQ==",
+            "YQ== YQ==",
+            "=",
+            // \[36\] and \[38\]: the last character before the padding.
+            "YWJ=",
+            "YR==",
+            "Y R = =",
+            // No other character, and no other white space after collapsing.
+            "YW*j",
+            "YW\u{a0}Jj",
+            "YW-j",
+        ] {
+            assert_eq!(octets(input), None, "{input:?}");
+        }
+    }
+
+    /// The validator accepts exactly the literals the regular expression of
+    /// Datatypes §3.3.16.2 matches ("The Base64Binary production is
+    /// equivalent to the following regular expression"), after whiteSpace
+    /// `collapse`.
+    #[test]
+    fn base64_binary_is_the_regular_expression_of_the_specification() {
+        let grammar = regex::Regex::new(concat!(
+            "^((([A-Za-z0-9+/] ?){4})*(([A-Za-z0-9+/] ?){3}[A-Za-z0-9+/]",
+            "|([A-Za-z0-9+/] ?){2}[AEIMQUYcgkosw048] ?=",
+            "|[A-Za-z0-9+/] ?[AQgw] ?= ?=))?$"
+        ))
+        .unwrap();
+        let alphabet = [
+            "A", "Q", "g", "w", "B", "c", "+", "/", "=", " ", " ", "\n", "z", "9", "*",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut accepted, mut spaced) = (0, 0);
+        for _ in 0..400_000 {
+            let length = next() % 14;
+            let literal: String = (0..length)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            let collapsed = normalize_whitespace(&literal, WhitespaceMode::Collapse);
+            let expected = grammar.is_match(&collapsed);
+            let found = Base64BinaryValidator.validate(&literal).is_ok();
+            assert_eq!(found, expected, "{literal:?}");
+            accepted += usize::from(found);
+            spaced += usize::from(found && collapsed.contains(' '));
+        }
+        assert!(accepted > 1_000 && spaced > 300, "{accepted} {spaced}");
     }
 
     #[test]
@@ -4691,5 +4936,106 @@ mod tests {
         assert!(DurationValidator.validate("PT1_0S").is_err());
         assert!(TimeValidator.validate("10:00:0_1").is_err());
         assert!(TimeValidator.validate("10:00:01._1").is_err());
+    }
+
+    /// Datatypes 1.1 §3.4.13.1: an optional sign and one or more decimal
+    /// digits — no `_` separators, which `num_bigint` would skip.
+    #[test]
+    fn integer_lexical_form_has_no_separators() {
+        for ok in ["0", "+0", "-0", "1000", "+1000", "-1000", "0001"] {
+            assert!(is_valid_xsd_integer_lexical(ok), "{ok}");
+        }
+        for bad in [
+            "", "+", "-", "1_000", "1_", "1__0", "_1", "+_1", "-_1", "+-1", "-+1", "1.0", "1e3",
+            "0x10", " 1", "١",
+        ] {
+            assert!(!is_valid_xsd_integer_lexical(bad), "{bad}");
+        }
+        let validators: [(&dyn TypeValidator, &str); 5] = [
+            (&IntegerValidator, ""),
+            (&NonNegativeIntegerValidator, ""),
+            (&PositiveIntegerValidator, ""),
+            (&NonPositiveIntegerValidator, "-"),
+            (&NegativeIntegerValidator, "-"),
+        ];
+        for (v, sign) in validators {
+            assert!(
+                v.validate(&format!("{sign}1000")).is_ok(),
+                "{}",
+                v.type_name()
+            );
+            assert!(
+                v.validate(&format!(" {sign}1000\n")).is_ok(),
+                "{}",
+                v.type_name()
+            );
+            for bad in ["1_000", "1_", "10_000_000"] {
+                assert!(
+                    matches!(
+                        v.validate(&format!("{sign}{bad}")),
+                        Err(ValidationError::InvalidLexical { .. })
+                    ),
+                    "{} {sign}{bad}",
+                    v.type_name()
+                );
+            }
+        }
+    }
+
+    /// Datatypes 1.1 §D.2.2 [62]: "endOfDayFrag ::= '24:00:00' ('.' '0'+)?",
+    /// decided on the fraction as written, not on the seconds a `Decimal`
+    /// keeps of it (28 fraction digits).
+    #[test]
+    fn end_of_day_needs_a_fraction_of_zeros_as_written() {
+        let frac29 = "00000000000000000000000000001";
+        let zeros40 = "0".repeat(40);
+        assert!(TimeValidator
+            .validate(&format!("24:00:00.{frac29}"))
+            .is_err());
+        assert!(TimeValidator
+            .validate(&format!("24:00:00.{frac29}Z"))
+            .is_err());
+        assert!(TimeValidator.validate("24:00:00.1").is_err());
+        assert!(TimeValidator.validate("24:00:01").is_err());
+        assert!(TimeValidator.validate("24:01:00").is_err());
+        assert!(TimeValidator.validate("24:00:00").is_ok());
+        assert!(TimeValidator.validate("24:00:00.000").is_ok());
+        let t = TimeValidator
+            .validate(&format!("24:00:00.{zeros40}+01:00"))
+            .unwrap();
+        assert_eq!(t.to_string_value(), "00:00:00+01:00");
+        assert!(TimeValidator
+            .validate(&format!("23:59:59.{frac29}"))
+            .is_ok());
+
+        for v in [
+            &DateTimeValidator as &dyn TypeValidator,
+            &DateTimeStampValidator,
+        ] {
+            assert!(
+                v.validate(&format!("2000-01-01T24:00:00.{frac29}Z"))
+                    .is_err(),
+                "{}",
+                v.type_name()
+            );
+            assert!(
+                v.validate(&format!("1999-12-31T24:00:00.{frac29}-05:00"))
+                    .is_err(),
+                "{}",
+                v.type_name()
+            );
+            let dt = v
+                .validate(&format!("1999-12-31T24:00:00.{zeros40}Z"))
+                .unwrap();
+            assert_eq!(
+                dt.to_string_value(),
+                "2000-01-01T00:00:00Z",
+                "{}",
+                v.type_name()
+            );
+            assert!(v
+                .validate(&format!("2000-01-01T23:59:59.{frac29}Z"))
+                .is_ok());
+        }
     }
 }

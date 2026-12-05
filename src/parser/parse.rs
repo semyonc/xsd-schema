@@ -42,7 +42,7 @@ use crate::parser::frames::{
     SkipFrame,
 };
 use crate::parser::location::{SourceLocation, SourceMap, SourceMapStorage, SourceRef, SourceSpan};
-use crate::parser::reader::{split_qname, TrackedReader};
+use crate::parser::reader::{split_qname, Tracked};
 use crate::parser::structure::{
     validate_attribute_group_structure, validate_attribute_structure,
     validate_complex_type_structure, validate_element_structure, validate_extension_structure,
@@ -341,14 +341,13 @@ pub fn parse_schema_with_chameleon(
     );
 
     // Create XML reader; the nesting limit is checked on the raw markup.
-    let mut reader = if config.max_depth == 0 {
-        TrackedReader::from_bytes(xml)
+    // The whole document is in memory: the events borrow it.
+    let limits = if config.max_depth == 0 {
+        crate::xml::ParseLimits::none()
     } else {
-        TrackedReader::from_bytes_with_limits(
-            xml,
-            &crate::xml::ParseLimits::none().with_max_depth(config.max_depth),
-        )
+        crate::xml::ParseLimits::none().with_max_depth(config.max_depth)
     };
+    let mut reader = Tracked::from_slice(xml, &limits);
     let mut buf = Vec::new();
 
     // Track if we've seen the root schema element
@@ -561,7 +560,7 @@ fn handle_start_element(
 
     // Parse element name
     let name = element.name();
-    let name_bytes = name.as_ref();
+    let name_bytes = name.as_ref().as_bytes();
     let (local_name_bytes, prefix_bytes) = split_qname(name_bytes);
 
     let local_name = std::str::from_utf8(local_name_bytes).map_err(|e| {
@@ -583,12 +582,11 @@ fn handle_start_element(
             .map_err(|e| SchemaError::xml(format!("Attribute value error: {}", e), None))?;
 
         // Check for xmlns declarations
-        if attr_name == b"xmlns" {
+        if attr_name == "xmlns" {
             // Default namespace
             state.ns_context.add_namespace("", &attr_value);
-        } else if attr_name.starts_with(b"xmlns:") {
+        } else if let Some(prefix) = attr_name.strip_prefix("xmlns:") {
             // Prefixed namespace
-            let prefix = std::str::from_utf8(&attr_name[6..]).unwrap_or("");
             state.ns_context.add_namespace(prefix, &attr_value);
         }
     }
@@ -651,8 +649,14 @@ fn handle_start_element(
             }
         }
     }
-    let (xsd_attrs, foreign_attrs) =
+    let (mut xsd_attrs, foreign_attrs) =
         categorize_attributes(parsed_attrs, state.ns_context.name_table());
+    if state.is_in_xsd_namespace(element_ns) {
+        crate::parser::attrs::collapse_schema_attribute_values(
+            &mut xsd_attrs,
+            state.ns_context.name_table(),
+        );
+    }
     let attr_map = AttributeMap::new(xsd_attrs);
 
     // Chameleon include (§4.2.3 clause 2.3): if this is the root `<xs:schema>`
@@ -1048,9 +1052,7 @@ fn handle_text(
     span: SourceSpan,
 ) -> SchemaResult<()> {
     let version = state.quick_xml_version();
-    let text_content = text
-        .xml_content(version)
-        .map_err(|e| SchemaError::xml(format!("Text content error: {}", e), None))?;
+    let text_content = text.xml_content(version);
 
     apply_text(state, &text_content, span)
 }
@@ -1079,7 +1081,7 @@ fn apply_text(state: &mut ParserState, text_content: &str, span: SourceSpan) -> 
     if let Some(mut frame) = state.frame_stack.pop() {
         if frame.accepts_text() {
             frame.on_text(text_content);
-        } else if !frame.is_skip_frame() && !text_content.trim().is_empty() {
+        } else if !frame.is_skip_frame() && !crate::validation::is_xml_white_space(text_content) {
             let source_ref = state.source_ref(span);
             state.frame_stack.push(frame);
             return state.recover_or_fail(SchemaError::structural(
@@ -1104,16 +1106,16 @@ fn handle_cdata(
     if let Some(mut frame) = state.frame_stack.pop() {
         if frame.accepts_text() {
             // Convert CDATA to string
-            if let Ok(cdata_str) = std::str::from_utf8(cdata.as_ref()) {
-                frame.on_cdata(cdata_str);
-            }
+            frame.on_cdata(cdata);
         } else if !frame.is_skip_frame() {
             // CDATA content is significant — even whitespace-only CDATA represents
             // intentional text. In an XSD element that doesn't allow text content,
             // this is invalid.
-            let cdata_is_whitespace = std::str::from_utf8(cdata.as_ref())
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(false);
+            // Line ends normalized first, as for text (an XML 1.1 document
+            // reads NEL and LINE SEPARATOR as line feeds).
+            let cdata_is_whitespace = crate::validation::is_xml_white_space(
+                &cdata.xml_content(state.quick_xml_version()),
+            );
             if !cdata_is_whitespace {
                 let source_ref = state.source_ref(span);
                 state.frame_stack.push(frame);
@@ -1144,10 +1146,18 @@ fn should_skip_for_vc(
     let Some(vc_ns_id) = name_table.get(VC_NAMESPACE) else {
         return Ok(false);
     };
-    let current: f64 = match xsd_version {
-        XsdVersion::V1_0 => 1.0,
-        XsdVersion::V1_1 => 1.1,
-    };
+    use crate::types::exact_decimal::ExactDecimal;
+    use crate::types::facets::{normalize_whitespace, WhitespaceMode};
+    // Structures §4.2.2: "the attributes vc:minVersion and vc:maxVersion are
+    // treated as if declared with type xs:decimal, and their ·actual values·
+    // are compared to a decimal value representing the version of XSD
+    // supported by the processor" — as decimals, exactly: as `f64`,
+    // `1.1000000000000000001` would equal 1.1.
+    let current = ExactDecimal::parse(match xsd_version {
+        XsdVersion::V1_0 => "1.0",
+        XsdVersion::V1_1 => "1.1",
+    })
+    .expect("a decimal literal");
     for attr in foreign_attrs {
         if attr.namespace != Some(vc_ns_id) {
             continue;
@@ -1155,23 +1165,34 @@ fn should_skip_for_vc(
         let local = name_table.resolve_ref(attr.local_name);
         let include = match local {
             "minVersion" | "maxVersion" | "minVersionExclusive" | "maxVersionExclusive" => {
-                let bound = match attr.value.trim().parse::<f64>() {
-                    Ok(v) => v,
-                    Err(_) => {
+                // "its ·initial value· must be locally ·valid· with respect
+                // to xs:decimal" (Conditional Inclusion Constraints) — the
+                // `xs:decimal` lexical space after white space collapse, not
+                // `f64::from_str`'s (`inf`, `NaN`, `1e0`); `ExactDecimal::parse`
+                // reads exactly that lexical space.
+                let lexical = normalize_whitespace(&attr.value, WhitespaceMode::Collapse);
+                let bound = match ExactDecimal::parse(&lexical) {
+                    Some(v) => v,
+                    None => {
                         if xsd_version == XsdVersion::V1_1 {
                             return Err(err_versioning(format!(
                                 "Invalid vc:{} value '{}': must be a valid xs:decimal",
-                                local,
-                                attr.value.trim()
+                                local, lexical
                             )));
                         }
                         // XSD 1.0: vc: attributes are informational only; ignore invalid values
                         continue;
                     }
                 };
+                // Structures §4.2.2: "If V is less than the value of
+                // vc:minVersion, or if V is greater than or equal to the value
+                // of vc:maxVersion, then the element on which the attribute
+                // appears is to be ignored" — kept "if vc:minVersion ≤ V <
+                // vc:maxVersion". `minVersionExclusive` and
+                // `maxVersionExclusive` are not in the Recommendation; the
+                // latter now reads like `maxVersion`.
                 match local {
                     "minVersion" => current >= bound,
-                    "maxVersion" => current <= bound,
                     "minVersionExclusive" => current > bound,
                     _ => current < bound,
                 }
@@ -1187,7 +1208,7 @@ fn should_skip_for_vc(
                 let is_type_check = matches!(local, "typeAvailable" | "typeUnavailable");
                 let mut available_count = 0usize;
                 let mut total_count = 0usize;
-                for token in attr.value.split_whitespace() {
+                for token in crate::types::facets::split_xml_whitespace(&attr.value) {
                     total_count += 1;
                     if vc_token_available(
                         token,
@@ -1352,6 +1373,53 @@ mod tests {
     use super::*;
     use crate::ids::TypeKey;
     use crate::schema::model::FormChoice;
+
+    /// Structures §4.2.2: `vc:minVersion` / `vc:maxVersion` are `xs:decimal`
+    /// values compared with the processor's version exactly — not `f64`s.
+    #[test]
+    fn vc_version_bounds_are_exact_decimals() {
+        let names = NameTable::new();
+        let vc = names.add("http://www.w3.org/2007/XMLSchema-versioning");
+        let snapshot = crate::namespace::NamespaceContextSnapshot::default();
+        let skip = |local: &str, value: &str, version| {
+            let attr = ForeignAttribute::new(Some(vc), names.add(local), value.to_string());
+            should_skip_for_vc(&[attr], &names, &snapshot, version)
+        };
+        use XsdVersion::{V1_0, V1_1};
+        assert!(matches!(skip("minVersion", "1.1", V1_1), Ok(false)));
+        assert!(matches!(skip("minVersion", " 1.10\n", V1_1), Ok(false)));
+        assert!(matches!(
+            skip("minVersion", "1.1000000000000000001", V1_1),
+            Ok(true)
+        ));
+        assert!(matches!(
+            skip("maxVersion", "1.0999999999999999999", V1_1),
+            Ok(true)
+        ));
+        assert!(matches!(
+            skip("maxVersion", "1.1000000000000000001", V1_1),
+            Ok(false)
+        ));
+        assert!(matches!(
+            skip("minVersion", "1.0000000000000000001", V1_0),
+            Ok(true)
+        ));
+        // Kept if vc:minVersion ≤ V < vc:maxVersion: the lower bound is
+        // inclusive, the upper bound is not.
+        assert!(matches!(skip("minVersion", "1.0", V1_0), Ok(false)));
+        assert!(matches!(skip("maxVersion", "1.1", V1_1), Ok(true)));
+        assert!(matches!(skip("maxVersion", " 1.10\n", V1_1), Ok(true)));
+        assert!(matches!(skip("maxVersion", "1.0", V1_0), Ok(true)));
+        assert!(matches!(skip("maxVersion", "1.1", V1_0), Ok(false)));
+        for bad in ["inf", "NaN", "1e0", "1_0", "\u{a0}1.0", "", "+"] {
+            assert!(skip("minVersion", bad, V1_1).is_err(), "{bad:?}");
+            // XSD 1.0: an invalid value is ignored.
+            assert!(
+                matches!(skip("minVersion", bad, V1_0), Ok(false)),
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_minimal_schema() {

@@ -238,6 +238,27 @@ fn casts_beyond_the_value_structs_raise_fodt_errors() {
             ("xs:gYear('99999999999999999999')", "ERR:FODT0001"),
             ("xs:gYearMonth('2147483648-01')", "ERR:FODT0001"),
             ("xs:date('2147483647-12-31')", "2147483647-12-31"),
+            // The end of the last day of the largest year held is the first
+            // instant of the next year (Datatypes §3.3.7.2): too large too.
+            ("xs:dateTime('2147483647-12-31T24:00:00')", "ERR:FODT0001"),
+            ("xs:dateTime('2147483647-12-31T24:00:00Z')", "ERR:FODT0001"),
+            (
+                "xs:untypedAtomic('2147483647-12-31T24:00:00') cast as xs:dateTime",
+                "ERR:FODT0001",
+            ),
+            (
+                "xs:dateTimeStamp('2147483647-12-31T24:00:00Z')",
+                "ERR:FODT0001",
+            ),
+            (
+                "'2147483647-12-31T24:00:00' castable as xs:dateTime",
+                "false",
+            ),
+            (
+                "xs:dateTime('2147483647-12-30T24:00:00')",
+                "2147483647-12-31T00:00:00",
+            ),
+            ("xs:dateTime('2147483647-12-31T24:00:01')", "ERR:FORG0001"),
             // Not a value of the type at all: FORG0001 as before.
             ("xs:yearMonthDuration('P1D')", "ERR:FORG0001"),
             ("xs:yearMonthDuration('P')", "ERR:FORG0001"),

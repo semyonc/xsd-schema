@@ -7,6 +7,1191 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
+This release raises the minimum supported Rust version, moves to
+quick-xml 0.42, lalrpop 0.23 and regexml-fork 0.4, and takes quick-xml's types
+out of the public API, so that a later quick-xml release no longer changes this
+crate's API. The XPath engine (`xsd11`) takes UTC as the implicit timezone when
+none is set, instead of the host's local offset, and the crate no longer
+depends on `chrono`. Code that uses none of the items under *Breaking changes*
+and builds with Rust 1.88 needs no change; [Upgrading to 0.4](doc/UPGRADING_0_4.md)
+has the 0.3.x and the 0.4 code for each item. 0.3.2 stays the release for Rust
+1.85 to 1.87.
+
+The release adds validation generated at build time (*Added*) and fixes the
+validator where 0.3.x accepted what the specifications refuse or refused what
+they allow (*Fixed*; [Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes)
+lists the verdict changes by area, and [What's New in 0.4](doc/WHATS_NEW.md)
+is the short overview). The W3C XSD 1.0 suite passes 39,461 of 39,510 tests,
+with the same failures by name as 0.3.2, the XSD 1.1 suite 2,314 of 2,319
+(2,313 in 0.3.2: `stE053` now passes) and the XPath 2.0 tests of XQTS 8,047 of
+8,047; the GAEB DA XML 3.3 and WSDL corpora give the same results.
+
+### Breaking changes
+
+- The minimum supported Rust version is 1.88 (was 1.85). quick-xml 0.42 and
+  lalrpop 0.23 need 1.86, the ICU4X 2.4 crates behind regexml-fork 0.4 (`xsd11`)
+  1.88.
+- No public item carries a quick-xml type any more. These are removed or no
+  longer public:
+  - `parser::TrackedEvent::event`, a `quick_xml::events::Event`, is no longer
+    public, nor is `TrackedEvent::new`. Use the event's kind (`is_start`,
+    `is_empty`, `is_end`, `is_text`, `is_eof`) and its `span`, which stay.
+  - `parser::TrackedReader::inner()`, which returned the `quick_xml::Reader`, is
+    removed. The reader's position and state are `buffer_position`,
+    `last_position`, `error_position` and `xml_version`.
+  - `impl From<quick_xml::Error> for SchemaError` is removed, so `?` no longer
+    turns a quick-xml error into a `SchemaError`. Use
+    `SchemaError::xml(e.to_string(), None)`, which is what the conversion made.
+  - `parser::attrs::parse_attributes` (also exported as
+    `parser::parse_attributes`), which took quick-xml attributes, is removed.
+    The schema-document parser keeps the step internally; code that called it
+    builds `ParsedAttribute` (public fields) from the attributes it reads and
+    uses `categorize_attributes` and `AttributeMap` as before.
+
+  The validation drivers (`drive_quick_xml` and its variants),
+  `BufferDocument` and the schema loaders take a `BufRead` or a byte slice, as
+  before.
+- XPath (`xsd11`): the implicit timezone of an evaluation that sets none is UTC
+  (`Z`), no longer the host's local offset (the process's `TZ`). It is the
+  timezone a date/time value without one is read in when it meets one with a
+  timezone — comparisons, subtraction, the one-argument
+  `fn:adjust-*-to-timezone` — and the value of `fn:implicit-timezone` and the
+  zone of `fn:current-dateTime`; the functions that take no dynamic context
+  (`operators::value_eq`, `eval_binary`, `general_eq`, …) use it too. Schema
+  validation sets no implicit timezone, so an XSD 1.1 assertion or type
+  alternative that compares a date without a timezone with one that has a
+  timezone now gives the same verdict on every machine; in 0.3 it depended on
+  the machine's `TZ`. F&O 1.0 §16.6 and XSD 1.1 Structures §3.13.4.2 clause 7
+  leave the implicit timezone implementation-defined. A host that wants its
+  local time sets the offset itself, computed with the time-zone library it
+  uses — `jiff::Zoned::now().offset().seconds() / 60` (an `i32`) with `jiff`,
+  `time::UtcOffset::current_local_offset()?.whole_minutes()` (an `i16`) with
+  `time` and its `local-offset` feature, …:
+
+  ```rust
+  let minutes: i16 = host_offset_minutes(); // the host's offset now, east of UTC
+  let ctx = XPathContext::new(&names).with_implicit_timezone(TimezoneOffset(minutes));
+  ```
+
+  (`DynamicContext::with_implicit_timezone` does the same for a dynamic context
+  the host builds itself.) The W3C suites and XQTS give the same results.
+- XPath (`xsd11`) on `wasm32-unknown-unknown`, whose standard library has no
+  clock: `fn:current-dateTime`, `fn:current-date` and `fn:current-time` raise
+  the dynamic error `XPDY0002` unless the host sets
+  `DynamicContext::current_datetime` (0.3 read the browser's clock through
+  `chrono`). Every other target reads `std::time::SystemTime` as before.
+
+### Added
+
+- Validation generated at build time, for schemas known when a project is
+  created ([Generated Validation](doc/GENERATED_VALIDATION.md)).
+  `codegen::Configuration` (feature `codegen`), called from a build script,
+  compiles a schema, builds its validation tables and writes them as Rust
+  source to `$OUT_DIR`, with every schema document it read embedded;
+  `include_validator!` (feature `plan`) declares the module. The module's
+  `check` answers `Verdict::Valid` from the tables alone, without a
+  `SchemaSet`, only for a document the dynamic validator accepts (in a build
+  that compiles the module's schema), and
+  `Verdict::Unknown` for every other, which means "ask the dynamic validator";
+  its `validate` runs `check` and, for a document it does not answer `Valid`,
+  the dynamic validator over a `SchemaSet` compiled from the embedded documents
+  once per thread that needs it, so that it accepts exactly what that validator
+  accepts and returns its errors (`plan::ValidateError`); `with_schema_set`
+  lends that set. A program that calls only `check` links neither the schema
+  documents nor the dynamic validator. The tables are `static` and shared by
+  every thread. The generated text is the same in any directory and on any
+  host whose file system reads the schema's locations alike, names no path of
+  the build machine unless a schema document writes one, compiles for any target, and Cargo runs the build script again when a
+  document it read changes. A build script reads schemas from the file system
+  only: a remote location fails the build unless
+  `Configuration::map_location` maps it to a file of the crate. `codegen`
+  implies `xsd11`: the generator reads a schema as the `xsd11` build does, so a
+  schema error, a pattern that is not an XSD regular expression included,
+  fails the build script. The crate that includes the module needs `plan`, and
+  `xsd11` only for an XSD 1.1 module, whose `validate` evaluates assertions;
+  the build dependency and the dependency must be the same version of this
+  crate, and a module written by another version does not compile, with a
+  message that says so. The feature `plan-build` is the generator's plan
+  builder without the generator, with or without `xsd11`, for this crate's
+  tests; a plan built while a program runs is not a public API in this
+  release. With none of these features the crate is as it was.
+- Readers for a document that is in memory as a whole, which read the bytes in
+  place: each event borrows the input instead of being copied into a buffer
+  first. `validation::drive_quick_xml_bytes` and
+  `validation::drive_quick_xml_with_bytes` are `drive_quick_xml` and
+  `drive_quick_xml_with` for a `&[u8]`, and
+  `document::BufferDocumentBuilder::build_bytes` is `build` for a `&[u8]`.
+  Over the same bytes they check, report and build exactly what the `BufRead`
+  functions do: the same well-formedness rules and limits, hooks, diagnostics,
+  documents and errors with their byte positions. The `BufRead` functions
+  still accept a slice (`&[u8]` is a `BufRead`) and still read it through a
+  buffer. See *Performance*.
+- XSD 1.1 (`xsd11`): `ValidationRuntime::set_current_time` gives a validation
+  run its current dateTime, the instant every assertion, assertion facet and
+  type alternative of the run reports from `fn:current-dateTime` (in the
+  implicit timezone, UTC). A host makes a verdict that depends on the current
+  dateTime reproducible with it, and on `wasm32-unknown-unknown`, whose
+  standard library has no clock, gives validation one.
+- `ValidationEventHandler::wants_typed_values` and
+  `ValidationEventHandler::after_end_element_values` (both defaulted), with
+  the view `validation::EndElementValues`: a handler that asks is lent, at
+  each element end, the element's typed value and \[schema normalized value\]
+  as the run found them — in place of `after_end_element`, which carries the
+  verdict only — and gets the typed value of every defaulted attribute
+  (`DefaultAttribute::typed_value`) whatever `BUILD_PSVI_TYPED_VALUES` says.
+  A handler that builds a typed tree or typed records needs no second
+  validation of the lexical forms. A handler that does not ask is driven
+  exactly as before. `TypedBuilderHandler` asks, so a typed document is the
+  same whether `build_typed_document_with` or the caller's own
+  `drive_quick_xml_with` drives it.
+- `document::BufferDocumentBuilder::empty_text` (`xsd11`) adds a text node
+  whose value is the zero-length string. `text` never makes one (text that is
+  empty becomes no node, as content requires), so a host could not keep such
+  a node as an item of a sequence: a text node without a parent may be empty
+  (Data Model §6.7.1: "If the parent of a text node is not empty, the Text
+  Node must not contain the zero-length string as its content"), and a
+  language's constructors can make one. The host builds the
+  node under a holder element and hands it out with
+  `BufferDocNavigator::new_orphan`. It is one item to XPath, matched by
+  `text()`, with the zero-length string as its value; the serializer writes
+  nothing for it, a copy of it into content is no node, and a tree that holds
+  one gets the verdict of the tree without it. Documents read from XML, and
+  `text`, are unchanged.
+
+### Changed
+
+- `regex_convert::convert_xml_pattern` with `ConvertOptions::xsd()` or
+  `xsd_v1_0()` (`anchor: true`) returns the branches grouped inside the
+  anchors, `a|ab` as `^(?:^a|ab$)$`, and writes `^` and `$` outside a
+  character class escaped, as the characters they are in an XSD pattern; with
+  `ConvertOptions::xpath()` the text is unchanged. A pattern whose parentheses
+  do not pair up is not grouped.
+- quick-xml 0.42 (was 0.41) reads the XML text. It refuses input that is not
+  UTF-8 while it reads; the readers report such input as before, with the same
+  well-formedness rule, message and byte position.
+- regexml-fork 0.4 (was 0.3) is the XSD 1.1 and XPath regular-expression engine
+  (`xsd11`):
+  - The character data behind `\p{…}`, `\P{…}`, `\d`, `\w` and their
+    complements, and behind case-blind matching, is Unicode 18.0's instead of
+    15.1's (ICU4X 2.4 instead of 1.5): the characters assigned since 15.1 are
+    in their categories (`\p{L}` holds 158,172 code points instead of 136,726,
+    `\p{Nd}` 770 instead of 680), and of those assigned in 15.1 U+0295 moves
+    from `Ll` to `Lo` and U+1171E from `Mn` to `Mc`. `\s`, `\i`, `\c`, `.` and
+    the block escapes (`\p{IsBasicLatin}`) do not change; XSD 1.0 patterns are
+    pinned to Unicode 3.0 by this crate and do not change either.
+  - `zerovec` 0.10, which the ICU4X 1.5 crates brought, is no longer in the
+    dependency graph.
+- lalrpop and lalrpop-util 0.23.2 (were 0.22.2) generate and run the XPath
+  parser (`xsd11`); the build no longer depends on `string_cache` 0.8.
+- The library has five `unsafe` blocks (was three): the two new ones let the
+  well-formedness reader read the bytes quick-xml refused as not UTF-8 from its
+  buffer, so that it reports them as before; see
+  [`doc/UNSAFE.md`](doc/UNSAFE.md). The readers that read a slice in place,
+  schema loading among them, take those bytes from the input and use neither.
+- Schema documents are read in place: loading a schema from bytes no longer
+  copies each event of the document into a buffer. What is loaded and every
+  error are as before.
+- `chrono` is no longer a dependency (`cargo audit` reported it unmaintained,
+  RUSTSEC-2026-0543): the XPath engine reads the current instant from
+  `std::time::SystemTime` and converts it to a date and time itself, and it
+  no longer reads the host's time zone. `chrono` was a required dependency:
+  every build, the default one included, no longer compiles it nor
+  `iana-time-zone` and the platform crates behind them — `core-foundation-sys`
+  on Apple targets, `windows-core` and four more `windows-*` crates on Windows,
+  `android_system_properties` on Android, `js-sys` and `wasm-bindgen` on
+  `wasm32-unknown-unknown`, `iana-time-zone-haiku` (and `cc`) on Haiku.
+- The `bumpalo` requirement (`xsd11`) is 3.11.1 (was 3). Earlier 3.x versions
+  have a soundness advisory for `bumpalo::collections::Vec::into_iter`
+  (RUSTSEC-2022-0078). This crate does not call that function, and a build
+  that does not pin `bumpalo` already resolved to a later version.
+
+### Deprecated
+
+- `xpath::DynamicContext::implicit_timezone_or_host` is renamed
+  `effective_implicit_timezone`, since the timezone it falls back to is no
+  longer the host's but UTC. The old name stays, deprecated, for 0.4.
+
+### Fixed
+
+- Under XSD 1.1 (with the `xsd11` feature), an element that a `lax` or
+  `strict` wildcard takes and that has no global declaration, while the
+  wildcard's complex type declares an element of its expanded name, is
+  assessed against that declaration's type. In
+  `<xs:sequence><xs:element name="a" type="xs:int"/><xs:any
+  processContents="lax" maxOccurs="unbounded"/></xs:sequence>`, the content
+  `<a>1</a><a>x</a>` was valid and is now invalid, and under a `strict`
+  wildcard `<a>1</a><a>2</a>` was refused as undeclared and is now valid.
+  Structures 1.1 §3.3.4.6 gives such an element a governing type: "6 An
+  ·instance-specified type definition· which ·overrides· the ·locally
+  declared type·. 7 The ·locally declared type·.", the type of an element
+  declaration of that name "·contained· by CTD's content model, whether
+  ·directly·, ·indirectly·, or ·implicitly·", else the base type's
+  (§3.4.4.1); with one the element is strictly assessed, and an abstract
+  type cannot validate it (`cvc-type.2`). XSD 1.0, which has no locally
+  declared type, is unchanged, and so are `skip` wildcards and names with a
+  global declaration. Every earlier release has the defect.
+- Under XSD 1.1, the dynamic check of Element Declarations Consistent
+  (Structures §3.4.4.2 clause 5) took a local element declaration to be in
+  the schema's target namespace whatever its `form`: with
+  `elementFormDefault="unqualified"`, an element `t:a` that a wildcard takes
+  was compared with the type of a local, unqualified `a` and refused with
+  `cvc-complex-type.5`. A local declaration is in the target namespace only
+  when it is qualified; the check now compares the element with the
+  declarations of its own expanded name. Every earlier release has the
+  defect.
+- A local element declaration without a type inside a named model group
+  (`<xs:group name="g"><xs:sequence><xs:element name="r1"/>…`) has
+  `xs:anyType`, as one written in a complex type always had: it takes any
+  attributes, text and child elements. The declaration had no type, and its
+  element children were refused ("Element 'x' is not allowed at this
+  position"), so `<doc><r1><x/></r1></doc>` was invalid and is now valid; so
+  are such groups used through another group, as an `xs:all`, after
+  `xs:redefine`, from another namespace and through a chameleon include.
+  Structures §3.3.2 maps every `<element>` to a declaration whose {type
+  definition} is "The first of the following that applies: 1 The type
+  definition corresponding to the <simpleType> or <complexType> element
+  information item in the [children], if either is present. 2 The type
+  definition ·resolved· to by the ·actual value· of the type [attribute], if
+  it is present. 3 The declared {type definition} of the Element Declaration
+  ·resolved· to by the first QName in the ·actual value· of the
+  substitutionGroup [attribute], if present. 4 ·xs:anyType·." An attribute
+  without a type in a named attribute group was already taken as
+  `xs:anySimpleType`. Every earlier release has the defect.
+- Under XSD 1.1, an `xsi:type` on an element with type alternatives was
+  replaced by the type the alternatives select: with
+  `<xs:alternative type="xs:decimal"/>`, `<b xsi:type="xs:int">5.5</b>` was
+  valid. Structures 1.1 §3.3.4.1, governing type definition: "3 An
+  ·instance-specified type definition· which ·overrides· the ·selected type
+  definition· of E. 4 The ·selected type definition· of E."; §3.3.4.3
+  clause 4: "If E has an ·instance-specified type definition· T, then T
+  ·overrides· the ·selected type definition· of E." An `xsi:type` that
+  overrides the selected type now governs, and the element's attributes are
+  assessed against it; one that does not (`<c xsi:type="xs:int">5</c>` where
+  the alternative selects an extension of `xs:int`) makes the element
+  invalid (`cvc-elt.4.2`, or `cvc-elt.4.3` where a `block` stops it). Every
+  earlier release has the defect.
+- An attribute of the XML Schema instance namespace other than `xsi:type`,
+  `xsi:nil`, `xsi:schemaLocation` and `xsi:noNamespaceSchemaLocation` was
+  accepted on an element of a simple type: with `s` of type `xs:int`,
+  `<s xsi:bogus="1">5</s>` was valid, also where `xsi:type` names a simple
+  type. Structures §3.3.4.4 Element Locally Valid (Type) clause 3.1.1:
+  "E.[attributes] is empty, except for attributes named xsi:type, xsi:nil,
+  xsi:schemaLocation, or xsi:noNamespaceSchemaLocation". Such an element is
+  now invalid (`cvc-complex-type.3.2.1`, as for any other attribute on a
+  simple-typed element); inside skipped content nothing changes. Under XSD
+  1.1, with type alternatives, such an attribute is now assessed against the
+  selected type, as the other attributes are (it was assessed against the
+  declared type), and where the selected type is simple every attribute but
+  those four is refused: with `<xs:alternative test="@k = 'i'"
+  type="xs:int"/>`, `<e k="i">5</e>` was valid and is now invalid. Every
+  earlier release has the defect.
+- Under XSD 1.1, an element that a complex type's open content takes
+  (`<xs:openContent>`, or the schema's `<xs:defaultOpenContent>`) while the
+  type declares an element of its name is governed by that local
+  declaration's type, also when a global declaration of the name exists.
+  With `<xs:element name="a" type="B"/>` in the type's sequence, `B` of
+  empty content, a global `a` of type `xs:string` and a `lax` open content,
+  the content `<a/><a>text</a>` was valid (the second `a` was assessed as
+  `xs:string`) and is now invalid. Such an element is attributed to the open
+  content, not to a wildcard particle (Structures 1.1 §3.4.4.4: "Other
+  members of S1 are attributed to the {open content} of CT"), so the global
+  declaration governs it only where no locally declared type exists
+  (§3.3.4.6: "3 A declaration ·resolved· to by E's [local name] and
+  [namespace name], provided that E is ·attributed· either to a strict
+  ·wildcard particle· or to a lax ·wildcard particle·. 4 A declaration
+  ·resolved· to by E's [local name] and [namespace name], provided that none
+  of the following is true: … 4.3 a ·non-absent· ·locally declared type·
+  exists for E"). An `xsi:type` that overrides the locally declared type
+  governs instead, as for a wildcard particle; names the type does not
+  declare, `skip` open content and wildcard particles are unchanged. Every
+  earlier release has the defect.
+- In the build without the `xsd11` feature, an XSD 1.1 schema set
+  (`SchemaSet::xsd11()`) read `notNamespace` and `notQName` on `xs:any` and
+  `xs:anyAttribute` without error and ignored them, so the wildcard took the
+  names they exclude: with `<xs:any processContents="lax" notQName="t:a"/>`,
+  `<t:r><t:a>1</t:a></t:r>` was valid there and invalid with `xsd11`
+  (Structures 1.1 §3.10.4.2, Wildcard allows Expanded Name: "2
+  C.{disallowed names} does not contain E"). Such a schema is now refused
+  there (`s4s-att-not-allowed`), as the other XSD 1.1 constructs that need
+  the feature are; with the feature, and under XSD 1.0, nothing changes.
+  Every earlier release has the defect.
+- The patterns of a `<simpleContent>` restriction were not compiled with the
+  schema: a malformed one (`[a`) compiled, and every value was then refused;
+  and in an XSD 1.0 schema they were read as XSD 1.1 patterns (`\d` with the
+  categories of current Unicode, not Unicode 3.0 as everywhere else in a 1.0
+  schema). Datatypes §4.3.4: a pattern's {value} "must be a ·regular
+  expression·". They are now compiled with the schema, as patterns of its
+  version, and the generated tables read them the same way. Under
+  `RegexCompat::LenientMs` they now take the leniency the patterns of simple
+  types take (`^abc$`, `a+?` and `(?#x)` are read as there). Every earlier
+  release has the defect.
+- Under XSD 1.1, a child of `<xs:override>` with an explicit empty `block`
+  or `final` (`block=""`) took the overridden document's `blockDefault` or
+  `finalDefault` instead, as if it had none. Structures §3.3.2.1: "If the
+  EBV is the empty string, then the empty set" — the default applies only
+  where the attribute is absent. An explicit empty value is now kept.
+  Every earlier release has the defect.
+- Under XSD 1.1, an element declaration that `xs:override` replaced kept its
+  substitution group affiliation: with `m` in `head`'s group in the
+  overridden document and an overriding `m` without one, the old `m` still
+  stood in for `head`, and a content model holding `head` and `m` was
+  refused as inconsistent. Structures §4.2.5: the overriding declaration
+  takes the original's place. A replaced declaration now joins no
+  substitution group. Every earlier release has the defect.
+- The `xsi:` attributes of an element a `processContents="skip"` wildcard
+  took, or of one inside it, were checked: `xsi:nil="maybe"` was refused
+  (both versions), under XSD 1.1 an `xsi:type` naming no type was too, and
+  an `xsi:schemaLocation` there had to hold pairs. Structures §3.10.1,
+  skip: "No constraints at all: the item must simply be well-formed XML."
+  They are now left alone, as the element's other attributes are, and
+  schema location hints there are not read. Every earlier release has the
+  defect.
+- Under XSD 1.0, `0000-12-31T24:00:00` was accepted as an `xs:dateTime`:
+  the year was checked on the value, which `24:00:00` had already moved to
+  0001; and `-0001-12-31T24:00:00` was refused as being in the year 0000.
+  XML Schema 1.0 Part 2 §3.2.7: "There is no year 0, and '0000' is not a
+  valid lexical representation. '-0001' is the lexical representation of
+  the year 1 Before Common Era"; §3.2.7.1: `24:00:00` is "the first instant
+  of the following day". The year `0000` is now refused as written, and the
+  end of 1 BCE is the first instant of 0001-01-01 (equal to
+  `0001-01-01T00:00:00`). XSD 1.1, where `0000` is 1 BCE, is unchanged.
+  Every earlier release has the defect.
+- Under XSD 1.0, identity-constraint keys and key references, `fixed` values
+  and the `enumeration` of a list or a union compared date/time values in the
+  XSD 1.1 year count, where `-0001` is 2 BCE: `-0001-12-31T23:00:00-01:00`
+  and `0001-01-01T00:00:00Z`, one instant in XSD 1.0 (§3.2.7, above), were
+  two keys, and the one did not meet a `fixed` value of the other. A
+  schema's own checks compared them so too, and refused a schema for it: a
+  simple type's restriction whose `enumeration` keeps the one of a base
+  `enumeration` that has the other, or that restates a fixed bounding facet
+  (`minInclusive`, …) in the other form, and a `fixed` value of an attribute
+  or an element in a restriction, or of an attribute use, written in the
+  other form than the one it must equal. They are now compared in the 1.0
+  count, as the bounding facets and the `enumeration` of an atomic type
+  already compared an instance's values. XSD 1.1 is unchanged. Every
+  earlier release has the defect.
+- In the compiled model of a named model group, a local element declaration
+  without a type had `xs:anyType` in `resolved_particle_types` and on the
+  declaration but no type (`None`) in `resolved_particles`; it is
+  `xs:anyType` there too (Structures §3.3.2), and a declaration with an
+  anonymous type has that type there too.
+- Under XSD 1.1, an element a wildcard took, governed by a global
+  declaration whose type derives from the element's ·locally declared type·,
+  was accepted even where that type's `block` (or the schema's
+  `blockDefault`) prohibits the derivation: with a local `a` of a type `B`
+  that has `block="extension"` and a global `a` of a type extending `B`,
+  `<r><a/><a x="y"/></r>` was valid, in the validator and in the generated
+  tables. Structures 1.1 §3.4.4.2 clause 5 asks that the governing type be
+  ·validly substitutable· for the locally declared type ·without limitation·,
+  and §3.3.4.2 counts a complex type's own {prohibited substitutions} there
+  ("the union of K and T.{prohibited substitutions}"). They now count. Every
+  earlier release has the defect.
+- After `xs:redefine` of a model group that references its original (`g` =
+  (`g`, `b`)), the walks over a content model that look for its element
+  declarations followed the reference back to the redefining group instead
+  of the original, until a depth limit. So under XSD 1.1 an element a
+  wildcard took did not get the ·locally declared type· the original's
+  declaration gives it (`<r><a>1</a><b/><a>x</a></r>` was valid with `a` of
+  `xs:int` in the original), in the validator and in the generated tables;
+  and under both versions two declarations of `a` with different types, one
+  in the original, were not reported as inconsistent, a restriction of a type
+  whose content uses the group was refused for exceeding the nesting limit,
+  and an all group in the original nested by the reference was not
+  reported. Structures §4.2.4 (Individual Component Redefinition, clause 2):
+  the self-reference resolves to the original definition. These walks now
+  follow it as the content-model compiler does, and the content-model report
+  (`inspect_content_model`) shows the original under the reference rather
+  than a recursive reference. Every earlier release has the defect.
+- Under XSD 1.1, a complex type with `mixed="true"` and no content model of
+  its own (`<xs:complexType mixed="true"/>`, or with an empty sequence) did
+  not get the schema's `<xs:defaultOpenContent appliesToEmpty="false">`:
+  it was taken as empty, so `<t>x<o:z/>y</t>` was refused. Structures 1.1
+  §3.4.2.3.3: with `mixed` true an empty explicit content becomes an empty
+  sequence (clause 3.1.1), the explicit content type is mixed, not empty
+  (clause 4.1.2), and the default open content applies (clause 5.2.1). It
+  now does; so does an extension without content of its own over a base
+  whose content type is mixed or element-only (clause 4.2.2: it takes the
+  base's content type). Every earlier release has the defect.
+- The attributes of schema documents were read as written where their types
+  in the schema for schema documents collapse white space: a component
+  `name=" Small"` was the name `" Small"` (so `xsi:type="t:Small"` found no
+  type), `block=" #all "` and `namespace=" ##other "` were refused,
+  `use=" required "`, `processContents=" lax "`, `mode=" suffix "` and
+  `id=" x "` likewise, `targetNamespace=" urn:t "` was the namespace
+  `" urn:t "`, and under XSD 1.1 `xpathDefaultNamespace=" ##targetNamespace "`
+  was read as a URI (an unprefixed selector then missed every element, and a
+  duplicate key went undetected). Structures §3.1.3: a property's value is
+  the attribute's ·actual value·, normalized as its type says (Datatypes
+  §4.3.6: collapse). The attributes of the XSD elements are now collapsed,
+  except `value`, `fixed`, `default` (normalized by the type they are values
+  of) and the XPath expressions `xpath` and `test`. A local element
+  declaration's `form` was not checked at all (`form="bogus"` compiled); it
+  is now `qualified` or `unqualified`, as an attribute declaration's is.
+  Every earlier release has the defect.
+- The names in an identity constraint's `selector` and `field` were read as
+  Unicode letters and digits instead of XML's name characters: a field
+  `@id&#x1680;` (U+1680 is a name character) was refused as a syntax error,
+  and a selector naming `&#xAA;` (no name character) was accepted. Structures
+  §3.11.6.2: the names are QNames and NCNames of Namespaces in XML. They are
+  now read with XML 1.0 (fifth edition) `NameStartChar` and `NameChar`.
+  Every earlier release has the defect.
+- Without the `xsd11` feature, the pattern escapes `\i`, `\c`, `\I` and `\C`
+  were read as ASCII classes, `\s` and `\S` as Unicode white space, and `.`
+  as every character but line feed: `\i\c*` refused `été`, `\S+` refused
+  `a:b&#x1680;`, and `a.b` accepted `a&#xD;b`. Datatypes §G.4.2.5: `\i` and
+  `\c` are the name characters of XML (`NameStartChar`, `NameChar`), `\s` is
+  `[#x20\t\n\r]` and `.` is `[^\n\r]`; the translation now writes those sets
+  (XML 1.0 fifth edition's name characters, as the `xsd11` engine has them).
+  On the W3C XML Schema 1.0 tests without `xsd11`, 8 valid documents that
+  were refused are now accepted and 4 invalid ones now refused. The limits of
+  that build's patterns are listed in `doc/IMPLEMENTATION_LIMITS.md`. Every
+  earlier release has the defect.
+- Under XSD 1.1, `<xs:list itemType="xs:anySimpleType"/>` compiled.
+  So did `<xs:union memberTypes="xs:anySimpleType"/>`. Structures 1.1
+  §3.16.6.2 clause 2.1: a list's {item type definition} "is not a special
+  type definition"; clause 3.1: "D.{member type definitions} does not
+  contain a special type definition". Such schemas are now refused with
+  `cos-list-of-atomic` and `cos-union-memberTypes`, as `xs:anyAtomicType`
+  already was. XSD 1.0 is unchanged. Every earlier release has the defect.
+- A restriction of a list type (also as the simple content of a complex
+  type) could set `whiteSpace` to `preserve` or `replace`: such a schema
+  compiled, and the list was still read collapsed. Datatypes §4.3.6: "For
+  all datatypes ·constructed· by ·list· the value of whiteSpace is collapse
+  and cannot be changed by a schema author" (whiteSpace valid restriction,
+  §4.3.6.4). Such schemas are now refused with `cos-st-restricts`. Every
+  earlier release has the defect.
+- A restriction of a list or union type whose base has `restriction` in its
+  {final} (`final="restriction"`, `#all`, or `finalDefault`) compiled; for
+  a list, the base's `final="list"` was checked instead. Structures
+  §3.16.6.2 Derivation Valid (Restriction, Simple) clauses 2.2.2.2 and
+  3.2.2.2: "B.{final} does not contain restriction". Such schemas are now
+  refused with `cos-st-restricts`, and `final="list"` on a list type no
+  longer stops its restriction. The same holds for a complex type's
+  `<simpleContent>` restriction without a `<simpleType>` of its own, of any
+  variety: it restricts the simple type of its base's content (§3.4.2.2), and
+  compiled even when that type was final for restriction. Every earlier
+  release has the defect.
+- A local attribute declaration, in a complex type or an attribute group,
+  could name a complex type as its `type` (`xs:anyType`, or a complex type
+  with simple content): `<xs:attribute name="a" type="xs:anyType"/>` there
+  compiled, while a global one was already refused. Structures §3.2.1: an
+  attribute declaration's {type definition} is "A Simple Type Definition
+  component" (§3.2.6.1 clause 1). Such schemas are now refused with
+  `a-props-correct`. Every earlier release has the defect.
+- A `fixed` value on a reference to an attribute declared without a type
+  was compared with the declaration's `fixed` value after collapsing white
+  space: `<xs:attribute ref="g" fixed=" x"/>` for a global
+  `<xs:attribute name="g" fixed="x"/>` was accepted. Structures §3.5.6
+  Attribute Use Correct clause 3 asks that the two values be identical; the
+  declaration's type is `xs:anySimpleType` (§3.2.2.1), whose values are the
+  literals as written (§3.1.4, the preserve case). Such schemas are now
+  refused with `au-props-correct`. The uses an attribute group contributes
+  were not checked against §3.5.6 at all (a `fixed="2"` on a reference to a
+  declaration fixed at `1`, or a `default` on it, compiled there), nor was a
+  local declaration's `default` or `fixed` in a group checked against its
+  type (§3.2.6.1 clause 2: `type="xs:int" default="x"`); they now are, as in
+  a complex type. The same holds under XSD 1.0 for an attribute of type
+  `xs:ID` (or derived) with a `default` or `fixed` value, which compiled in
+  a group; and a group no type used was not checked for two declarations of
+  one name (§3.6.6 clause 2) or, under XSD 1.0, for two `xs:ID`
+  attributes. Every earlier release has the defect.
+- A complex type restriction could drop an attribute's type by declaring
+  the attribute without one: with a base declaring `a` of `xs:int`, a
+  restriction with `<xs:attribute name="a"/>` compiled, and `a="x"` was
+  then valid for it. An attribute declaration without a type has
+  `xs:anySimpleType` (Structures §3.2.2.1), which is not derived from
+  `xs:int`; §3.4.6.3 Derivation Valid (Restriction, Complex) clause 4 asks
+  that the restriction's type be validly substitutable for the base's. Such
+  schemas are now refused with `derivation-ok-restriction`, and an
+  attribute group that `xs:redefine` restricts in the same way with
+  `src-redefine` (its clause 7.2.2 points to the same rule). Under XSD 1.1
+  the same holds for a name a restriction further up prohibited (its
+  ·locally declared type· is still the one the base declares): a type that
+  extends or restricts such a restriction and declares the attribute again
+  with a type not derived from the base's is now refused
+  (`cos-ct-extends`, `derivation-ok-restriction`; §3.4.6.2 clause 1.6).
+  Every earlier release has the defect.
+- Under XSD 1.1, an attribute that an attribute wildcard takes, with a
+  global declaration, was not checked against the type a base type declares
+  for its name: with a base type declaring `t:a` of `xs:int` and a lax
+  `xs:anyAttribute`, a restriction that prohibits `t:a`, and a global `t:a`
+  of `xs:string`, `<e t:a="x"/>` was valid. Structures 1.1 §3.4.4.2
+  (Element Locally Valid (Complex Type)) clause 5 asks of "each attribute
+  information item in E.[attributes]" as of each child that its ·governing
+  type definition· be "the same as, or … ·validly substitutable· for, the
+  ·locally declared type·", here `xs:int`. Such elements are now invalid
+  (`cvc-complex-type.5`); the tables leave such types to the validator. XSD
+  1.0 has no such clause. Every earlier release has the defect.
+- A substitution group member was taken in its head's place when a complex
+  type between the member's type and the head's blocked a method of the
+  derivation: with the head of type `TB`, `TE` extending `TB` with
+  `block="extension"`, and a member of type `TEE` extending `TE`, the member
+  was accepted. Structures §3.3.6.3 Substitution Group OK (Transitive)
+  clause 2.3 also excludes "the {prohibited substitutions} … of any
+  intermediate declared {type definition}s in the ·derivation· of
+  M.{type definition} from H.{type definition}"; such members are now
+  refused there, in the validator and in the tables. Every earlier release
+  has the defect.
+- A `pattern` on a union type was matched against the value with its white
+  space collapsed, whichever member type took the value: for a restriction
+  of `xs:string xs:int` with the pattern `\d+|[a-c]+`, `" abc"` and `"12 "`
+  were valid. Datatypes §4.3.6: "the normalization behavior of ·union·
+  types is controlled by the value of whiteSpace on that one of the ·basic
+  members· against which the ·union· is successfully validated" — here
+  `xs:string`, which keeps the spaces, so neither value matches. The
+  pattern is now matched against the value as that member normalizes it,
+  in the validator and in the tables (which answered `Valid` for both).
+  Every earlier release has the defect.
+- `block="restriction"` (also `#all`, and through `blockDefault`) did not
+  block an `xsi:type` naming a list or union type, a restriction of a list
+  or union type, or a member of a union: for an element of a list type `I`
+  with `block="restriction"`, `<i xsi:type="I2">1 2</i>` with `I2` a
+  restriction of `I` was valid, and so was `<u xsi:type="xs:int">1</u>` for
+  an element of a union type. The same held in substitution groups (a
+  member of type `xs:int` for a head of a union type with
+  `final="restriction"` was accepted). Structures §3.16.6.3, Type Derivation
+  OK (Simple): of the blocking keywords "only restriction is actually
+  relevant", and with restriction in the set no simple type is validly
+  derived from another (clause 2.1 governs every alternative of clause 2.2,
+  a union's membership included). Such `xsi:type`s are now refused with
+  `cvc-elt.4.3` and such substitution groups with `e-props-correct.4`;
+  `list`, `union` and `extension` in a blocking set no longer stop a simple
+  type's derivation. The same holds for a complex type with simple content
+  toward `xs:anyType` (its simple base must be derived given the same set,
+  §3.4.6.5 clause 2.3.2.2): `xsi:type` naming one on an element declared
+  without a type and with `block="restriction"` was valid. And the
+  membership clause's "{facets} … is empty" (clause 2.2.4.3) now reads a
+  union restriction's {facets} with those it inherits: `xsi:type="xs:int"`
+  on an element whose type restricts a patterned union without adding a
+  facet of its own was valid. Every earlier release has the defect.
+- A member of a member of a substitution group was kept out of the head's
+  place by the head's `final`: with a head `h` of type `TB` and
+  `final="extension"`, `m1` of type `TB` in `h`'s group and `m2` of type `TE`
+  (an extension of `TB`) in `m1`'s, `<m2/>` was refused where `h` is
+  expected. A head's {substitution group exclusions} limit its direct
+  members (Structures §3.3.6.1 e-props-correct.4); Substitution Group OK
+  (Transitive) (§3.3.6.3 clause 2.3) is decided by the head's {disallowed
+  substitutions} and the types' {prohibited substitutions} only. Such
+  members are now accepted, in the validator and in the tables. Every
+  earlier release has the defect.
+- The literals of an `xs:enumeration` on a type derived from `xs:QName` were
+  not checked when the schema was compiled, except for the empty literal: a
+  schema with `<xs:enumeration value="1abc"/>`, `"a:b:c"`, `":b"` or `"zz:b"`
+  with `zz` bound nowhere compiled, and a literal of U+1680 alone (a name
+  character, so a QName) was refused as empty. The same held for the
+  enumerations of a simple content restriction of QName or NOTATION
+  content, and for the QNames inside the literals of a list of QName and of
+  a union with a QName member. Datatypes §4.3.5.5
+  (enumeration valid restriction): "It is an ·error· if any member of
+  {value} is not in the ·value space· of {base type definition}", and a
+  QName literal maps to a value only as a QName whose prefix is bound where
+  it is written (§3.3.18). Such schemas are now refused with
+  `enumeration-valid-restriction`. Every earlier release has the defect.
+- Schema documents were read as if any Unicode white space were XML white
+  space: text such as `&#xA0;` or a literal U+3000 between the children of
+  element-only content (`<xs:sequence>`, `<xs:complexType>`, …) and in a
+  CDATA section there was taken as white space and accepted, and the
+  QName-valued attributes (`type`, `ref`, `base`, `itemType`,
+  `substitutionGroup`, `refer`), the lists `memberTypes`, `namespace`,
+  `notNamespace` and `notQName`, the derivation sets `block`, `final`,
+  `blockDefault` and `finalDefault`, and the `vc:typeAvailable` family were
+  trimmed or split at it: `type="&#xA0;xs:string"` named `xs:string`,
+  `type="&#x1680;xs:string"` used the prefix `xs` (U+1680 is a name
+  character, so the prefix is `&#x1680;xs`), `block="extension&#xA0;restriction"`
+  was two methods, and `namespace="urn:a&#xA0;urn:b"` allowed `urn:a`. XML 1.0
+  §2.3 `S` and Datatypes §4.3.6 (`whiteSpace` collapse) name four
+  characters, #x20, #x9, #xA and #xD; such schema documents are now refused
+  (`sch-props-correct`, `src-qname`, `src-resolve`), and a namespace list
+  is separated by those four only (a CDATA section in an XML 1.1 schema
+  document has its line ends normalized first, as text has). With this,
+  the values of those QName-valued attributes and the items of `notQName`
+  are checked as QNames — a prefix and a local part that are NCNames
+  (Datatypes §3.3.18): `type="xs:1bad"` was accepted by an XSD 1.0 set
+  where the declaration was not used, and `notQName="1abc"` always; both
+  are now refused. Every earlier release has the defect.
+- `xsi:type` values, `xs:QName` and `xs:NOTATION` values (in element
+  content, in attributes, as list items and union members, and as the
+  literals of their enumerations), `xsi:schemaLocation`,
+  `xsi:noNamespaceSchemaLocation` and `xml:base` were trimmed or split at
+  any Unicode white space, where XML Schema's white space is the four
+  characters #x20, #x9, #xA and #xD (Datatypes §4.3.6, `whiteSpace`
+  collapse). U+1680 is a name character, so `xsi:type="t:T&#x1680;"` named
+  the type `T` instead of `T&#x1680;`, `<q>&#x1680;a:b</q>` was read with
+  the prefix `a` instead of `&#x1680;a` (and accepted where only `a` is
+  bound), `a="&#x1680;:b"` was accepted as having nothing to resolve, and
+  `xsi:schemaLocation="urn:x&#xA0;x.xsd"` was read as two URIs. The public
+  `parse_qname` and `parse_qname_with_snapshot`, XPath's reading of a
+  lexical QName (`resolve-QName`, `QName`), and the `NMTOKENS`, `IDREFS` and
+  `ENTITIES` validators of `VALIDATOR_REGISTRY` (`a&#xA0;b` was two
+  `NMTOKEN`s) now trim and split at those four characters only. Every
+  earlier release has the defect.
+- A `dateTime` or `dateTimeStamp` value that ends the last day of the
+  largest year the validator holds, `2147483647-12-31T24:00:00`, was read as
+  the first instant of the year `-2147483648`: a release build accepted it
+  under `<xs:maxInclusive value="2000-01-01T00:00:00"/>`, as equal to a
+  `fixed` value or an enumeration of `-2147483648-01-01T00:00:00` and as a
+  duplicate of that value in a key, and a debug build panicked (also through
+  an XPath cast in an assertion, and through a generated module's
+  `validate`). Datatypes 1.1 §3.3.7.2: a time of `24:00:00` is the first
+  instant of the next day, whose year here is past the years the validator
+  holds; the value is now refused as a larger year
+  (`2147483648-01-01T00:00:00`) already was, with `cvc-datatype-valid` (an
+  XPath cast raises `FODT0001`), and a schema that writes it as a facet, an
+  enumeration or a value constraint is refused. Every earlier release has the defect.
+- Without the `xsd11` feature, a pattern facet accepted a value when one
+  branch of a `|` outside parentheses matched its start or its end, and read
+  `^` and `$` as anchors: `\d{5}|\d{5}-\d{4}` accepted `12345-67`, `123456`
+  and `x12345-6789`, `a|ab` accepted `abc`, and `^[A-Z]{2}$` accepted `AB`
+  (the pattern is `^`, two capital letters, `$`). Documents that were valid in
+  that build can now be invalid; a few go the other way (`abc$` now accepts
+  the value `abc$`). A pattern matches the whole value against the whole
+  regular expression, all its branches together (XSD 1.0 Part 2 Appendix F:
+  "\[1\] regExp ::= branch ( '|' branch )*", "the regular expression language
+  defined here implicitly anchors all regular expressions at the head and
+  tail"), and `^` and `$` outside a character class are normal characters
+  ("\[10\] Char ::= \[^.\\?*+()|#x5B#x5D\]"; XSD 1.1 Appendix G alike), as the
+  build with `xsd11` reads them. The two engines still differ on some atoms:
+  `\i`, `\c` and their complements (ASCII in the translation, the XML name
+  characters with `xsd11`), `\s` and `\S`, `.`, and under XSD 1.1 `\w` and
+  `\W`. With the whole value matched these differences show in more values:
+  `\c+|-` used to accept `Müller` because its first letter matched, and now
+  refuses it there. Under `RegexCompat::LenientMs` `^` and `$` stay anchors
+  and the whole value is matched too. Every earlier release has the defect.
+- `xs:base64Binary` accepts Base64 with white space between its characters,
+  so a value wrapped in lines is valid. Datatypes §3.3.16.2 allows a space
+  after each character but the last (`B64 ::= B64char #x20?`) and the type's
+  whiteSpace is `collapse`: "Any string compatible with either RFC can occur
+  in an element or attribute validated by this type". Every earlier release
+  rejected such a value (`Invalid symbol 32`); a value on one line, with white
+  space only around it, was always accepted. What the grammar excludes is
+  still invalid: a number of characters that is not a multiple of four, `=`
+  before the end, a last character with unused bits set, any other character.
+  The octets, and so `length`, `enumeration`, `fixed` and identity
+  constraints, do not depend on the spaces; a `pattern` sees them.
+- Line ends inside a CDATA section are normalized as they are in text (XML
+  1.0 and XML 1.1 §2.11, by the document's version): CR LF and a lone CR
+  become LF, and in an XML 1.1 document so do U+0085, U+2028 and CR U+0085.
+  A section holding `a`, CR, LF, `b` holds `a`, LF, `b`. The streaming
+  readers (`drive_quick_xml` and its variants), the typed document builder
+  and the document buffer (`BufferDocument`) kept the line ends as written:
+  a value with the pattern `a\nb` was refused, and `length` counted one
+  character more for each CR LF. Values checked by `length` now count one
+  character less per CR LF, and the text a `ValidationEventHandler` receives
+  in `on_text` for such a section, like the text node a `BufferDocument`
+  builds from it, holds LF. A section without a line end to translate is read
+  as before, without a copy. The navigator over a roxmltree tree already
+  normalized CR LF and CR; roxmltree reads an XML 1.1 document as XML 1.0
+  and keeps U+0085 and U+2028, in text, CDATA sections and attribute values
+  (see [Implementation Limits](doc/IMPLEMENTATION_LIMITS.md)). Every earlier
+  release has the defect.
+- White space in a CDATA section is character content, and an element whose
+  content type is empty (for example a complex type without content, with
+  attributes only, or whose particle has `minOccurs="0" maxOccurs="0"`)
+  takes none:
+  `<doc><![CDATA[ ]]></doc>` is invalid there, as `<doc> </doc>` already was
+  (XSD 1.0 cvc-complex-type clause 2.1; Structures 1.1 §3.4.4.2 clause 1.1:
+  "E has no character or element information item [children]"). The
+  streaming reader (`drive_quick_xml` and its variants, and the typed
+  document builder) accepted it; the navigator drivers refused it. Documents
+  that were valid become invalid; every earlier release has the defect.
+  `ValidationRuntime::validate_text` now reports `cvc-complex-type.2.1` for
+  white space under an empty content type, as `validate_whitespace` does; an
+  empty CDATA section adds no character and is no error there.
+- Element-only content takes XML white space only (#x20, #x9, #xD, #xA).
+  Structures 1.1 §3.4.4.2 clause 1.3 allows no character information item
+  "other than those whose [character code] is defined as a white space in
+  [XML 1.1]", and XSD 1.0 cvc-complex-type clause 2.3 says the same with
+  [XML 1.0 (Second Edition)]. Any other white space of Unicode, for example a
+  no-break space, U+3000, U+2028 or U+0085, between child elements (as text,
+  as a character reference or in a CDATA section) makes the document invalid;
+  it was taken for white space, in every reader. In a nilled element such a
+  character is now refused as any other character is (cvc-elt clause 3.2.1);
+  the streaming readers and the typed document builder accepted it in a CDATA
+  section. Documents that were valid become invalid; every earlier release
+  has the defect. In an XML 1.1 document a literal U+0085 or U+2028 is a line
+  end and becomes #xA first (XML 1.1 §2.11), in text and in CDATA sections,
+  so it is still white space there; written as a character reference it is
+  not. The navigator over a roxmltree tree reads an XML 1.1 document as XML
+  1.0, so over it the literal ones are refused too (see
+  [Implementation Limits](doc/IMPLEMENTATION_LIMITS.md)).
+  `ValidationRuntime::validate_whitespace` now validates text that holds any
+  other character as `validate_text` does, and `TextKind::Whitespace` is
+  reported to a `ValidationEventHandler` for text of XML white space only.
+- A nilled element (`xsi:nil="true"`) has no character children, white space
+  included, whatever its content type (XSD 1.0 cvc-elt clause 3.2.1;
+  Structures 1.1 §3.3.4.3 clause 3.2.3.1: "E has no character or element
+  information item [children]"): `<doc xsi:nil="true"> </doc>` is invalid for
+  an element with element-only content too, and white space in a CDATA section
+  inside a nilled `xs:string` is refused by the streaming readers as by the
+  navigators. Both were accepted. Documents that were valid become invalid;
+  every earlier release has the defect. An empty CDATA section, a comment or a
+  processing instruction is still no character. For a nilled element
+  `validate_text` and `validate_whitespace` report `cvc-elt.3.2.1` for any
+  character, and no content-type error: `cvc-complex-type.2.1` (empty
+  content) and `cvc-complex-type.2.3` (element-only content) were reported
+  for such characters besides `cvc-elt.3.2.1`, or, for white space in empty
+  content, instead of it.
+- An `xsi:nil` value with white space around it (`xsi:nil=" true "`, or a
+  tab or line end before or after it) nils the element: the attribute is an
+  `xs:boolean`, whose white space is collapsed (Datatypes §3.3.2). The value
+  was compared as written, so such an element was not nilled and its content
+  was checked against its type: `<doc xsi:nil=" true "/>` was refused where
+  the type requires a child, and a child or a `fixed` value was taken.
+  Documents that were invalid become valid and the other way round; every
+  earlier release has the defect.
+- A `fixed` value of a type whose values can be `xs:QName`s (also a union
+  with such a member type, or a list of one) is compared with the instance by
+  value, the literal read with the namespace bindings of its declaration
+  (Structures §3.3.4.3 clause 5.2.2.2.2, §3.2.4.3 clause 4). The comparison
+  used to accept equal spellings first, and read the literal without those
+  bindings when the instance held no QName. For a union of a QName
+  enumeration and `xs:string`, with `fixed="q:k"`: an instance `q:k` that is
+  the other kind of value (a QName where the fixed value is the string, or
+  the string where it is a QName) was accepted and is now rejected
+  (`cvc-attribute.4`, `cvc-elt.5.2.2`); with `xs:token` as the member type,
+  ` q:k ` with white space was rejected though it is the fixed token, and is
+  now accepted. XSD 1.0 compares an element with the canonical form of the
+  value, as before; under a union it now normalizes that form with the white
+  space of the member type the element's value was read as, where it used to
+  validate the form against the members again, without bindings (seen under
+  an `xsi:type`: a fixed string ` q:k ` rejected, `q:k` accepted). A list
+  with a QName and a date/time member whose seconds have more fraction digits
+  than a value holds is compared with the seconds as written for an attribute
+  too. A typed document (`xsd11`) gives a value of such a union the white
+  space of the member type the run read it as: a string member keeps its
+  spaces, a QName member written with another prefix loses them.
+- Schema: an attribute use, or a restriction, that repeats the `fixed` value
+  of a type with QName values is compared with the declaration's value, each
+  literal read with the bindings where it is written (Attribute Use
+  Properties Correct, Structures §3.5.6 clause 2). `fixed="q:k"` on a use
+  that binds `q` to another namespace, making it the string member of a union
+  where the declaration has the QName, was accepted and is now an error
+  (`au-props-correct`).
+- XSD 1.1: one validation run has one current dateTime (Structures §3.13.4.2
+  clause 6: "The current dateTime is ·implementation-defined·, but is
+  constant during an ·assessment· episode"). Every assertion (`xs:assert`, an
+  `xs:assertion` facet of an attribute's, an element's, a list item's or a
+  union member's type) and every type alternative of a run reports the run's
+  instant — the host's, or the system clock read the first time one of them
+  asks for it — where each used to read the clock for itself. The
+  assertion's data model no longer validates a value again with another
+  clock either: it files the ids and idrefs the run accepted, gives a value
+  of a union whose assertions read the current dateTime the whitespace of
+  the member the run took, and computes the typed values it needs (`$value`,
+  `fn:data`, also of the nodes `fn:id` and `fn:idref` return) with the run's
+  instant. So a verdict no longer depends on how fast the document arrives:
+  an `xs:ID` type with an assertion valid until a deadline, read with a pause
+  past the deadline between two ids, used to accept both ids and then fail
+  `exists(id('one')) and exists(id('foo'))`. A typed build
+  (`build_typed_document_with`, or a `TypedBuilderHandler` driven with
+  `drive_quick_xml_with`) holds what its run found — ids, such a union's
+  whitespace, defaulted attributes — with or without
+  `BUILD_PSVI_TYPED_VALUES`.
+- XSD 1.1: a schema set's own literals — an enumeration's values, a value
+  constraint's {value}, the literals of its schema-time checks — are read at
+  one instant of the set's own (the system clock, read the first time one of
+  them needs it), so that a literal whose type's assertion reads the current
+  dateTime has one value per schema set. It used to be read again on each use
+  with the system clock: an enumeration of a simple content restriction of a
+  union, or a `fixed` value checked under the declared type and under an
+  `xsi:type`, could give two verdicts for one schema set and one instant.
+  For a type one of whose `xs:assertion` facets calls `fn:current-dateTime`,
+  `fn:current-date` or `fn:current-time` — and for no other type — a `fixed`
+  value is compared by value with the {value} the schema set recorded, read
+  with the bindings of its declaration, and an empty element takes the
+  {lexical form} the schema set recorded (Structures §3.3.5.4 clause 1.1),
+  as a defaulted attribute does. Value constraints of every other type are
+  handled as before, whatever XPath expressions the schema set has.
+- XSD 1.1 and XPath (`xsd11`): under the `i` flag (`fn:matches`, `fn:replace`,
+  `fn:tokenize`), a repetition followed by a literal no longer rejects matches:
+  `fn:matches("file.XML", ".*\.xml", "i")` is true, and so are `.*1` on "a1"
+  and `\S+@\S+` on "a@b" (regexml-fork 0.4).
+- With `xsd11`, a pattern (`xs:pattern` or an XPath regular expression) whose
+  repetition counts are near the largest `usize` (`(ab){1,9223372036854775807}`)
+  no longer gives wrong answers or panics (regexml-fork 0.4).
+- Without the `xsd11` feature, a character class of a pattern means what XSD
+  says where the `regex` crate's class syntax reads it otherwise, as the
+  `xsd11` build always did:
+  - a class or subtrahend that starts with `:` is a class of characters, not an
+    ASCII class: `[a-z-[:^alpha:]]` is a–z without `:`, `^`, `a`, `l`, `p` and
+    `h` (it matched all of a–z), and `[a-z-[:alpha:]]` matches `b` (it matched
+    nothing);
+  - `&` and `~` in a class are characters: `[a&&b]` matches `a`, `&` and `b`
+    (it was an empty intersection), and `[a~~b]` matches `~` too;
+  - a class with two hyphens in a row that are not a hyphen before a
+    subtraction (`[a--b]`, `[--a]`), a `[` inside a class that does not start a
+    subtraction (`[a[b]]`, `[[:alpha:]]`), or anything after a subtraction's
+    subtrahend (`[a-z-[b]c]`) is an invalid pattern, as in the `xsd11` build
+    (the `regex` crate read them as a set difference, a union and a union).
+  `regex_convert::convert_xml_pattern` writes these forms out the same way.
+- Values that were accepted are now rejected: `xs:integer`,
+  `xs:nonNegativeInteger`, `xs:positiveInteger`, `xs:nonPositiveInteger`,
+  `xs:negativeInteger` and the types restricting them took `_` between or after
+  the digits (`1_000`, `1_`, `10_000_000`, `-1_0`) and read it as the number
+  without it. This affected element and attribute values, `default` and
+  `fixed` values, facet values, the XPath casts and constructor functions to
+  every integer type (`xs:long('1_000')` too), and
+  `TypeConverter::to_integer`. Datatypes 1.1 §3.4.13.1: "a finite-length
+  sequence of one or more decimal digits (#x30-#x39) with an optional leading
+  sign".
+- Values that were accepted are now rejected: an `xs:time`, `xs:dateTime` or
+  `xs:dateTimeStamp` of hour 24 with a fraction of more than 28 digits that are
+  not all zero (`24:00:00.00000000000000000000000000001`). The end of the day
+  is `24:00:00` with zeros only after the point (Datatypes 1.1 §D.2.2,
+  `endOfDayFrag`), however many there are. Valid values whose seconds have
+  more digits than the typed value holds still give the `xs-seconds-capacity`
+  warning.
+- Values that were accepted are now rejected: the XPath casts and constructor
+  functions from `xs:string` or `xs:untypedAtomic` to the numeric types,
+  `xs:boolean`, the date, time and duration types, `xs:hexBinary` and
+  `xs:base64Binary` removed any Unicode white space around the value
+  (U+00A0, U+3000, U+2028, U+0085, …), so `xs:integer` of a no-break space
+  and `1` was 1. Only
+  the XML white space #x20, #x9, #xD, #xA is removed now, as the `collapse`
+  white space normalization says (F&O 1.0 §17.1.1). A cast to `xs:anyURI`
+  keeps such characters in the value instead of dropping them. The same holds
+  for `TypeConverter::to_integer`, `to_decimal` and `to_double`.
+- Values that were accepted are now rejected: `TypeConverter::to_double` read
+  an `xs:untypedAtomic` as Rust's `f64` parser does (`inf`, `infinity`, `nan`
+  in any case); it now reads the `xs:double` lexical space (`INF`, `-INF`,
+  `NaN`, or a numeral). `XPathEvaluator::run_number` gives `NaN` for a string
+  or node result that is not an `xs:double` lexical form, as `fn:number` does
+  (it gave infinity for `inf` and `Infinity`), and 1 and 0 for `true()` and
+  `false()` (it gave `NaN`).
+- `TypeConverter::to_integer` (and `TypeConverter::cast` to `xs:integer`) of an
+  `xs:float` or `xs:double` beyond the range of `i64` gives the exact integral
+  part (`1e20` is 100000000000000000000); it gave ±9223372036854775807.
+- Schemas that were accepted are now rejected: a `length`, `minLength`,
+  `maxLength`, `totalDigits` or `fractionDigits` value with two signs (`++5`)
+  or with white space other than #x20, #x9, #xD, #xA around it.
+  The other way round, `minOccurs` and `maxOccurs` now accept XML white space
+  around the value (`minOccurs=" 1 "`, `maxOccurs=" unbounded "`) and a `+`
+  before a number beyond `u32` (`maxOccurs="+79228162514264337593543950335"`),
+  as `xs:nonNegativeInteger` does; they were schema errors.
+- `vc:minVersion` and `vc:maxVersion` are `xs:decimal` values compared with
+  the processor's version exactly (Structures §4.2.2): they were read as `f64`,
+  so `vc:minVersion="1.1000000000000000001"` kept the element under XSD 1.1.
+  Schemas that were accepted are now rejected under XSD 1.1: a value that is
+  not an `xs:decimal` lexical form (`inf`, `NaN`, `1e0`) is a schema error;
+  under XSD 1.0 such a value is ignored (`inf` and `NaN` excluded the element).
+- An element whose `vc:maxVersion` equals the processor's version is now
+  ignored; it was kept. Structures §4.2.2: "If V is less than the value of
+  vc:minVersion, or if V is greater than or equal to the value of
+  vc:maxVersion, then the element on which the attribute appears is to be
+  ignored". Under XSD 1.1 a declaration marked `vc:maxVersion="1.1"` and its
+  replacement marked `vc:minVersion="1.1"` were both kept, a duplicate
+  declaration; now only the second is. Under XSD 1.0 `vc:maxVersion="1.0"`
+  now removes the element.
+- Without the `xsd11` feature, under XSD 1.0, a complex type that extends a
+  type whose content is an empty `xs:all` (`<xs:all/>`, also with
+  `minOccurs="0"`) by a reference to a named `xs:all` group made the group's
+  elements optional and let one stand in for another, so instances that leave
+  out a required element were accepted: `<doc/>` for W3C `mgZ003` and
+  `mgO007`, `<doc><e1/><e1/></doc>` for a group of `e1` and `e2`. XSD 1.0
+  §3.4.2 (clause 3.2.2: "If the type definition ·resolved· to by the ·actual
+  value· of the base [attribute] has a {content type} of empty, then a pair
+  as per clause 3.1.2 above"): the content type is the group, each element as
+  often as the group declares it. The build with `xsd11`, and XSD 1.1 in
+  either build, compiled it so; every earlier release has the defect.
+- A particle with `minOccurs="0" maxOccurs="0"` takes part in neither Unique
+  Particle Attribution nor Element Declarations Consistent: such an
+  `<element>`, `<group ref>`, `<all>`, `<choice>`, `<sequence>` or `<any>`
+  "corresponds to no component at all" (Structures §3.3.2, §3.7.2, §3.8.2,
+  §3.10.2). Schemas that were refused are now accepted, in every build and
+  under both versions: an `xs:all` with such an `e1` beside a live `e1`, or
+  beside a live element whose substitution group it belongs to ("UPA
+  violation"); a content model of any compositor, also through a group
+  reference, a nested compositor or an extension, with such a declaration of
+  `e1` whose type differs from a live `e1`'s (`cos-element-consistent`); under
+  XSD 1.1, an `xs:all` with such a wildcard beside a wildcard it overlaps.
+  With the `xsd11` feature the type-table rules of Element Declarations
+  Consistent (`xs:alternative`, §3.8.6.3) leave such elements and wildcards
+  out too, so a restriction that forbids by `maxOccurs="0"` an `e1` that has a
+  type table in the base is accepted. A model group definition that is
+  referenced only from such a particle, by a reference with
+  `minOccurs="0" maxOccurs="0"` or from inside a compositor with it, is still
+  checked for Element Declarations Consistent on its own. `maxOccurs="0"` with
+  the default `minOccurs` is still an error (`p-props-correct`).
+- XSD 1.1 (`xsd11`): an element matched by a lax or strict wildcard is checked
+  against the type of a declaration of its name that the content model
+  contains (cvc-complex-type clause 5, Structures §3.4.4.1), and a declaration
+  in a particle with `minOccurs="0" maxOccurs="0"` is contained nowhere: it no
+  longer counts. Documents that were invalid are now valid. With `<xs:element
+  name="e1" type="xs:int" minOccurs="0" maxOccurs="0"/>` beside `<xs:any
+  processContents="lax"/>` and a global `e1` of type `xs:string`, `<e1>x</e1>`
+  was refused (`cvc-complex-type.5`); beside a live `e1` of type `xs:string`
+  the verdict depended on which of the two declarations came first.
+- Element Declarations Consistent (Structures §3.8.6.3) is checked for every
+  model group definition on its own, whether a content model references it or
+  not: a group whose two `e1` declarations have different types is refused
+  (`cos-element-consistent`) when no type uses it too, and with the `xsd11`
+  feature, under XSD 1.1, so is a group that breaks the type-table rule.
+  Schemas that were accepted are now refused; every earlier release accepted
+  them.
+- With the `xsd11` feature, an XSD 1.0 schema with a wildcard inside `xs:all`
+  is refused for the XSD 1.0 reason (`cos-all-limited`), as without the
+  feature. The XSD 1.1 check of a restriction of an all group that keeps a
+  wildcard admitting a removed element's name (W3C `wild069`) ran for XSD 1.0
+  schema sets too: it named `cos-element-consistent` there, and
+  `load_and_process_schema` without inline types assembled refused such a
+  schema that the build without the feature accepts at that stage. It now runs
+  for XSD 1.1 schema sets only.
+- Under XSD 1.0 the {content type} of an extension is decided once, as §3.4.2
+  says, for the derivation checks and the content model alike, and All Group
+  Limited is applied to it. A base whose content is an empty `<xs:sequence/>`,
+  `<xs:all/>` or `<xs:choice minOccurs="0"/>`, or a particle with
+  `minOccurs="0" maxOccurs="0"`, has an empty content type (clauses 2.1.2,
+  2.1.3), so an extension's own content is its content type (clause 3.2.2), an
+  all group with each element as often as the group says. Before, over an
+  empty `<xs:sequence/>` or `<xs:choice minOccurs="0"/>`, a reference to an all
+  group made its elements optional (`<doc/>` was valid for a required `e1`)
+  and, in a group of two or more, let one stand in for another
+  (`<doc><e1/><e1/></doc>` was valid for a required `e1` and `e2`); an inline
+  `<xs:all>` over `<xs:sequence/>`, `<xs:all/>` or a particle with
+  `minOccurs="0" maxOccurs="0"`, an inline `<xs:choice>` over `<xs:all/>`, and
+  a mixed extension of an empty `<xs:sequence/>` or `<xs:all/>` were refused.
+  An extension that puts an all group into the sequence of clause 3.2.3 is
+  now refused, where it was accepted: an all group, inline or referenced,
+  extended by a non-empty sequence; a reference to an all group extended by
+  one; a reference to an all group extending a base that references an empty
+  all group, a mixed empty base, a base `<xs:choice/>` with the default
+  `minOccurs`, or a sequence; and a mixed extension without content of its
+  own (attributes only, or a particle with `minOccurs="0" maxOccurs="0"`) of
+  a mixed type whose content is an all group, as its effective content is an
+  empty sequence (clause 2.1.4), not empty (XSD 1.1 accepts this one,
+  §3.4.2.3.3 clause 4.2.3.1). An all group extended by a particle with
+  `minOccurs="0" maxOccurs="0"` that holds a defaulted element keeps the
+  base's content type (clause 3.2.1); every element of the group was
+  optional. Under XSD 1.1 an inline `<xs:all>` over an empty `<xs:sequence/>`
+  or `<xs:choice minOccurs="0"/>` or over a particle with `minOccurs="0"
+  maxOccurs="0"`, and an inline `<xs:choice>` over `<xs:all/>`, are accepted
+  too (§3.4.2.3.3 clause 4.2.1); they were refused.
+- Under XSD 1.0 a complex type whose content is an empty `<xs:sequence/>`,
+  `<xs:all/>` or `<xs:choice minOccurs="0"/>`, and that is not mixed, has
+  empty content (§3.4.2 clauses 2.1.2, 2.1.3, 2.1.5), as a type without
+  content has, so white space in such an element is invalid (cvc-complex-type
+  clause 2.1); it was read as element-only content and accepted. An extension
+  whose own content is such an empty compositor keeps the base's content type
+  (clause 3.2.1), so it is empty over an empty base. Such an element's typed
+  value is the empty sequence (XPath `data()` gave FOTY0012), and
+  `inspect_content_model` reports `ContentType::Empty` for its type
+  (`SourceView::content_type`; it said `ElementOnly`);
+  `SchemaValidator::describe_content_model` describes a model compiled on
+  demand, as for every type with empty content. Under XSD 1.1 these types
+  were read so already.
+- Under XSD 1.1 the placement of an all group in an extension follows the
+  base particle of §3.4.2.3.3 clause 4.2.3, with All Group Limited
+  (§3.8.6.1): an all group reached through `<xs:group ref>` is placed as one
+  written inline is; and a base without a particle, or whose particle is
+  explicitly empty (an empty `<xs:sequence/>` or `<xs:all/>`, an empty
+  `<xs:choice minOccurs="0"/>`, or `minOccurs="0" maxOccurs="0"`), has the
+  empty sequence of clause 3.1.1 (mixed) or 6.2 (open content) as its base
+  particle, no all group. Now refused, as clause 4.2.3.3 puts an all group
+  into a sequence: an all group, inline or referenced, extending a mixed base
+  without a particle (attributes only too), an empty base with
+  `<xs:openContent>`, or a mixed base of such an explicitly empty particle; a
+  reference to an all group extending a base `<xs:choice/>` with the default
+  `minOccurs`, a mixed empty `<xs:sequence/>`, an empty `<xs:sequence/>` with
+  `<xs:openContent>`, or a sequence with an optional element; and a base that
+  references an empty all group extended by a choice or a sequence. These
+  were accepted; over the mixed, open or optional bases every instance tried
+  was valid, `<doc/>` and `<doc><e1/><e1/></doc>` for a required `e1`
+  included. Now accepted: a mixed base `<xs:all/>`, or a mixed base whose
+  `<xs:all>` has `minOccurs="0" maxOccurs="0"`, extended by a choice, which
+  was refused; and, with the `xsd11` feature, a base that references an all
+  group extended by an inline `<xs:all>`, the two groups merged (clause
+  4.2.3.2), which was refused. Without the feature the merging matcher is not
+  compiled, so a merge through a reference is refused there: an inline all
+  group extended by a reference to one was accepted with the groups'
+  constraints lost.
+- Derivation Valid (Extension) compares the content types of an extension and
+  its base (cos-ct-extends clause 1.4: a base whose content type is empty
+  takes any extension, otherwise "Both {content type}s must be mixed or both
+  must be element-only"), not the types' own `mixed` flags, and so does the
+  check that a mixed restriction has a mixed base. Now refused: a base
+  `<xs:complexType mixed="true"/>`, whose content type is mixed with an empty
+  sequence, extended by an element-only sequence or choice; an element-only
+  extension of a type that has a mixed content type from its own base without
+  adding content; under XSD 1.0 an element-only extension of a type whose
+  simple content comes through a `<complexContent>` extension without content
+  (clause 1.4.1 takes the same simple content only); and under XSD 1.1 a mixed
+  extension of `<xs:complexType/>` that a `<xs:defaultOpenContent
+  appliesToEmpty="true">` makes element-only (§3.4.2.3.3 clause 6.2). Now
+  accepted: a mixed extension, or a mixed restriction, of a type whose mixed
+  content type comes from its own base; and under XSD 1.1, as under XSD 1.0,
+  a mixed extension of a base whose particle is explicitly empty
+  (`<xs:sequence/>`, `<xs:choice minOccurs="0"/>`, a compositor with
+  `maxOccurs="0"`). Under XSD 1.1 an extension that adds only open content
+  (its own `<xs:openContent>`, or a `<xs:defaultOpenContent
+  appliesToEmpty="true">`) keeps the mixed content type of its base
+  (clauses 4.2.2 and 6.2): text in it was refused and is now valid, and its
+  content type in the PSVI is mixed, so in a typed document such an element
+  has its text as typed value rather than none. A `default` or `fixed` value
+  follows the content type as well (Element Default Valid (Immediate)): it is
+  accepted on an element whose type extends a mixed type, or a type with
+  simple content, without content of its own (clause 2.1: "its {content type}
+  must be a simple type definition or mixed"; the value is checked against
+  that simple content, facets included), and refused on mixed content whose
+  particle is not emptiable (XSD 1.0 clause 2.2.2, Structures 1.1 clause
+  2.2), which was accepted. Under XSD 1.0 it is refused too where the simple
+  content of a complex type is or derives from `xs:ID` (Element Declaration
+  Properties Correct: "the {type definition} or {type definition}'s {content
+  type}"), which was accepted. Schemas that were accepted are now refused,
+  some refused ones are accepted, and documents that were invalid become
+  valid; every earlier release has the defect.
+- The simple type of a complex type's simple content is read to the end of
+  the type's derivation chain, and through the `<xs:simpleType>` child of a
+  `<xs:simpleContent>` restriction where there is one (Structures 1.1
+  §3.4.2.2 clause 1.1, XSD 1.0 §3.4.2: that type, not the base's, is what the
+  content type restricts). The rules that read it gave up after 50 types and
+  looked at the base only:
+  - XSD 1.0, Element Declaration Properties Correct clause 5 ("If the {type
+    definition} or {type definition}'s {content type} is or is derived from
+    ID then there must not be a {value constraint}"): a `default` or `fixed`
+    value was accepted where a restriction's inline `<xs:simpleType>`
+    derives from `xs:ID` over other content (`xs:string`, a mixed base), and
+    at the end of a chain of more than 50 types over `xs:ID` content. Both
+    are now refused. The error of this rule names the constraint
+    `e-props-correct.5`; it said `e-props-correct.4`, which is the clause on
+    substitution groups and stays the name of that check.
+  - Derivation Valid (Restriction, Complex), XSD 1.0 clause 5.2.2.1,
+    Structures 1.1 clause 2.2.2.1: the inline `<xs:simpleType>` of a
+    restriction must be derived from the simple type of the base's content.
+    Only the varieties were compared, and against the type at the root of
+    the base's chain: a restriction of `xs:int` content by an inline
+    restriction of `xs:string` was accepted (and `<doc>x</doc>` was valid),
+    as was an inline type that is derived from the root of the chain but not
+    from the base's own inline type. Such schemas are now refused under
+    both versions.
+  - The facets of a restriction over a base whose own inline type is, say,
+    a restriction of `xs:string` on top of `xs:anySimpleType` content were
+    refused as not applicable to `xs:anySimpleType`; they are now accepted
+    and applied.
+  - XSD 1.0: a value constraint on an element whose type has the simple
+    content of a restriction with an inline type through a mixed
+    `<xs:complexContent>` extension is checked against that inline type; a
+    value outside it was accepted.
+
+  Every earlier release has these.
+- Without the `xsd11` feature, an XSD 1.1 schema set refuses every extension
+  that merges two all groups (Structures 1.1 §3.4.2.3.3 clause 4.2.3.2),
+  written inline or through group references, with a
+  `SchemaError::FeatureError` that names the feature: the merging matcher is
+  compiled with the feature only, and without it the merged group was
+  validated without the all groups' constraints (`<doc/>` was valid for
+  required elements). Earlier releases accepted most such schemas in that
+  build. Nothing changes with the feature or under XSD 1.0.
+- Without the `xsd11` feature, an XSD 1.1 schema set keeps the all group of a
+  base type under an extension whose own `<xs:sequence>`, `<xs:choice>` or
+  `<xs:all>` has `maxOccurs="0"` and holds an element with a `default` or
+  `fixed` value. Such an extension has no content of its own (Structures 1.1
+  §3.4.2.3.3 clause 2.1.4) and its content type is its base's (clause 4.2.2),
+  but the kept group was taken for content, and the base's all group was then
+  validated without its constraints: for a base `<xs:all>` of two required
+  elements, `<doc/>`, one of the two alone, and one of them twice were valid,
+  for the validator and for a validation plan. They are now invalid, as they
+  are with the feature and under XSD 1.0. In the same build an `<xs:all
+  minOccurs="0" maxOccurs="0">` there whose members use XSD 1.1 (a member
+  with `maxOccurs` above 1) was refused and is now accepted. With the feature,
+  one schema that was accepted is now refused, as it already was over every
+  other base: a `<xs:group ref>` that resolves to no group, inside such a
+  `maxOccurs="0"` group in an extension of an all-group base. Every earlier
+  release has the defect.
+- A type at the end of a long derivation chain is read as its whole chain
+  defines it. Walks along a chain of types stopped after a fixed number of
+  links (64 or 100) and then answered as if the chain had ended there:
+  - A simple type 100 or more restrictions away from its built-in datatype
+    was validated as no datatype at all: every value was valid (`<doc>x</doc>`
+    for a chain over `xs:int`), also as a list's item type or a union's
+    member type; a `default` outside the type was accepted; its values were
+    not entered in the ID/IDREF table (one `xs:ID` twice, an `xs:IDREF` to no
+    ID were valid); and `fixed` values, the fields of identity constraints
+    and XSD 1.1 assertions read the value as a string (`01` was not the
+    `fixed` value `1`, two fields `1` and `01` were not one key).
+  - A facet of a type more than 100 links up was not applied: three items
+    were valid under a list's `maxLength` of 2, and a restriction at the end
+    of the chain could widen such a facet.
+  - From about 64 links, a facet that does not apply to the chain's datatype
+    was accepted, as was a `<xs:simpleContent>` restriction that widens a
+    bound of its base's content; from about 100, an enumeration written with
+    white space on a restriction of such a complex type matched no document,
+    and Element Declarations Consistent did not reach the particle of a base
+    more than 100 extensions away (one element name with two types was
+    accepted).
+  - An XPath cast or constructor to a schema type more than 256 links from
+    its built-in datatype was not found.
+
+  The default nesting limit (`SchemaSet::max_depth`, 128) refuses longer
+  chains, so by default chains of about 64 to 127 types were affected, and
+  every longer one where a caller raised the limit. The walks now run to the
+  end of the chain, with no work added per validated value. A simple type
+  that is derived from no built-in datatype (a compiled schema set holds
+  none) now has no valid value, where every value was valid. Documents that
+  were valid become invalid, a few invalid ones become valid, and schemas
+  that were accepted are refused; every earlier release has the defect.
+- A restriction of a list or union type is a list or a union whatever the
+  order of the definitions in the schema document (Datatypes 1.1 §4.1.2: a
+  restriction has the {variety}, {item type definition} and {member type
+  definitions} of its base). The structure reached a type whose base is
+  defined after it, but not one whose base's base is. With three such
+  restrictions written derived type first, the last one was validated as no
+  datatype at all and every value was valid (`<doc>x</doc>` for a union of
+  `xs:int` and `xs:boolean`, `1 x` for a list of `xs:int`); with two, a union
+  had no member types and refused every value, and a list had no item type
+  and took every value. Such types are now the list or union their chain
+  defines. Documents that were valid become invalid, and some that were
+  invalid valid; every earlier release has the defect.
+- A union's member types are each listed once. Every type named in
+  `memberTypes` was a member twice, and a `<xs:simpleType>` child beside
+  them more often still, so a walk over unions nested in unions visited each
+  level at least twice: refusing a value that no member accepts took 1.6 s
+  for unions nested 20 deep, twice that for each level more, and it now
+  takes microseconds at any depth. No verdict changes;
+  `SimpleTypeDefData::resolved_member_types` is shorter for such unions.
+
+### Performance
+
+- The patterns of a `<simpleContent>` restriction are compiled once, with
+  the schema, instead of at every value: streaming validation of 2,000 such
+  values with one pattern executes 23 million instructions instead of 147
+  million.
+- A value of a date, time, duration, boolean or binary type with an
+  `enumeration` facet is matched without parsing the enumeration's literals
+  when it is written as one of them (it then has that literal's value); a
+  value written otherwise is compared in the value space as before. Streaming
+  validation of 2,000 `xs:date` values against an 84-value enumeration
+  executes 26 million instructions instead of 211 million. The verdicts are
+  unchanged.
+- With `xsd11`, `xs:pattern` facets (XSD 1.0 and 1.1) are checked faster and
+  without allocating: regexml-fork 0.4 answers whole-string matches of up to
+  127 characters from sets of positions instead of backtracking. Streaming
+  validation of a 990-item NF-e document, whose schema has 74 patterns, takes
+  33 ms instead of 51 ms.
+- On the README benchmark corpus, streaming validation and building a
+  `BufferDocument` execute about 2 % more instructions, and validation over
+  roxmltree the same number: quick-xml 0.42 checks every event for UTF-8 as it
+  reads, which makes reading alone about a quarter slower than with 0.41
+  ([quick-xml issue 1039](https://github.com/tafia/quick-xml/issues/1039)).
+  In time the three README rows stay within run-to-run spread of
+  0.3.1's (237 / 214 / 297 ms against 229 / 214 / 293 ms, measured alternately
+  in one session on 2026-11-10).
+- The readers that read a document in memory in place (see *Added*) skip
+  quick-xml's copy of every event into a buffer. On the README benchmark
+  corpus, streaming validation and building a `BufferDocument` execute about
+  1.5 % fewer instructions with them than with the `BufRead` functions
+  of the same build, and the well-formedness reader alone 12 % fewer; in time
+  that is under 1 %, inside run-to-run spread. Streaming validation of a
+  990-item NF-e document executes 0.7 % fewer. Schema documents are read the
+  same way.
+- The reader loop of streaming validation drops each event's payload where it
+  is handled, and the type-alternative step of XSD 1.1 is kept out of the
+  end-of-attributes step of elements that have no type alternatives. This
+  takes back instructions that the fixes of this release add to each
+  validated element: built with one codegen unit, the validator executes as
+  many per document as before those fixes. The verdicts are unchanged.
+
 ## [0.3.2] - 2026-11-24
 
 This release removes no public item and changes no signature. It has two
@@ -160,7 +1345,7 @@ passed. The XSD 1.1 suite (2,313 of 2,319) and the XPath 2.0 tests of XQTS
 
 See [Upgrading to 0.3](doc/UPGRADING_0_3.md) for every item below with the
 0.2.x and the 0.3 code, and the verdict changes users will see;
-[What's New in 0.3](doc/WHATS_NEW.md) is the short overview.
+[What's New in 0.3](doc/WHATS_NEW_0_3.md) is the short overview.
 
 **Error and view types**
 
@@ -844,7 +2029,7 @@ See [Upgrading to 0.3](doc/UPGRADING_0_3.md) for every item below with the
   whose type is or can hold `xs:ID`, `xs:IDREF`, `xs:QName` or `xs:NOTATION`
   values.
 - The guides in `doc/` are compiled and run with the crate's doctests, and
-  two are new: [What's New in 0.3](doc/WHATS_NEW.md) and
+  two are new: [What's New in 0.3](doc/WHATS_NEW_0_3.md) and
   [Upgrading to 0.3](doc/UPGRADING_0_3.md).
 - docs.rs builds the documentation with every feature (`all-features = true`),
   so the asynchronous loading API (`async`: `AsyncSchemaLoader`,
@@ -3205,7 +4390,8 @@ Performance-focused release. No breaking changes to the public API.
 Initial release: XML Schema (XSD 1.0/1.1) validator with PSVI and a built-in
 XPath 2.0 engine.
 
-[Unreleased]: https://github.com/semyonc/xsd-schema/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/semyonc/xsd-schema/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/semyonc/xsd-schema/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/semyonc/xsd-schema/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/semyonc/xsd-schema/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/semyonc/xsd-schema/compare/v0.2.3...v0.3.0

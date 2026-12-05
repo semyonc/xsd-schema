@@ -27,7 +27,9 @@ use crate::regex_convert::lenient_ms_preprocess;
 use crate::regex_convert::rewrite_xsd10_category_escapes;
 use crate::regex_convert::validate_xml_pattern_syntax;
 #[cfg(not(feature = "xsd11"))]
-use crate::regex_convert::{convert_xml_pattern, try_convert_xml_pattern, ConvertOptions};
+use crate::regex_convert::{
+    convert_xml_pattern, try_convert_lenient_pattern, try_convert_xml_pattern, ConvertOptions,
+};
 use crate::schema::model::{RegexCompat, XsdVersion};
 #[cfg(not(feature = "xsd11"))]
 use regex::Regex;
@@ -247,9 +249,10 @@ impl PatternFacet {
     /// `regex_compat` controls grammar leniency: `Strict` enforces XSD
     /// Part 2 §F/§G; `LenientMs` first applies [`lenient_ms_preprocess`]
     /// to drop `(?#…)` comments common in .NET-authored schemas and skips the
-    /// strict grammar checks. With the `xsd11` feature, `^` and `$` are
+    /// strict grammar checks. `^` and `$` outside a character class are
     /// ordinary characters under `Strict`, as §F/§G define them, and anchors
-    /// under `LenientMs`, whose patterns the engine reads in its XPath dialect.
+    /// under `LenientMs` (with the `xsd11` feature its patterns are read in the
+    /// engine's XPath dialect). Under both the whole value is matched.
     pub fn new(
         value: String,
         source: Option<SourceRef>,
@@ -296,11 +299,15 @@ impl PatternFacet {
                 XsdVersion::V1_0 => ConvertOptions::xsd_v1_0(),
                 XsdVersion::V1_1 => ConvertOptions::xsd(),
             };
-            let rust_pattern = try_convert_xml_pattern(&effective, opts).map_err(|message| {
-                FacetError::InvalidPattern {
-                    pattern: self.value.clone(),
-                    message,
-                }
+            // The whole value is matched under both modes; `^` and `$` outside a
+            // class are characters under `Strict` and anchors under `LenientMs`.
+            let converted = match regex_compat {
+                RegexCompat::Strict => try_convert_xml_pattern(&effective, opts),
+                RegexCompat::LenientMs => try_convert_lenient_pattern(&effective, opts),
+            };
+            let rust_pattern = converted.map_err(|message| FacetError::InvalidPattern {
+                pattern: self.value.clone(),
+                message,
             })?;
             let compiled = Regex::new(&rust_pattern).map_err(|e| FacetError::InvalidPattern {
                 pattern: self.value.clone(),
@@ -516,7 +523,7 @@ impl EnumerationIndex {
     ) -> Self {
         let mut index = Self::default();
         for (literal, snapshot) in &enumeration.qname_contexts {
-            let lexical = literal.trim();
+            let lexical = trim_xml_whitespace(literal);
             let (prefix, local) = match lexical.split_once(':') {
                 Some((prefix, local)) => (Some(prefix), local),
                 None => (None, lexical),
@@ -1120,6 +1127,20 @@ impl FacetSet {
     /// differently. Whether each facet value is itself in the base type's
     /// value space is not checked here.
     pub fn merge_with_base(&self, base: &FacetSet, datatype: XmlTypeCode) -> FacetResult<FacetSet> {
+        self.merge_with_base_in(base, datatype, false)
+    }
+
+    /// [`merge_with_base`](Self::merge_with_base) in the year count of the
+    /// schema's XSD version: under 1.0 (`xsd10`) two date/time literals are
+    /// equal as the 1.0 count makes them
+    /// ([`literal_values_equal_in`]): the enumeration subset and the fixed
+    /// facets.
+    pub(crate) fn merge_with_base_in(
+        &self,
+        base: &FacetSet,
+        datatype: XmlTypeCode,
+        xsd10: bool,
+    ) -> FacetResult<FacetSet> {
         // Datatypes 1.1 §4.3.8.4 / §4.3.9.4 (XSD 1.0 alike): "It is an
         // ·error· for both ·maxInclusive· and ·maxExclusive· to be specified
         // in the same derivation step" — this step's own facets; a base may
@@ -1274,10 +1295,9 @@ impl FacetSet {
                     // Check that derived values are subset of base values
                     for value in &derived_enum.values {
                         if !base_enum.values.contains(value)
-                            && !base_enum
-                                .values
-                                .iter()
-                                .any(|member| literal_values_equal(datatype, value, member))
+                            && !base_enum.values.iter().any(|member| {
+                                literal_values_equal_in(xsd10, datatype, value, member)
+                            })
                         {
                             return Err(FacetError::derivation(format!(
                                 "enumeration value '{}' is not in base enumeration",
@@ -1330,7 +1350,7 @@ impl FacetSet {
         if let Some(ref base_facet) = base.min_inclusive {
             if let Some(ref derived) = result.min_inclusive {
                 if base_facet.fixed == FacetFixed::Fixed
-                    && !literal_values_equal(datatype, &derived.value, &base_facet.value)
+                    && !literal_values_equal_in(xsd10, datatype, &derived.value, &base_facet.value)
                 {
                     return Err(FacetError::fixed_violation(
                         "minInclusive",
@@ -1347,7 +1367,7 @@ impl FacetSet {
         if let Some(ref base_facet) = base.max_inclusive {
             if let Some(ref derived) = result.max_inclusive {
                 if base_facet.fixed == FacetFixed::Fixed
-                    && !literal_values_equal(datatype, &derived.value, &base_facet.value)
+                    && !literal_values_equal_in(xsd10, datatype, &derived.value, &base_facet.value)
                 {
                     return Err(FacetError::fixed_violation(
                         "maxInclusive",
@@ -1364,7 +1384,7 @@ impl FacetSet {
         if let Some(ref base_facet) = base.min_exclusive {
             if let Some(ref derived) = result.min_exclusive {
                 if base_facet.fixed == FacetFixed::Fixed
-                    && !literal_values_equal(datatype, &derived.value, &base_facet.value)
+                    && !literal_values_equal_in(xsd10, datatype, &derived.value, &base_facet.value)
                 {
                     return Err(FacetError::fixed_violation(
                         "minExclusive",
@@ -1381,7 +1401,7 @@ impl FacetSet {
         if let Some(ref base_facet) = base.max_exclusive {
             if let Some(ref derived) = result.max_exclusive {
                 if base_facet.fixed == FacetFixed::Fixed
-                    && !literal_values_equal(datatype, &derived.value, &base_facet.value)
+                    && !literal_values_equal_in(xsd10, datatype, &derived.value, &base_facet.value)
                 {
                     return Err(FacetError::fixed_violation(
                         "maxExclusive",
@@ -1763,6 +1783,19 @@ impl FacetSet {
             None => Cow::Borrowed(value),
         };
         self.check_patterns(&normalized)
+    }
+
+    /// Whether `value`, white space collapsed, is written exactly as one of the
+    /// `enumeration` literals (stored normalized): then it has that literal's
+    /// value, and the value-space comparison needs no parsing. Only for types
+    /// whose literal alone fixes the value and where equal literals give equal
+    /// values (not QName / NOTATION, whose value depends on the bindings; not
+    /// float / double, where `NaN` is not equal to itself).
+    #[inline]
+    pub(crate) fn enumeration_holds_lexically(&self, value: &str) -> bool {
+        self.enumeration
+            .as_ref()
+            .is_some_and(|e| enumeration_written(e, value))
     }
 
     /// Validate enumeration in value space using a caller-supplied match predicate.
@@ -2211,16 +2244,50 @@ pub(crate) fn literal_order(datatype: XmlTypeCode, a: &str, b: &str) -> Option<s
 /// seconds, strings by their characters, lists member for member. Literals
 /// the datatype does not read (or every literal, without a validator) are
 /// equal only when they are written alike.
-pub(crate) fn literal_values_equal(datatype: XmlTypeCode, a: &str, b: &str) -> bool {
+/// Under XSD 1.0 (`xsd10`) date/time values are read in the 1.0 year count
+/// ([`xsd10_value_numbering`](crate::types::value_order::xsd10_value_numbering)),
+/// as the 1.0 order reads them.
+pub(crate) fn literal_values_equal_in(
+    xsd10: bool,
+    datatype: XmlTypeCode,
+    a: &str,
+    b: &str,
+) -> bool {
     if a == b {
         return true;
     }
     match (literal_value(datatype, a), literal_value(datatype, b)) {
         (Some(x), Some(y)) => {
-            crate::validation::identity::literal_values_equal_or_identical(&x, a, &y, b)
+            crate::validation::identity::literal_values_equal_or_identical_in(xsd10, &x, a, &y, b)
         }
         _ => false,
     }
+}
+
+/// `s` without leading and trailing XML white space (#x20, #x9, #xD, #xA) —
+/// what `whiteSpace="collapse"` removes at either end (Datatypes §4.3.6), and
+/// the white space XML's `S` production names. Not [`str::trim`], which also
+/// removes U+00A0, U+1680, U+3000 and the other Unicode white space; U+1680
+/// is even a name character.
+pub(crate) fn trim_xml_whitespace(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+/// The tokens of `s` separated by XML white space (#x20, #x9, #xD, #xA), as
+/// the items of a list are after `whiteSpace="collapse"` (Datatypes §4.3.6).
+/// Not [`str::split_whitespace`] (Unicode white space) nor
+/// [`str::split_ascii_whitespace`] (which also splits on U+000C).
+pub(crate) fn split_xml_whitespace(s: &str) -> impl Iterator<Item = &str> {
+    s.split([' ', '\t', '\r', '\n'])
+        .filter(|token| !token.is_empty())
+}
+
+/// [`FacetSet::enumeration_holds_lexically`] once there is an enumeration.
+#[inline(never)]
+fn enumeration_written(enumeration: &EnumerationFacet, value: &str) -> bool {
+    enumeration
+        .values
+        .contains(&*normalize_whitespace(value, WhitespaceMode::Collapse))
 }
 
 /// Apply whitespace normalization to a string.
@@ -2963,8 +3030,7 @@ mod tests {
     /// any XML character that is not a ·metacharacter·"; XSD 1.0 Second
     /// Edition Appendix F: "\[10\] Char ::= \[^.\\?*+()|#x5B#x5D\]". So `^`
     /// and `$` outside a character class stand for themselves, in both
-    /// versions; they used to be compiled as anchors.
-    #[cfg(feature = "xsd11")]
+    /// versions and both builds; they used to be compiled as anchors.
     #[test]
     fn test_caret_and_dollar_are_ordinary_characters() {
         for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
@@ -2974,9 +3040,13 @@ mod tests {
             let p = facet("^abc", version, RegexCompat::Strict).unwrap();
             assert!(p.matches("^abc"), "{version:?}");
             assert!(!p.matches("abc"), "{version:?}");
-            let p = facet(r"\d+\$?", version, RegexCompat::Strict);
-            // `\$` is not an XSD escape: `$` needs none.
-            assert!(p.is_err(), "{version:?}");
+            // `\$` is not an XSD escape: `$` needs none. Without the `xsd11`
+            // feature the pattern is accepted: the translation for the `regex`
+            // crate does not check single-character escapes.
+            if cfg!(feature = "xsd11") {
+                let p = facet(r"\d+\$?", version, RegexCompat::Strict);
+                assert!(p.is_err(), "{version:?}");
+            }
             let p = facet("x^*y$+", version, RegexCompat::Strict).unwrap();
             assert!(p.matches("x^^y$$"), "{version:?}");
             assert!(p.matches("xy$"), "{version:?}");
@@ -3059,8 +3129,7 @@ mod tests {
     /// matching is tried, not only the one a search finds first, and a counted
     /// repetition keeps its bounds even when its operand can match the empty
     /// string (XSD 1.1 Part 2 §G.2: S{n,m} denotes "All strings in L(S)^k for
-    /// all k such that n <= k <= m").
-    #[cfg(feature = "xsd11")]
+    /// all k such that n <= k <= m"). Both builds.
     #[test]
     fn test_whole_value_matching() {
         for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
@@ -3837,26 +3906,36 @@ mod tests {
         assert!(rust.ends_with('$'));
     }
 
+    /// `\i`, `\c` are XML's name characters (Datatypes §G.4.2.5: "those
+    /// ·matched· by NameStartChar" / "NameChar" in XML 1.0 fifth edition),
+    /// not ASCII ones; `\s` the four XML white-space characters; `.` all but
+    /// LF and CR.
     #[cfg(not(feature = "xsd11"))]
     #[test]
-    fn test_xsd_pattern_initial_name_char() {
-        let rust = convert_xml_pattern(r"\i", ConvertOptions::xsd());
-        assert!(rust.contains("[A-Za-z_:]"));
-    }
-
-    #[cfg(not(feature = "xsd11"))]
-    #[test]
-    fn test_xsd_pattern_name_char() {
-        let rust = convert_xml_pattern(r"\c", ConvertOptions::xsd());
-        // The hyphen is escaped in the character class
-        assert!(rust.contains(r"[A-Za-z0-9._:\-]"));
-    }
-
-    #[cfg(not(feature = "xsd11"))]
-    #[test]
-    fn test_xsd_pattern_standard_escapes() {
-        let rust = convert_xml_pattern(r"\d+\s*", ConvertOptions::xsd());
-        assert!(rust.contains(r"\d"));
-        assert!(rust.contains(r"\s"));
+    fn test_xsd_pattern_name_chars_spaces_and_dot() {
+        let matches = |pattern: &str, value: &str| {
+            regex::Regex::new(&convert_xml_pattern(pattern, ConvertOptions::xsd()))
+                .unwrap()
+                .is_match(value)
+        };
+        for (pattern, value, expected) in [
+            (r"\i\c*", "a:b", true),
+            (r"\i\c*", "\u{e9}t\u{e9}", true),
+            (r"\i\c*", "\u{1680}a", true),
+            (r"\i\c*", "a\u{b7}\u{300}", true),
+            (r"\i\c*", "1a", false),
+            (r"\i\c*", "a\u{a0}", false),
+            (r"\I\C", "1\u{a0}", true),
+            (r"\I", "\u{e9}", false),
+            (r"[\i-[:]][\c-[:]]*", "a\u{10000}", true),
+            (r"[\i-[:]][\c-[:]]*", "a:b", false),
+            (r"\S+", "a:b\u{1680}", true),
+            (r"a\sb", "a\u{a0}b", false),
+            (r"a\sb", "a\tb", true),
+            (r"a.b", "a\rb", false),
+            (r"a.b", "a\u{2028}b", true),
+        ] {
+            assert_eq!(matches(pattern, value), expected, "{pattern} {value:?}");
+        }
     }
 }

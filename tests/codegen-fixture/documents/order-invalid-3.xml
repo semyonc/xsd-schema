@@ -1,0 +1,1 @@
+<order xmlns="urn:fixture:order" kind="tab&#x9;x" version="2.0"><id>AB123</id><person>x</person><line sku="a"><qty>0</qty><price>0</price></line><total>1</total><issued>1999-01-01T00:00:00Z</issued></order>

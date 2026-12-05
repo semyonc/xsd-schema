@@ -11,17 +11,18 @@ use std::sync::Arc;
 
 use ahash::AHasher;
 
-use crate::arenas::{ComplexTypeDefData, ResolvedAttributeUse};
+use crate::arenas::ComplexTypeDefData;
 use crate::compiler::{compile_content_model_matcher, SubstitutionGroupMap};
 use crate::ids::{
-    AttributeGroupKey, AttributeKey, ComplexTypeKey, ElementKey, IdentityConstraintKey, NameId,
-    NotationKey, SimpleTypeKey, TypeKey,
+    AttributeKey, ComplexTypeKey, ElementKey, IdentityConstraintKey, NameId, NotationKey,
+    SimpleTypeKey, TypeKey,
 };
 use crate::namespace::context::NamespaceContextSnapshot;
 use crate::namespace::qname::{parse_qname_with_snapshot, QNameError};
 use crate::namespace::table::well_known;
-use crate::parser::frames::{AttributeUseKind, AttributeUseResult, IdentityKind, ProcessContents};
+use crate::parser::frames::{AttributeUseKind, IdentityKind, ProcessContents};
 use crate::parser::location::{SourceLocation, SourceRef};
+use crate::schema::attribute_uses::{AttributeLookup, AttributeUseEntry};
 use crate::schema::model::DerivationSet;
 use crate::schema::resolver::format_resolved_qname;
 use crate::schema::SchemaSet;
@@ -61,139 +62,9 @@ use crate::document::builder::BufferDocumentBuilder;
 #[cfg(feature = "xsd11")]
 use crate::document::BufferDocumentOptions;
 
-// ---------------------------------------------------------------------------
-// GroupAttribute — flat representation of an attribute from an attribute group
-// ---------------------------------------------------------------------------
-
-/// An attribute use collected from a resolved attribute group.
-struct GroupAttribute {
-    name: NameId,
-    namespace: Option<NameId>,
-    use_kind: AttributeUseKind,
-    type_key: Option<TypeKey>,
-    attr_key: Option<AttributeKey>,
-    fixed_value: Option<String>,
-    /// The declaration the fixed value was written on (its namespace
-    /// bindings read a QName value).
-    fixed_source: Option<SourceRef>,
-    /// The lexical form of the use's ·effective value constraint· (`default`
-    /// or `fixed`): the use's own, otherwise its declaration's.
-    value: Option<String>,
-    /// The element that value was written on (its namespace bindings read a
-    /// QName value).
-    value_source: Option<SourceRef>,
-    #[cfg(feature = "xsd11")]
-    inheritable: bool,
-}
-
-// ---------------------------------------------------------------------------
-// AttributeUseEntry — one member of a complex type's {attribute uses}
-// ---------------------------------------------------------------------------
-
-/// One member of a complex type's {attribute uses} (Structures §3.4.2.4), as
-/// [`ValidationRuntime::for_each_attribute_use`] reports it: never a
-/// prohibited `<attribute>`, which "does not correspond to any component".
-struct AttributeUseEntry<'s> {
-    name: NameId,
-    namespace: Option<NameId>,
-    /// `{required}`: `Required` or `Optional`.
-    use_kind: AttributeUseKind,
-    /// The global declaration, when the use references one.
-    attr_key: Option<AttributeKey>,
-    /// The use's resolved type, otherwise its declaration's.
-    type_key: Option<TypeKey>,
-    /// The lexical form of the use's ·effective value constraint· — its own
-    /// `default` / `fixed`, otherwise its declaration's.
-    value: Option<&'s str>,
-    /// The element `value` was written on: its namespace bindings read a
-    /// QName value.
-    value_source: Option<&'s SourceRef>,
-    /// The use's `inheritable` (XSD 1.1).
-    #[cfg(feature = "xsd11")]
-    inheritable: bool,
-}
-
-/// A set of attribute names for one walk of the attribute uses
-/// ([`ValidationRuntime::for_each_attribute_use`]): held inline while small,
-/// so the walk allocates nothing for the common type, and in a hash set past
-/// [`AttrNames::INLINE`] names.
-struct AttrNames {
-    inline: [(Option<NameId>, NameId); AttrNames::INLINE],
-    len: usize,
-    spilled: AttrNameSet,
-}
-
-impl AttrNames {
-    const INLINE: usize = 16;
-
-    fn new() -> Self {
-        AttrNames {
-            inline: [(None, NameId(0)); AttrNames::INLINE],
-            len: 0,
-            spilled: AttrNameSet::default(),
-        }
-    }
-
-    fn contains(&self, name: &(Option<NameId>, NameId)) -> bool {
-        self.inline[..self.len].contains(name) || self.spilled.contains(name)
-    }
-
-    /// Add `name`; `false` when it was already there.
-    fn insert(&mut self, name: (Option<NameId>, NameId)) -> bool {
-        if self.contains(&name) {
-            return false;
-        }
-        if self.len < AttrNames::INLINE {
-            self.inline[self.len] = name;
-            self.len += 1;
-        } else {
-            self.spilled.insert(name);
-        }
-        true
-    }
-
-    /// Move every name of `other` into this set, leaving `other` empty.
-    fn absorb(&mut self, other: &mut AttrNames) {
-        for i in 0..other.len {
-            self.insert(other.inline[i]);
-        }
-        for name in other.spilled.drain() {
-            self.insert(name);
-        }
-        other.len = 0;
-    }
-
-    fn clear(&mut self) {
-        self.len = 0;
-        self.spilled.clear();
-    }
-}
-
 /// A defaulted attribute value for the identity constraints: local name,
 /// namespace (`NameId(0)` for none), lexical form, typed value.
 type IcDefault = (NameId, NameId, String, Option<XmlValue>);
-
-// ---------------------------------------------------------------------------
-// AttributeLookup — three-state result from find_attribute_in_type
-// ---------------------------------------------------------------------------
-
-/// Result of looking up an attribute in a complex type's attribute list.
-enum AttributeLookup {
-    /// Found a matching attribute declaration
-    /// (attr_key, type_key, fixed_value, the declaration the fixed value was
-    /// written on, inheritable)
-    Found(
-        Option<AttributeKey>,
-        Option<TypeKey>,
-        Option<String>,
-        Option<SourceRef>,
-        bool,
-    ),
-    /// The attribute is explicitly prohibited
-    Prohibited,
-    /// No matching attribute found
-    NotFound,
-}
 
 // ---------------------------------------------------------------------------
 // AttributeOwnerType — the type an attribute is validated against
@@ -517,6 +388,12 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     pub(crate) schema_set: &'a SchemaSet,
     /// Pre-built substitution group map (borrowed from SchemaValidator)
     pub(crate) subst_groups: &'a Option<SubstitutionGroupMap>,
+    /// XSD 1.1: the local bindings of complex types' content models, as the
+    /// run needs them ([`Self::local_bindings`]).
+    #[cfg(feature = "xsd11")]
+    local_bindings: std::cell::RefCell<
+        std::collections::HashMap<ComplexTypeKey, std::rc::Rc<crate::schema::edc::LocalBindings>>,
+    >,
     /// Validation flags controlling behaviour (copied from SchemaValidator)
     pub(crate) flags: ValidationFlags,
     /// Sink for errors and warnings
@@ -682,6 +559,21 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     /// skips the collection around each value it validates.
     #[cfg(feature = "xsd11")]
     has_xpath_expressions: bool,
+    /// Whether any `xs:assertion` facet of the schema set can read the
+    /// current dateTime ([`schema_has_clock_reading_facets`]). When `false`
+    /// — every schema set whose assertion facets, if it has any, call no
+    /// `fn:current-dateTime` — no type is asked whether it reads a clock
+    /// ([`literal_values_may_vary`](Self::literal_values_may_vary)).
+    #[cfg(feature = "xsd11")]
+    has_clock_reading_facets: bool,
+    /// The current dateTime of this run: lent to every XPath evaluation the
+    /// run makes — XSD 1.1 assertions, assertion facets, type alternatives,
+    /// and the typed values the assertion fragment computes — so that they
+    /// all report one instant (XSD 1.1 Structures §3.13.4.2 clause 6). Read
+    /// from the system clock the first time an expression asks, unless the
+    /// host set it ([`set_current_time`](Self::set_current_time)); a run that
+    /// evaluates no `fn:current-dateTime` reads no clock.
+    run_clock: crate::clock::SharedClock,
     /// The serial of the element whose start reported its `xsi:type` as
     /// resolving to no type (`cvc-elt.4.1`), so that its `xsi:type`
     /// attribute, invalid by XSD 1.1 §3.2.4.1 clause 5, is not reported a
@@ -701,6 +593,8 @@ pub(crate) struct PreparedSchemaFacts {
     pub(crate) has_inheritable_attributes: bool,
     /// [`schema_has_xpath_expressions`].
     pub(crate) has_xpath_expressions: bool,
+    /// [`schema_has_clock_reading_facets`].
+    pub(crate) has_clock_reading_facets: bool,
 }
 
 #[cfg(feature = "xsd11")]
@@ -709,6 +603,7 @@ impl PreparedSchemaFacts {
         PreparedSchemaFacts {
             has_inheritable_attributes: schema_has_inheritable_attributes(schema_set),
             has_xpath_expressions: schema_has_xpath_expressions(schema_set),
+            has_clock_reading_facets: schema_has_clock_reading_facets(schema_set),
         }
     }
 }
@@ -737,6 +632,30 @@ fn schema_has_xpath_expressions(schema_set: &SchemaSet) -> bool {
                 )
         })
         || arenas.elements.values().any(|e| !e.alternatives.is_empty())
+}
+
+/// Whether any `xs:assertion` facet of the schema set — of a simple type or of
+/// a complex type's simple content — can read the current dateTime
+/// ([`assertion_reads_clock`](crate::arenas::assertion_reads_clock)). `false`
+/// guarantees that no value's validation depends on the instant it is made
+/// at, so that a literal of the schema reads as an instance value written the
+/// same way does: the runtime then asks no type whether it reads a clock
+/// ([`ValidationRuntime::literal_values_may_vary`]).
+#[cfg(feature = "xsd11")]
+fn schema_has_clock_reading_facets(schema_set: &SchemaSet) -> bool {
+    use crate::arenas::assertion_reads_clock;
+    let arenas = &schema_set.arenas;
+    arenas
+        .simple_types
+        .values()
+        .any(|st| st.facets.assertions.iter().any(assertion_reads_clock))
+        || arenas.complex_types.values().any(|ct| {
+            matches!(
+                &ct.content,
+                crate::parser::frames::ComplexContentResult::Simple(sc)
+                    if sc.facets.assertions.iter().any(assertion_reads_clock)
+            )
+        })
 }
 
 /// Whether the schema declares any attribute with `{inheritable}` = true
@@ -825,6 +744,9 @@ struct ParentAdvance {
     /// Whether the parent's content model accepted the child. `false` at the
     /// document root (no parent) and on a cvc-complex-type.2.4 rejection.
     content_model_accepted: bool,
+    /// Whether the parent type's {open content} took the child (it is then
+    /// ·attributed· to the open content, not to a particle).
+    via_open_content: bool,
 }
 
 /// The governing element declaration of a child element and how the element
@@ -1092,30 +1014,40 @@ pub(crate) fn determine_content_type(
             // then promotes variety to element-only/mixed if a wildcard
             // element (open content) is present — without one, the final
             // {content type} stays empty (no character or element items
-            // are allowed). Only apply the relaxed §3.4.2.3 step 2.1.x
-            // particle-shape recognition under XSD 1.1; XSD 1.0 tests
-            // historically rely on `def.particle.is_none()` strictness.
-            // XSD 1.0 has no clause 2.1.4, but a particle with minOccurs =
-            // maxOccurs = 0 "corresponds to no component at all" there too
-            // (§3.7.2, §3.8.2): no particle, empty content (white space is
-            // refused, as the content model matcher has nothing to match).
-            let particle_empty = match &def.particle {
-                None => true,
-                Some(p) if schema_set.is_xsd11() => {
-                    crate::parser::frames::particle_is_explicit_empty(p)
-                }
-                Some(p) => p.min_occurs == 0 && p.max_occurs == Some(0),
-            };
+            // are allowed). XSD 1.0 §3.4.2 clauses 2.1.1–2.1.3 give the same
+            // shapes (an empty `<all>` or `<sequence>`, an empty `<choice
+            // minOccurs="0">`; a particle with minOccurs = maxOccurs = 0
+            // "corresponds to no component at all", §3.7.2, §3.8.2), as the
+            // XSD 1.0 derivation checks and content models read them
+            // (`schema::content_type`). White space in such content is
+            // refused (cvc-complex-type clause 2.1).
+            let particle_empty = def
+                .particle
+                .as_ref()
+                .is_none_or(crate::parser::frames::particle_is_explicit_empty);
             let has_open_content = type_has_effective_open_content(schema_set, ct_data, def);
-            if particle_empty && !ct_data.mixed && !def.mixed && !has_open_content {
-                // For extensions with no own particle, inherit base type's content type
-                if matches!(ct_data.derivation_method, Some(DerivationMethod::Extension)) {
-                    if let Some(TypeKey::Complex(base_ct_key)) = ct_data.resolved_base_type {
-                        let base_data = &schema_set.arenas.complex_types[base_ct_key];
-                        return determine_content_type(schema_set, base_data);
+            if particle_empty && !ct_data.mixed && !def.mixed {
+                // The effective content is empty. An extension then has its
+                // base's content type (XSD 1.0 §3.4.2 clause 3.2.1; 1.1
+                // §3.4.2.3.3 clause 4.2.2 over an element-only or mixed base),
+                // and open content (clause 6.2) keeps that variety: a mixed
+                // base stays mixed. Otherwise the explicit content type is
+                // empty, which open content makes element-only.
+                let inherited = match (ct_data.derivation_method, ct_data.resolved_base_type) {
+                    (Some(DerivationMethod::Extension), Some(TypeKey::Complex(base_ct_key))) => {
+                        Some(determine_content_type(
+                            schema_set,
+                            &schema_set.arenas.complex_types[base_ct_key],
+                        ))
                     }
+                    _ => None,
+                };
+                match (inherited, has_open_content) {
+                    (Some(base), false) => base,
+                    (Some(base @ (ContentType::Mixed | ContentType::ElementOnly)), true) => base,
+                    (_, true) => ContentType::ElementOnly,
+                    (None, false) => ContentType::Empty,
                 }
-                ContentType::Empty
             } else if ct_data.mixed || def.mixed {
                 ContentType::Mixed
             } else {
@@ -1180,7 +1112,7 @@ fn type_has_effective_open_content(
             if default.applies_to_empty {
                 return true;
             }
-            return !ct_data.content.explicit_content_type_is_empty();
+            return !ct_data.explicit_content_type_is_empty(schema_set);
         }
     }
     let _ = (schema_set, ct_data, def);
@@ -1206,6 +1138,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         ValidationRuntime {
             schema_set,
             subst_groups,
+            #[cfg(feature = "xsd11")]
+            local_bindings: std::cell::RefCell::new(std::collections::HashMap::new()),
             content_models,
             flags,
             sink,
@@ -1257,6 +1191,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             has_inheritable_attributes: facts.has_inheritable_attributes,
             #[cfg(feature = "xsd11")]
             has_xpath_expressions: facts.has_xpath_expressions,
+            #[cfg(feature = "xsd11")]
+            has_clock_reading_facets: facts.has_clock_reading_facets,
+            run_clock: crate::clock::SharedClock::new(),
             xsi_type_unresolved_reported: None,
             _not_thread_safe: PhantomData,
         }
@@ -1394,6 +1331,68 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         self.validation_root
     }
 
+    /// Give the run its current dateTime: the instant that every XSD 1.1
+    /// assertion, assertion facet and type alternative of the run reports
+    /// from `fn:current-dateTime` (and `fn:current-date`, `fn:current-time`),
+    /// expressed in the implicit timezone, UTC.
+    ///
+    /// XSD 1.1 Structures §3.13.4.2 clause 6: "The current dateTime is
+    /// ·implementation-defined·, but is constant during an ·assessment·
+    /// episode." Without this call the run reads the system clock once, the
+    /// first time one of its expressions asks for the current dateTime, and
+    /// every later expression of the run reports that same instant; a run
+    /// that evaluates no `fn:current-dateTime` reads no clock. With it the
+    /// run reads no clock at all, so a host can make a verdict that depends on
+    /// the current dateTime reproducible — and on `wasm32-unknown-unknown`,
+    /// whose standard library has no clock, this is how a host gives
+    /// validation one (there `fn:current-dateTime` otherwise raises the
+    /// dynamic error `XPDY0002`, which fails the assertion).
+    ///
+    /// Call it before the first event of the run; a later call changes the
+    /// instant the expressions evaluated after it report.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::{Duration, UNIX_EPOCH};
+    /// use xsd_schema::validation::{
+    ///     drive_quick_xml, CollectingValidationSink, SchemaValidator, SchemaValidity,
+    ///     ValidationFlags,
+    /// };
+    /// use xsd_schema::{SchemaSetBuilder, XsdVersion};
+    ///
+    /// let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    ///   <xs:element name="offer">
+    ///     <xs:complexType>
+    ///       <xs:assert test="current-dateTime() lt xs:dateTime('2000-01-01T00:00:00Z')"/>
+    ///     </xs:complexType>
+    ///   </xs:element>
+    /// </xs:schema>"#;
+    /// let schema_set = SchemaSetBuilder::with_version(XsdVersion::V1_1)
+    ///     .add_source(xsd, "file:///offer.xsd")?
+    ///     .compile()?
+    ///     .into_schema_set();
+    /// let validator = SchemaValidator::new(
+    ///     &schema_set,
+    ///     ValidationFlags::default() | ValidationFlags::PROCESS_ASSERTIONS,
+    /// );
+    /// let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+    /// let mut runtime = validator.start_run(CollectingValidationSink {
+    ///     errors: &mut errors,
+    ///     warnings: &mut warnings,
+    /// });
+    /// // 1999-12-31T23:00:00Z: the offer has not expired yet.
+    /// runtime.set_current_time(UNIX_EPOCH + Duration::from_secs(946_681_200));
+    /// let outcome = drive_quick_xml("<offer/>".as_bytes(), &mut runtime, &schema_set)?;
+    /// assert_eq!(outcome.root_validity, Some(SchemaValidity::Valid));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "xsd11")]
+    pub fn set_current_time(&mut self, now: std::time::SystemTime) {
+        self.run_clock =
+            crate::clock::SharedClock::fixed(crate::clock::HostClock::from_system_time(now));
+    }
+
     /// Returns accumulated `xsi:schemaLocation` hints.
     ///
     /// Each hint contains a namespace/location pair plus the instance base
@@ -1519,10 +1518,29 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         binding: crate::document::type_remap::NodeSchemaBinding,
         context: &str,
     ) -> bool {
+        self.install_fragment_binding_from(node_ref, binding, context, None)
+    }
+
+    /// [`install_fragment_binding`](Self::install_fragment_binding) for an
+    /// attribute this run has validated: `typed` is the typed value it gave the
+    /// attribute (`Some(None)`: not valid), from which the fragment files its
+    /// id and idrefs entries instead of validating the value again.
+    #[cfg(feature = "xsd11")]
+    fn install_fragment_binding_from(
+        &mut self,
+        node_ref: u32,
+        binding: crate::document::type_remap::NodeSchemaBinding,
+        context: &str,
+        typed: Option<Option<&XmlValue>>,
+    ) -> bool {
         let Some(builder) = self.fragment_builder.as_mut() else {
             return true;
         };
-        if let Err(e) = builder.set_node_binding(node_ref, binding) {
+        let bound = match typed {
+            Some(typed) => builder.set_node_binding_validated(node_ref, binding, typed),
+            None => builder.set_node_binding(node_ref, binding),
+        };
+        if let Err(e) = bound {
             self.abort_assertion_buffer_op(context, e);
             return false;
         }
@@ -1892,10 +1910,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             Some(TypeKey::Complex(ct_key)) => ct_key,
             _ => return None,
         };
-        match crate::schema::edc::check_dynamic_edc(
+        let bindings = self.local_bindings(parent_ct);
+        match crate::schema::edc::check_dynamic_edc_in(
             self.schema_set,
-            self.subst_groups.as_ref(),
-            parent_ct,
+            &bindings,
             (namespace, local_name),
             governing_type,
             governing_decl,
@@ -2054,9 +2072,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             }
             // 3. Look up element declaration: prefer content model match, fall
             //    back to global
-            ValidationRoot::Declaration | ValidationRoot::Lax => {
-                self.resolve_governing_declaration(local_name, namespace, advance.match_info)
-            }
+            ValidationRoot::Declaration | ValidationRoot::Lax => self
+                .resolve_governing_declaration(
+                    local_name,
+                    namespace,
+                    advance.match_info,
+                    advance.via_open_content,
+                ),
         };
 
         // 4. No governing element declaration: a wildcard-matched child, root
@@ -2250,6 +2272,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     ) -> ParentAdvanceOutcome {
         let mut match_info: Option<super::content::ElementMatchInfo> = None;
         let mut content_model_accepted = false;
+        let mut via_open_content = false;
         let mut content_model_error = None;
         let mut nil_error: Option<String> = None;
         let mut resource_failure: Option<(
@@ -2286,16 +2309,17 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     }
                     _ => parent.namespace,
                 };
-                match parent.content_state.try_advance_element(
+                match parent.content_state.try_advance_element_attributed(
                     local_name,
                     namespace,
                     wildcard_target_ns,
                     self.schema_set.xsd_version,
                     self.subst_groups.as_ref(),
                 ) {
-                    Ok(Some(info)) => {
+                    Ok(Some((info, open))) => {
                         match_info = Some(info);
                         content_model_accepted = true;
+                        via_open_content = open;
                     }
                     Ok(None) => {
                         // cvc-complex-type.2.4 is a constraint on the *parent*
@@ -2345,6 +2369,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         ParentAdvanceOutcome::Advanced(ParentAdvance {
             match_info,
             content_model_accepted,
+            via_open_content,
         })
     }
 
@@ -2356,8 +2381,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         local_name: NameId,
         namespace: Option<NameId>,
         match_info: Option<super::content::ElementMatchInfo>,
+        via_open_content: bool,
     ) -> GoverningDeclaration {
-        let matched_elem_key = match_info.and_then(|i| i.element_key);
         let matched_type = match_info.and_then(|i| i.resolved_type);
 
         // Was this element matched via a content-model wildcard (or open content)?
@@ -2385,14 +2410,39 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     .unwrap_or(ContentProcessing::Strict)
             });
 
-        // If the content model provided a resolved type for a local element,
-        // don't fall back to a global element with the same QName (it may have
-        // a different type).
-        let element_key = if matched_type.is_some() || process_contents == ContentProcessing::Skip {
-            matched_elem_key
-        } else {
-            matched_elem_key.or_else(|| self.schema_set.lookup_element(namespace, local_name))
-        };
+        // XSD 1.1: a child the {open content} takes is attributed to the open
+        // content, which is no particle, so the global declaration of its name
+        // governs it only by clause 4 of the ·governing element declaration·
+        // (Structures §3.3.4.6): "4 A declaration ·resolved· to by E's [local
+        // name] and [namespace name], provided that none of the following is
+        // true: … 4.3 a ·non-absent· ·locally declared type· exists for E" —
+        // clause 3 (a strict or lax ·wildcard particle·) does not apply. With a
+        // locally declared type it has no governing declaration: that type
+        // governs (clause 7), or an `xsi:type` that overrides it (clause 6).
+        #[cfg(feature = "xsd11")]
+        if via_open_content
+            && process_contents != ContentProcessing::Skip
+            && self.locally_declared_type(local_name, namespace).is_some()
+        {
+            return GoverningDeclaration {
+                element_key: None,
+                matched_type: None,
+                process_contents,
+                matched_via_wildcard,
+            };
+        }
+        #[cfg(not(feature = "xsd11"))]
+        let _ = via_open_content;
+
+        // The term's declaration, else the global one — not for a skip
+        // wildcard, nor when the content model resolved a local element's
+        // type (a global element with the same QName may have another type).
+        let element_key = self.schema_set.governing_element_declaration(
+            local_name,
+            namespace,
+            match_info,
+            process_contents == ContentProcessing::Skip,
+        );
         GoverningDeclaration {
             element_key,
             matched_type,
@@ -2437,10 +2487,35 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         ev_state.process_contents = process_contents;
         ev_state.is_nil = is_nil;
 
+        // XSD 1.1: an element a lax or strict wildcard takes without a
+        // governing element declaration has a governing type all the same
+        // when the parent's type declares its name locally: Structures
+        // §3.3.4.6, the ·governing type definition· is "6 An
+        // ·instance-specified type definition· which ·overrides· the
+        // ·locally declared type·. 7 The ·locally declared type·." — and with
+        // one the element is ·strictly assessed· (Schema-Validity Assessment
+        // (Element) clause 1). The locally declared type is that of an element
+        // declaration of the same name "·contained· by CTD's content model,
+        // whether ·directly·, ·indirectly·, or ·implicitly·", else the base
+        // type's (§3.4.4.1); `xs:anyType` has none. XSD 1.0 has no such type:
+        // the element stays laxly assessed (lax) or undeclared (strict).
+        #[cfg(feature = "xsd11")]
+        let locally_declared = if governing.matched_type.is_none()
+            && governing.matched_via_wildcard
+            && process_contents != ContentProcessing::Skip
+        {
+            self.locally_declared_type(local_name, namespace)
+        } else {
+            None
+        };
+        #[cfg(feature = "xsd11")]
+        let matched_type = governing.matched_type.or(locally_declared);
+        #[cfg(not(feature = "xsd11"))]
+        let matched_type = governing.matched_type;
         let mut wildcard_xsi_type_errors = Vec::new();
         self.apply_wildcard_child_type(
             &mut ev_state,
-            governing.matched_type,
+            matched_type,
             xsi_type,
             process_contents,
             ns_context,
@@ -2450,6 +2525,24 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         ev_state.strictly_assessed = (ev_state.element_decl.is_some()
             || ev_state.schema_type.is_some())
             && ev_state.process_contents != ContentProcessing::Skip;
+        // Strictly assessed against its locally declared type (or the type
+        // an `xsi:type` gives instead): Element Locally Valid (Type) clause 2,
+        // "If T is a complex type definition, then T.{abstract} = false."
+        #[cfg(feature = "xsd11")]
+        let abstract_local = match (locally_declared, ev_state.schema_type) {
+            (Some(_), Some(TypeKey::Complex(k))) => self
+                .schema_set
+                .arenas
+                .complex_types
+                .get(k)
+                .filter(|ct| ct.is_abstract)
+                .map(|ct| (ct.name, ct.target_namespace)),
+            _ => None,
+        };
+        #[cfg(feature = "xsd11")]
+        if abstract_local.is_some() {
+            ev_state.validity = SchemaValidity::Invalid;
+        }
         // Laxly assessed (no governing declaration or type, Schema-Validity
         // Assessment (Element) §3.3.4.6 clause 3): §3.3.5.1 `[validity]` "2
         // otherwise notKnown", whatever its attributes and children — an
@@ -2497,6 +2590,18 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         }
         // Emit deferred xsi:type errors now that the child is on the stack
         self.emit_deferred_xsi_type_errors(wildcard_xsi_type_errors);
+        #[cfg(feature = "xsd11")]
+        if let Some((ct_name, ct_ns)) = abstract_local {
+            let type_name =
+                crate::schema::derivation::format_type_name(self.schema_set, ct_name, ct_ns);
+            self.report_error(
+                "cvc-type.2",
+                format!(
+                    "Type '{}' is abstract and cannot be used to validate an element",
+                    type_name
+                ),
+            );
+        }
         if needs_undeclared_error {
             let elem_name = self.schema_set.name_table.resolve(local_name);
             self.report_error(
@@ -2515,6 +2620,54 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             content_type,
             type_source,
         }
+    }
+
+    /// The ·locally declared type· (Structures §3.4.4.1) of an element named
+    /// (`namespace`, `local_name`) within the governing type of the element
+    /// on top of the stack (its parent): the type of an element declaration
+    /// of that name its content model contains, directly, through model
+    /// groups or as a substitution group's member, else in a base type's;
+    /// `None` in XSD 1.0, for `xs:anyType`, a simple type, or no such
+    /// declaration.
+    #[cfg(feature = "xsd11")]
+    fn locally_declared_type(
+        &self,
+        local_name: NameId,
+        namespace: Option<NameId>,
+    ) -> Option<TypeKey> {
+        if !self.schema_set.is_xsd11() {
+            return None;
+        }
+        let parent_ct = match self.validation_stack.last().and_then(|p| p.schema_type) {
+            Some(TypeKey::Complex(ct)) if ct != self.schema_set.any_type_key() => ct,
+            _ => return None,
+        };
+        let bindings = self.local_bindings(parent_ct);
+        match bindings.get(&(namespace, local_name)) {
+            Some(crate::schema::edc::DefaultBinding::Element { resolved_type, .. }) => {
+                *resolved_type
+            }
+            _ => None,
+        }
+    }
+
+    /// The local bindings of the content model of `ct` (and its base
+    /// types), collected once per run and type: both the locally declared
+    /// type and the dynamic EDC read them for every element a wildcard takes.
+    #[cfg(feature = "xsd11")]
+    fn local_bindings(&self, ct: ComplexTypeKey) -> std::rc::Rc<crate::schema::edc::LocalBindings> {
+        if let Some(b) = self.local_bindings.borrow().get(&ct) {
+            return std::rc::Rc::clone(b);
+        }
+        let b = std::rc::Rc::new(crate::schema::edc::collect_local_bindings(
+            self.schema_set,
+            self.subst_groups.as_ref(),
+            ct,
+        ));
+        self.local_bindings
+            .borrow_mut()
+            .insert(ct, std::rc::Rc::clone(&b));
+        b
     }
 
     /// Element-start step 4a (i): the governing type of a wildcard-matched
@@ -2935,7 +3088,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let has_deferred_type_error = elem_data.deferred_type_error.is_some();
 
         // 5. Resolve type from element declaration
-        let mut type_key = elem_data.resolved_type;
+        let mut type_key = self.schema_set.declared_element_type(elem_key);
 
         // 6. xsi:type override
         // Errors are deferred and emitted after push so they land on the child element.
@@ -3013,7 +3166,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // against the type (XSD 1.0: Element Locally Valid (Type) clause 3.1.3
         // and (Complex Type) clause 2 apply "If clause 3.2 of Element Locally
         // Valid (Element) did not apply", and 3.2 needs {nillable} true).
-        let is_nil = elem_data.nillable && matches!(xsi_nil, Some("true") | Some("1"));
+        // "true" is the attribute's ·actual value·: an xs:boolean, whose white
+        // space is collapsed (Datatypes §3.3.2), so `xsi:nil=" true "` nils.
+        let is_nil = elem_data.nillable
+            && matches!(
+                xsi_nil.map(|v| v.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))),
+                Some("true" | "1")
+            );
         // cvc-elt.3.1 (XSD 1.0 §3.3.4): the mere *presence* of xsi:nil on a
         // non-nillable element is invalid, regardless of value. xsi:nil="false"
         // on a non-nillable element still violates the rule because the element
@@ -3402,8 +3561,26 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             }
         };
 
-        // Validate xsi:* built-in attributes with proper type information
-        if namespace == Some(well_known::XSI_NAMESPACE) {
+        // Validate xsi:* built-in attributes with proper type information —
+        // not on an element a `skip` wildcard took, or inside one: Structures
+        // §3.10.1, skip: "No constraints at all: the item must simply be
+        // well-formed XML". Such an element is not assessed, so neither its
+        // `xsi:type` (which need not resolve) nor its `xsi:nil` (which need
+        // not be a boolean) is checked, and its schema location hints are
+        // not read; it is handled as its other attributes are below.
+        //
+        // An `xsi:` name other than those four is assessed as any other
+        // attribute is, against the governing type: with type alternatives
+        // that is the selected type (§3.3.4.6, governing type definition
+        // clauses 3 and 4), so it waits with the others below.
+        #[cfg(feature = "xsd11")]
+        let xsi_waits = ev_state.has_type_alternatives && !is_builtin_xsi_name(local_name);
+        #[cfg(not(feature = "xsd11"))]
+        let xsi_waits = false;
+        if namespace == Some(well_known::XSI_NAMESPACE)
+            && ev_state.process_contents != ContentProcessing::Skip
+            && !xsi_waits
+        {
             // Among E's [attributes], which type alternatives see (§3.12.4
             // clause 1.1.2).
             #[cfg(feature = "xsd11")]
@@ -3558,7 +3735,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let mut xml_base_rebase = None;
         if let Some(ev) = self.validation_stack.last_mut() {
             if !ev.base_uri_set_by_xml_base {
-                let xml_base = value.trim();
+                // xml:base is an xs:anyURI: white space collapse.
+                let xml_base = crate::types::facets::trim_xml_whitespace(value);
                 let base_uri = resolve_base_uri(xml_base, &ev.base_uri);
                 ev.base_uri = base_uri.clone();
                 ev.base_uri_set_by_xml_base = true;
@@ -3674,20 +3852,41 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 // Anything reaching here is an undeclared attribute on a
                 // simple-typed element.
                 self.current_state = ValidatorState::Attribute;
-                let attr_name = self.schema_set.name_table.resolve(local_name);
-                self.report_error(
-                    "cvc-complex-type.3.2.1",
-                    format!(
-                        "Attribute '{}' is not allowed on a simple-typed element",
-                        attr_name
-                    ),
-                );
-                let mut result = SchemaInfo::invalid();
-                result.schema_error_codes = vec!["cvc-complex-type.3.2.1"];
+                let result = self.report_attribute_on_simple_type(local_name, namespace);
                 self.post_process_attribute(local_name, namespace, value, &result);
                 AttributeOwnerType::NotAllowed(result)
             }
         }
+    }
+
+    /// An attribute on an element whose governing type is simple: Structures
+    /// §3.3.4.4 Element Locally Valid (Type) clause 3.1.1, "E.\[attributes\]
+    /// is empty, except for attributes named xsi:type, xsi:nil,
+    /// xsi:schemaLocation, or xsi:noNamespaceSchemaLocation" — reported as
+    /// cvc-complex-type.3.2.1, no attribute use matching it.
+    fn report_attribute_on_simple_type(
+        &mut self,
+        local_name: NameId,
+        namespace: Option<NameId>,
+    ) -> SchemaInfo {
+        let attr_name = self.schema_set.name_table.resolve(local_name);
+        let message = if namespace == Some(well_known::XSI_NAMESPACE) {
+            format!(
+                "Attribute '{}' of the XML Schema instance namespace is not allowed on a \
+                 simple-typed element (only type, nil, schemaLocation and \
+                 noNamespaceSchemaLocation are)",
+                attr_name
+            )
+        } else {
+            format!(
+                "Attribute '{}' is not allowed on a simple-typed element",
+                attr_name
+            )
+        };
+        self.report_error("cvc-complex-type.3.2.1", message);
+        let mut result = SchemaInfo::invalid();
+        result.schema_error_codes = vec!["cvc-complex-type.3.2.1"];
+        result
     }
 
     /// Validate the attribute against the governing complex type, then fold the
@@ -3775,13 +3974,18 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // The assertion's data model is built from the PSVI: a valid
         // attribute's string value is its [schema normalized value] (XDM 1.0
         // §6.3.4).
+        // A union's is the one the member that accepted the value gave, which
+        // the run's result carries (`validated_normalized`).
         if info.validity == SchemaValidity::Valid {
             let schema_set = self.schema_set;
             if let Some(builder) = self.fragment_builder.as_mut() {
-                let normalized = super::simple::schema_normalized(
+                let normalized = super::simple::validated_normalized(
                     builder.attribute_value(attr_ref),
                     type_key,
                     schema_set,
+                    info.typed_value.as_ref(),
+                    info.normalized_value.as_deref(),
+                    Some(&self.run_clock),
                 );
                 if let Some(normalized) = normalized {
                     builder.set_attribute_value(attr_ref, &normalized);
@@ -3794,7 +3998,12 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             attribute_decl: info.attribute_decl,
             content_type: None,
         };
-        let _ = self.install_fragment_binding(attr_ref, binding, "attr binding");
+        let _ = self.install_fragment_binding_from(
+            attr_ref,
+            binding,
+            "attr binding",
+            Some(info.typed_value.as_ref()),
+        );
     }
 
     /// Signal end of attributes; checks for missing required attributes and
@@ -3852,6 +4061,42 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         std::mem::take(&mut self.default_attributes)
     }
 
+    /// [`take_default_attributes`](Self::take_default_attributes) with the
+    /// typed value of every defaulted attribute that has a type
+    /// ([`DefaultAttribute::typed_value`]) — its value constraint's {value},
+    /// read at the schema set's instant with the bindings of the declaration
+    /// that carries it — whatever `BUILD_PSVI_TYPED_VALUES` says: those the
+    /// end of the attributes did not compute are computed here, from the same
+    /// attribute uses. Call it where `take_default_attributes` is called,
+    /// before the element's content. This is how the streaming driver serves
+    /// a handler that asks for typed values
+    /// ([`ValidationEventHandler::wants_typed_values`](super::ValidationEventHandler::wants_typed_values)).
+    pub(crate) fn take_default_attributes_typed(&mut self) -> Vec<DefaultAttribute> {
+        let mut defaults = std::mem::take(&mut self.default_attributes);
+        let untyped = |d: &DefaultAttribute| d.typed_value.is_none() && d.type_key.is_some();
+        if !defaults.iter().any(untyped) {
+            return defaults;
+        }
+        let Some(TypeKey::Complex(ct_key)) =
+            self.validation_stack.last().and_then(|s| s.schema_type)
+        else {
+            return defaults;
+        };
+        self.for_each_attribute_use(ct_key, |u| {
+            let (Some(value), Some(type_key)) = (u.value, u.type_key) else {
+                return;
+            };
+            let default = defaults.iter_mut().find(|d| {
+                d.local_name == u.name && d.namespace == u.namespace && d.typed_value.is_none()
+            });
+            if let Some(default) = default {
+                default.typed_value =
+                    self.value_constraint_typed_value(value, type_key, u.value_source);
+            }
+        });
+        defaults
+    }
+
     /// The end-of-attributes step shared by both entry points above:
     /// everything except assembling the returned `SchemaInfo`; with
     /// `collect_defaults`, the defaulted attributes go to
@@ -3888,29 +4133,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         #[cfg(feature = "xsd11")]
         let (schema_type, cta_switched, cta_selected) = if has_type_alternatives {
-            self.evaluate_conditional_type_assignment(schema_type)
+            self.end_of_attributes_type_alternatives(schema_type)
         } else {
             (schema_type, false, false)
         };
-
-        // §3.12.4 / §3.3.4.4 (XSD 1.1): the `cvc-type.2` abstract-type check
-        // deferred from element start, re-run against the final governing type.
-        #[cfg(feature = "xsd11")]
-        if has_type_alternatives {
-            self.recheck_abstract_type_after_cta(schema_type);
-        }
-
-        // When attributes were deferred for CTA, always validate them
-        // against the (possibly unchanged) type.
-        #[cfg(feature = "xsd11")]
-        if has_type_alternatives {
-            // Re-detect assertions BEFORE draining collected_attributes,
-            // so redetect can replay them into the fragment builder.
-            if cta_switched {
-                self.redetect_assertions_after_cta(schema_type);
-            }
-            self.validate_deferred_attributes(schema_type);
-        }
 
         // Record inheritable attributes with default values for propagation (XSD 1.1).
         // Skipped wholesale when the schema declares no inheritable attribute —
@@ -3955,14 +4181,46 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         EndOfAttributesOutcome::Done
     }
 
+    /// The type-alternative part of the end-of-attributes step (XSD 1.1), for
+    /// an element whose declaration has type alternatives: the selection
+    /// ([`evaluate_conditional_type_assignment`](Self::evaluate_conditional_type_assignment),
+    /// whose result it returns), then the `cvc-type.2` abstract-type check
+    /// deferred from element start, re-run against the final governing type
+    /// (§3.12.4 / §3.3.4.4), then the attributes deferred for the selection,
+    /// validated against the (possibly unchanged) type. Out of line, so that
+    /// the end-of-attributes step of the other elements stays small enough to
+    /// be inlined into its callers.
+    #[cfg(feature = "xsd11")]
+    #[inline(never)]
+    fn end_of_attributes_type_alternatives(
+        &mut self,
+        schema_type: Option<TypeKey>,
+    ) -> (Option<TypeKey>, bool, bool) {
+        let (schema_type, cta_switched, cta_selected) =
+            self.evaluate_conditional_type_assignment(schema_type);
+        self.recheck_abstract_type_after_cta(schema_type);
+        // Re-detect assertions BEFORE draining collected_attributes,
+        // so redetect can replay them into the fragment builder.
+        if cta_switched {
+            self.redetect_assertions_after_cta(schema_type);
+        }
+        self.validate_deferred_attributes(schema_type);
+        (schema_type, cta_switched, cta_selected)
+    }
+
     /// End-of-attributes step: conditional type assignment (§3.12.4).
     ///
     /// Evaluates the element declaration's type alternatives against the
     /// element's attributes — the collected ones, the `xsi:` (and accepted
     /// `xml:`) ones, and the CTA-visible inherited ones; when an alternative
     /// selects a different type, the governing type and content model on the
-    /// stack top are switched. Returns the (possibly switched) governing type,
-    /// whether it changed, and whether an alternative was selected at all.
+    /// stack top are switched — unless an `xsi:type` applied at element start
+    /// overrides the selected type, which then stays the governing type
+    /// (Structures 1.1 §3.3.4.1, governing type definition: "3 An
+    /// ·instance-specified type definition· which ·overrides· the ·selected
+    /// type definition· of E. 4 The ·selected type definition· of E.").
+    /// Returns the (possibly switched) governing type, whether it changed,
+    /// and whether an alternative was selected at all.
     #[cfg(feature = "xsd11")]
     fn evaluate_conditional_type_assignment(
         &mut self,
@@ -3971,9 +4229,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let mut st = schema_type;
         let mut switched = false;
         let mut selected = false;
+        let mut xsi_governs = false;
         let unlisted = std::mem::take(&mut self.cta_unlisted_attributes);
         if let Some(ev_state) = self.validation_stack.last() {
             if let Some(elem_key) = ev_state.element_decl {
+                let xsi_applied = ev_state.type_source == Some(TypeSource::XsiType);
                 // §3.12.4 clause 1.1.2: "E's [attributes]" — those
                 // collected for validation after the selection, and the
                 // `xsi:` (and accepted `xml:`) ones, validated already.
@@ -4000,12 +4260,17 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         ev_state.ns_context.as_ref(),
                         Some(self.instance_base_uri.as_str()).filter(|s| !s.is_empty()),
                         self.schema_set,
+                        Some(&self.run_clock),
                     )
                 });
                 self.report_expression_warnings(raised);
                 if let Some(new_type_key) = new_type {
                     selected = true;
-                    if Some(new_type_key) != st {
+                    xsi_governs = xsi_applied
+                        && st.is_some_and(|xsi| {
+                            self.xsi_type_overrides_selected(xsi, new_type_key, elem_key)
+                        });
+                    if !xsi_governs && Some(new_type_key) != st {
                         let (content_state, content_type) =
                             self.init_content_model(Some(new_type_key));
                         st = Some(new_type_key);
@@ -4019,18 +4284,68 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 }
             }
         }
-        // Track CTA selection on ev_state regardless of type change.
-        // Preserve XsiType as the governing source when xsi:type was
-        // applied — per spec xsi:type takes precedence over CTA.
+        // Track CTA selection on ev_state regardless of type change. The
+        // source stays XsiType only when the xsi:type overrides the selected
+        // type and so governs.
         if selected {
             if let Some(ev) = self.validation_stack.last_mut() {
                 ev.cta_selected = true;
-                if ev.type_source != Some(TypeSource::XsiType) {
+                if !xsi_governs {
                     ev.type_source = Some(TypeSource::TypeAlternative);
                 }
             }
         }
         (st, switched, selected)
+    }
+
+    /// Element Locally Valid (Element) clause 4 (Structures 1.1 §3.3.4.3): "If
+    /// E has an ·instance-specified type definition· T, then T ·overrides· the
+    /// ·selected type definition· of E" — T is ·validly substitutable· for it,
+    /// subject to the {disallowed substitutions} of the declaration
+    /// (§3.3.4.2). Checked as `resolve_xsi_type` checks `xsi:type` against the
+    /// declared type at element start; when T does not override, the error is
+    /// reported, the element is invalid, and `false` is returned.
+    #[cfg(feature = "xsd11")]
+    fn xsi_type_overrides_selected(
+        &mut self,
+        xsi: TypeKey,
+        selected: TypeKey,
+        elem_key: ElementKey,
+    ) -> bool {
+        let (block, _) = crate::compiler::substitution::effective_element_constraints(
+            self.schema_set,
+            &self.schema_set.arenas.elements[elem_key],
+        );
+        let mut combined_block = block.element_block_mask();
+        if let TypeKey::Complex(k) = selected {
+            if let Some(ct) = self.schema_set.arenas.complex_types.get(k) {
+                combined_block |= ct.block.element_block_mask();
+            }
+        }
+        let derived = self
+            .schema_set
+            .is_type_derived_from(xsi, selected, DerivationSet::empty());
+        let (constraint, message) = if !derived {
+            (
+                "cvc-elt.4.2",
+                "xsi:type does not derive from the type the type alternatives select",
+            )
+        } else if !combined_block.is_empty()
+            && !self
+                .schema_set
+                .is_type_derived_from(xsi, selected, combined_block)
+        {
+            (
+                "cvc-elt.4.3",
+                "xsi:type is not validly substitutable for the type the type alternatives \
+                 select (blocked by 'block' attribute)",
+            )
+        } else {
+            return true;
+        };
+        self.report_error(constraint, message);
+        self.mark_current_invalid();
+        false
     }
 
     /// End-of-attributes step: §3.12.4 / §3.3.4.4 (XSD 1.1) — when type
@@ -4169,7 +4484,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let ctx = self.schema_set.value_constraint_namespaces(source);
         let names = &self.schema_set.name_table;
         let resolver = ctx.map(|ns| super::simple::snapshot_prefixes(ns, names));
-        let typed = super::simple::validate_simple_type_in(
+        // A value constraint's literal is a schema property: read at the
+        // schema set's instant, the same in every run and on every path.
+        let typed = super::simple::validate_schema_literal(
             value,
             type_key,
             self.schema_set,
@@ -4197,6 +4514,57 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         self.flags
             .contains(ValidationFlags::BUILD_PSVI_TYPED_VALUES)
             || super::simple::type_has_qname_values(type_key, self.schema_set)
+    }
+
+    /// Whether a literal of the schema set read under `type_key` can be
+    /// another value than an instance value written the same way: only when
+    /// an XSD 1.1 `xs:assertion` facet that the type's validation evaluates
+    /// reads the current dateTime
+    /// ([`ArenasGuard::reads_clock`](crate::arenas::ArenasGuard::reads_clock)),
+    /// which the schema set reads at its own instant and the run at the
+    /// run's. For such a type a value constraint is compared, and taken, as
+    /// the {value} and {lexical form} the schema set recorded, never by the
+    /// literal's spelling. For every other type — every type of a schema set
+    /// without such a facet, whatever other XPath expressions it has — this
+    /// is `false`, and the literal is handled exactly as without assertions.
+    fn literal_values_may_vary(&self, type_key: Option<TypeKey>) -> bool {
+        #[cfg(feature = "xsd11")]
+        {
+            self.has_clock_reading_facets
+                && type_key.is_some_and(|tk| self.schema_set.arenas.reads_clock(tk))
+        }
+        #[cfg(not(feature = "xsd11"))]
+        {
+            let _ = type_key;
+            false
+        }
+    }
+
+    /// Whether the `fixed` literal of a declaration is compared with the
+    /// valid instance value `instance`, read under `type_key`, by the {value}
+    /// the schema set reads from the literal — with the bindings of the
+    /// declaration it is written on — and never by its spelling
+    /// (`fixed_matches_by_value`):
+    ///
+    /// - a union's or a list's value of a type whose values can hold
+    ///   `xs:QName` / `xs:NOTATION` values
+    ///   ([`value_mixes_qname_values`](super::simple::value_mixes_qname_values)).
+    ///   The same spelling is one value where the declaration stands and
+    ///   another in the instance — for a union with another member type, a
+    ///   QName here and a string there — and two spellings can be one value.
+    ///   Structures §3.3.4.3 clause 5.2.2.2.2 and §3.2.4.3 clause 4 compare
+    ///   ·actual values·. (An atomic QName is compared by expanded name on
+    ///   every path already.);
+    /// - a type one of whose assertions reads the current dateTime
+    ///   ([`literal_values_may_vary`](Self::literal_values_may_vary)).
+    ///
+    /// For every other value the two readings of a literal are one value,
+    /// and equal spellings are equal values.
+    fn fixed_compared_by_value(&self, type_key: Option<TypeKey>, instance: &XmlValue) -> bool {
+        self.literal_values_may_vary(type_key)
+            || type_key.is_some_and(|tk| {
+                super::simple::value_mixes_qname_values(instance, tk, self.schema_set)
+            })
     }
 
     /// The `&self` scan behind
@@ -4298,7 +4666,18 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         });
     }
 
-    /// Validate a text content event
+    /// Validate a text content event: character data that is not (only) white
+    /// space, or a CDATA section, whatever its characters.
+    ///
+    /// Under an empty {content type} any character is an error, white space
+    /// included (cvc-complex-type clause 2.1; Structures 1.1 §3.4.4.2 clause
+    /// 1.1: "E has no character or element information item \[children\]"),
+    /// as in [`validate_whitespace`](Self::validate_whitespace): the
+    /// content-type check does not depend on which of the two methods the
+    /// characters arrive through. A nilled element (`xsi:nil="true"`) takes no
+    /// character whatever its content type (XSD 1.0 cvc-elt clause 3.2.1;
+    /// Structures 1.1 §3.3.4.3 clause 3.2.3.1): any text that is not empty is
+    /// `cvc-elt.3.2.1` there, and no content-type error.
     pub fn validate_text(&mut self, text: &str) {
         if self.operational_failure.is_some() {
             return;
@@ -4316,53 +4695,52 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         // Collect errors first to avoid borrow conflicts
         let mut pending_errors: Vec<(&'static str, String)> = Vec::new();
-        let has_non_ws = !text.trim().is_empty();
+        // XML white space, not Unicode's (cvc-complex-type clause 2.3).
+        let has_non_ws = !crate::validation::is_xml_white_space(text);
 
         if let Some(ev_state) = self.validation_stack.last_mut() {
-            // 1. Check content type
-            if has_non_ws {
-                match ev_state.content_type {
-                    Some(ContentType::Empty) => {
-                        let elem_name = self
-                            .schema_set
-                            .name_table
-                            .resolve(ev_state.local_name)
-                            .to_string();
-                        pending_errors.push((
-                            "cvc-complex-type.2.1",
-                            format!(
-                                "Element '{}' has empty content type but text was found",
-                                elem_name,
-                            ),
-                        ));
-                    }
-                    Some(ContentType::ElementOnly) => {
-                        let elem_name = self
-                            .schema_set
-                            .name_table
-                            .resolve(ev_state.local_name)
-                            .to_string();
-                        pending_errors.push((
-                            "cvc-complex-type.2.3",
-                            format!(
-                                "Element '{}' has element-only content but non-whitespace text was found",
-                                elem_name,
-                            ),
-                        ));
-                    }
-                    _ => {}
+            // 1. Check content type. Empty content takes no character at all,
+            // white space included (a CDATA section of white space arrives
+            // here); element-only content takes white space. A nilled element
+            // is checked by cvc-elt instead (step 2; Structures 1.1 §3.4.4.2
+            // clause 1 is for elements that are not nilled).
+            match ev_state.content_type.filter(|_| !ev_state.is_nil) {
+                Some(ContentType::Empty) if !text.is_empty() => {
+                    let elem_name = self
+                        .schema_set
+                        .name_table
+                        .resolve(ev_state.local_name)
+                        .to_string();
+                    pending_errors.push((
+                        "cvc-complex-type.2.1",
+                        format!(
+                            "Element '{}' has empty content type but text was found",
+                            elem_name,
+                        ),
+                    ));
                 }
+                Some(ContentType::ElementOnly) if has_non_ws => {
+                    let elem_name = self
+                        .schema_set
+                        .name_table
+                        .resolve(ev_state.local_name)
+                        .to_string();
+                    pending_errors.push((
+                        "cvc-complex-type.2.3",
+                        format!(
+                            "Element '{}' has element-only content but non-whitespace text was found",
+                            elem_name,
+                        ),
+                    ));
+                }
+                _ => {}
             }
 
-            // 2. Check xsi:nil — per cvc-elt.3.2.1 (XSD 1.1 §3.3.4.3),
-            // a nilled element's children must be empty: no element info items
-            // and no character info items. For mixed content this includes
-            // whitespace, which is otherwise significant (only ignorable in
-            // element-only content).
-            if ev_state.is_nil
-                && (has_non_ws || matches!(ev_state.content_type, Some(ContentType::Mixed)))
-                && !text.is_empty()
-            {
+            // 2. Check xsi:nil — per cvc-elt.3.2.1 (XSD 1.1 §3.3.4.3 clause
+            // 3.2.3.1: "E has no character or element information item
+            // [children]"): any character, white space included, in every
+            // content type, as in `validate_whitespace`.
+            if ev_state.is_nil && !text.is_empty() {
                 let elem_name = self
                     .schema_set
                     .name_table
@@ -4409,9 +4787,22 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
     /// Validate a whitespace-only text event
     ///
-    /// Whitespace is always allowed in element-only content (it is insignificant).
+    /// Whitespace is allowed in element-only content (it is insignificant), and
+    /// refused under an empty {content type}, as by
+    /// [`validate_text`](Self::validate_text). In a nilled element
+    /// (`xsi:nil="true"`) it is refused whatever the content type, as any
+    /// character is, with `cvc-elt.3.2.1` only. White space is XML's (#x20, #x9,
+    /// #xD, #xA): text with any other character, a no-break space or U+2028
+    /// among them, is validated as [`validate_text`](Self::validate_text)
+    /// validates it.
     pub fn validate_whitespace(&mut self, text: &str) {
         if self.operational_failure.is_some() {
+            return;
+        }
+        // Characters that are no XML white space (#x20, #x9, #xD, #xA) are
+        // character content, whichever method they arrive through.
+        if !crate::validation::is_xml_white_space(text) {
+            self.validate_text(text);
             return;
         }
         if !self.current_state.can_validate_text() {
@@ -4432,7 +4823,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             // information item must have *no* character information items,
             // including whitespace. Element-only content still treats
             // whitespace as insignificant.
-            if !text.is_empty() && matches!(ev_state.content_type, Some(ContentType::Empty)) {
+            if !text.is_empty()
+                && !ev_state.is_nil
+                && matches!(ev_state.content_type, Some(ContentType::Empty))
+            {
                 let elem_name = self
                     .schema_set
                     .name_table
@@ -4444,17 +4838,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 ));
             }
 
-            // cvc-elt.3.2.1: a nilled element must have empty content. For
-            // mixed and text-only content whitespace is significant, so any
-            // text (including whitespace) is invalid. Element-only and empty
-            // content treat whitespace as ignorable, so it stays accepted.
-            if ev_state.is_nil
-                && !text.is_empty()
-                && matches!(
-                    ev_state.content_type,
-                    Some(ContentType::TextOnly) | Some(ContentType::Mixed)
-                )
-            {
+            // cvc-elt.3.2.1: a nilled element has no character [children],
+            // white space included, whatever its content type (Structures
+            // 1.1 §3.3.4.3 clause 3.2.3.1), as in `validate_text`.
+            if ev_state.is_nil && !text.is_empty() {
                 let elem_name = self
                     .schema_set
                     .name_table
@@ -4627,6 +5014,50 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         (validity, validation_attempted)
     }
 
+    /// End the element as [`validate_end_element`](Self::validate_end_element)
+    /// does and lend `receive` what the run found for it: its `[validity]`
+    /// and `[validation attempted]`, its typed value (its \[schema actual
+    /// value\]) and its \[schema normalized value\] — each value when the
+    /// run has one (none for an element whose content is not valid for its
+    /// type, that is nilled, or that has no simple content; no typed value
+    /// where the run validated the lexical form alone, without
+    /// `BUILD_PSVI_TYPED_VALUES`). The values are the
+    /// run's own, borrowed for the call: no `SchemaInfo` is assembled and
+    /// nothing is copied. This is how the streaming driver serves a handler
+    /// that asks for them
+    /// ([`ValidationEventHandler::wants_typed_values`](super::ValidationEventHandler::wants_typed_values)).
+    pub(crate) fn validate_end_element_with<R>(
+        &mut self,
+        receive: impl FnOnce(SchemaValidity, ValidationAttempted, Option<&XmlValue>, Option<&str>) -> R,
+    ) -> R {
+        let finished = match self.finish_top_element(true) {
+            Some(f) => f,
+            None => {
+                return receive(
+                    SchemaValidity::Invalid,
+                    ValidationAttempted::None,
+                    None,
+                    None,
+                )
+            }
+        };
+        #[cfg(feature = "xsd11")]
+        let (ev_state, _assertion_outcome) = finished;
+        #[cfg(not(feature = "xsd11"))]
+        let ev_state = finished;
+
+        let validation_attempted = self.finalize_element(&ev_state);
+        let validity = assessed_validity(&ev_state);
+        let received = receive(
+            validity,
+            validation_attempted,
+            ev_state.typed_value.as_ref(),
+            ev_state.normalized_value.as_deref(),
+        );
+        self.state_pool.push(ev_state);
+        received
+    }
+
     /// F2/B1 step 1: content-model completion check (cvc-complex-type.2.4).
     ///
     /// For element-only or mixed content, verify the content model reached an
@@ -4797,7 +5228,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             return;
         };
         if declared.type_code == XmlTypeCode::UntypedAtomic
-            || super::simple::typed_values_equal(declared, value)
+            || super::simple::typed_values_equal(self.schema_set.is_xsd10(), declared, value)
         {
             return;
         }
@@ -4862,10 +5293,18 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     // written normalizes to that form; under another type the
                     // form itself is read (its white space may differ: a union
                     // member's, `xs:anySimpleType`'s).
+                    // Under the declared type too when one of its assertions
+                    // reads the current dateTime: the form the schema set
+                    // recorded, not a second reading of the attribute at the
+                    // run's instant, which could normalize it as another
+                    // union member (`literal_values_may_vary`).
                     let declared = elem_data
                         .resolved_type
                         .unwrap_or_else(|| TypeKey::Complex(schema_set.any_type_key()));
-                    if ev_state.is_default && ev_state.schema_type != Some(declared) {
+                    if ev_state.is_default
+                        && (ev_state.schema_type != Some(declared)
+                            || self.literal_values_may_vary(Some(declared)))
+                    {
                         if let Some(lexical) = schema_set.value_constraint_lexical_form(elem_data) {
                             ev_state.text_content = lexical;
                             overridden = true;
@@ -4905,11 +5344,12 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             .as_ref()
                             .map(|r| r as super::simple::PrefixResolver<'_>);
                         if keep_normalized {
-                            super::simple::validate_simple_type_in(
+                            super::simple::validate_simple_type_at(
                                 &ev_state.text_content,
                                 schema_type,
                                 self.schema_set,
                                 resolver,
+                                Some(&self.run_clock),
                             )
                         } else {
                             super::simple::validate_simple_type_in_without_normalized(
@@ -4917,6 +5357,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                 schema_type,
                                 self.schema_set,
                                 resolver,
+                                Some(&self.run_clock),
                             )
                         }
                     });
@@ -4966,7 +5407,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                 });
                             if needs_qname_check && ev_state.validity == SchemaValidity::Valid {
                                 if let Some(ctx) = qname_ctx {
-                                    let raw = ev_state.text_content.trim();
+                                    // Collapsed: XML white space only
+                                    // (U+1680 is a name character).
+                                    let raw = crate::types::facets::trim_xml_whitespace(
+                                        &ev_state.text_content,
+                                    );
                                     if let Some(colon_pos) = raw.find(':') {
                                         let prefix = &raw[..colon_pos];
                                         let prefix_id = self.schema_set.name_table.add(prefix);
@@ -5021,7 +5466,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                             format!(
                                                 "Element '{}' has QName value '{}' with undeclared prefix '{}'",
                                                 elem_name,
-                                                ev_state.text_content.trim(),
+                                                crate::types::facets::trim_xml_whitespace(
+                                                    &ev_state.text_content
+                                                ),
                                                 prefix
                                             ),
                                             self.current_location.clone(),
@@ -5082,17 +5529,29 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     let declared = elem_data
                         .resolved_type
                         .unwrap_or_else(|| TypeKey::Complex(schema_set.any_type_key()));
+                    // The {value} the schema reads (a schema property): compared
+                    // with under another governing type, and under the declared
+                    // one too when its values can hold QNames (the spelling of
+                    // one is another value in the instance) or an assertion of
+                    // it reads the current dateTime
+                    // (`fixed_compared_by_value`), so that both paths compare
+                    // with the one {value}.
+                    let by_record = ev_state.schema_type != Some(declared)
+                        || ev_state.typed_value.as_ref().is_some_and(|typed| {
+                            self.fixed_compared_by_value(Some(declared), typed)
+                        });
                     let declared_value = ev_state
                         .typed_value
                         .as_ref()
-                        .filter(|_| !substituted_fixed && ev_state.schema_type != Some(declared))
-                        .and_then(|_| schema_set.value_constraint_value(elem_data))
-                        .filter(|(_, value)| value.type_code != XmlTypeCode::UntypedAtomic);
+                        .filter(|_| !substituted_fixed && by_record)
+                        .and_then(|_| schema_set.element_value_constraint_value(elem_key))
+                        .filter(|record| record.1.type_code != XmlTypeCode::UntypedAtomic);
                     let matches = if substituted_fixed {
                         true
-                    } else if let (Some((lexical, value)), Some(typed)) =
+                    } else if let (Some(record), Some(typed)) =
                         (&declared_value, &ev_state.typed_value)
                     {
+                        let (lexical, value) = (&record.0, &record.1);
                         if schema_set.is_xsd10() {
                             super::simple::xsd10_fixed_matches(
                                 typed,
@@ -5105,6 +5564,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             )
                         } else {
                             super::simple::typed_literals_equal(
+                                schema_set.is_xsd10(),
                                 typed,
                                 &ev_state.text_content,
                                 value,
@@ -5123,13 +5583,15 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                 .value_constraint_namespaces(elem_data.source.as_ref()),
                             ev_state.schema_type,
                             self.schema_set,
+                            self.fixed_compared_by_value(ev_state.schema_type, typed),
                         )
                     } else {
-                        super::simple::fixed_values_equal(
+                        super::simple::fixed_values_equal_at(
                             &ev_state.text_content,
                             fixed,
                             ev_state.schema_type,
                             self.schema_set,
+                            Some(&self.run_clock),
                         )
                     };
                     if !matches {
@@ -5237,17 +5699,22 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     ev_state.is_nil,
                 ) {
                     if builder.has_only_pending_text() {
-                        let normalized = super::simple::schema_normalized(
+                        let normalized = super::simple::validated_normalized(
                             builder.pending_text(),
                             type_key,
                             self.schema_set,
+                            ev_state.typed_value.as_ref(),
+                            ev_state.normalized_value.as_deref(),
+                            Some(&self.run_clock),
                         );
                         if let Some(normalized) = normalized {
                             builder.replace_pending_text(&normalized);
                         }
                     }
                 }
-                if let Err(e) = builder.end_element() {
+                // The element's id and idrefs entries come from the typed
+                // value this run gave it, not from a second validation.
+                if let Err(e) = builder.end_element_validated(ev_state.typed_value.as_ref()) {
                     self.abort_assertion_buffer_op("end_element", e);
                     ev_state.validity = SchemaValidity::Invalid;
                     break 'assertion_eval;
@@ -5292,6 +5759,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                         pf.element_ref,
                                         pf.complex_type_key,
                                         self.schema_set,
+                                        &self.run_clock,
                                     )
                                 });
                                 self.report_expression_warnings_deferred(
@@ -5320,6 +5788,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                     frame.element_ref,
                                     frame.complex_type_key,
                                     self.schema_set,
+                                    &self.run_clock,
                                 )
                             });
                             self.report_expression_warnings(raised);
@@ -6380,12 +6849,23 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         self.validate_unknown_xsi_attribute(local_name, value)
     }
 
-    /// Unknown `xsi:*` attributes go through normal wildcard validation.
+    /// Unknown `xsi:*` attributes go through normal wildcard validation. On
+    /// an element of a simple type they are not allowed: Structures §3.3.4.4
+    /// Element Locally Valid (Type) clause 3.1.1, "E.\[attributes\] is empty,
+    /// except for attributes named xsi:type, xsi:nil, xsi:schemaLocation, or
+    /// xsi:noNamespaceSchemaLocation" — reported as any other attribute on a
+    /// simple-typed element is.
     fn validate_unknown_xsi_attribute(&mut self, local_name: NameId, value: &str) -> SchemaInfo {
         let ct_key = match self.validation_stack.last() {
             Some(ev) => match ev.schema_type {
                 Some(TypeKey::Complex(ct)) => ct,
-                _ => return SchemaInfo::empty(),
+                Some(TypeKey::Simple(_)) => {
+                    return self.report_attribute_on_simple_type(
+                        local_name,
+                        Some(well_known::XSI_NAMESPACE),
+                    );
+                }
+                None => return SchemaInfo::empty(),
             },
             None => return SchemaInfo::empty(),
         };
@@ -6447,14 +6927,12 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let list_type_key = TypeKey::Simple(builtin.xsi_schema_location_type);
         let attr_key = builtin.xsi_schema_location_attr;
 
-        let tokens: Vec<&str> = value.split_whitespace().collect();
+        // A list: its items are separated by XML white space only.
+        let tokens: Vec<&str> = crate::types::facets::split_xml_whitespace(value).collect();
         let mut validity = SchemaValidity::Valid;
 
         // Even token count check (namespace/location pairs)
-        // `usize::is_multiple_of` was stabilized in Rust 1.87; the modulo keeps
-        // the crate buildable on older toolchains.
-        #[allow(clippy::manual_is_multiple_of)]
-        if tokens.len() % 2 != 0 {
+        if !tokens.len().is_multiple_of(2) {
             self.report_error(
                 "cvc-schema-location",
                 format!(
@@ -6489,10 +6967,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let base_uri = self.current_element_base_uri();
         let xsd10 = self.schema_set.is_xsd10();
         let current_serial = self.validation_stack.last().map(|ev| ev.element_serial);
-        for pair in tokens.chunks_exact(2) {
-            let ns_str = pair[0];
-            let loc_str = pair[1];
-
+        for &[ns_str, loc_str] in tokens.as_chunks::<2>().0 {
             if xsd10 {
                 if let Some(serial) = current_serial {
                     let ns_id: Option<NameId> = if ns_str.is_empty() {
@@ -6564,7 +7039,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let attr_key = builtin.xsi_no_namespace_schema_location_attr;
         let mut result = self.validate_xsi_simple_value(value, any_uri_key, attr_key);
 
-        let trimmed = value.trim();
+        let trimmed = crate::types::facets::trim_xml_whitespace(value);
         if !trimmed.is_empty() {
             // XSD 1.0 §4.3.2 Rule 4 (late-arriving components): only fire the
             // rule when the announced location is *new* — re-announcing the
@@ -6765,6 +7240,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         let compiled = self.compiled_constraints[&ic_key].as_ref().unwrap();
                         let mut cs = ConstraintStruct::new(compiled);
                         cs.owner_depth = owner_depth;
+                        cs.xsd10 = self.schema_set.is_xsd10();
                         cs.activate();
                         self.active_constraints.push(cs);
                     }
@@ -7092,7 +7568,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             XmlTypeCode::IdRef | XmlTypeCode::IdRefs => {
                 if effective.type_code == XmlTypeCode::IdRefs {
                     // Fallback for IdRefs without parsed list: split lexical text
-                    for token in value_str.split_whitespace() {
+                    for token in crate::types::facets::split_xml_whitespace(value_str) {
                         let context = self.capture_context();
                         self.pending_idrefs.push((
                             token.to_string(),
@@ -7234,13 +7710,14 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             .last()
             .and_then(|ev| ev.ns_context.as_ref())
             .map(|ns| super::simple::snapshot_prefixes(ns, names));
-        super::simple::validate_simple_type_in(
+        super::simple::validate_simple_type_at(
             value,
             type_key,
             self.schema_set,
             resolver
                 .as_ref()
                 .map(|r| r as super::simple::PrefixResolver<'_>),
+            Some(&self.run_clock),
         )
     }
 
@@ -7327,9 +7804,16 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         .value_constraint_namespaces(fixed_source.as_ref()),
                     attr_type,
                     self.schema_set,
+                    self.fixed_compared_by_value(attr_type, tv),
                 )
             } else {
-                super::simple::fixed_values_equal(value, &fixed, attr_type, self.schema_set)
+                super::simple::fixed_values_equal_at(
+                    value,
+                    &fixed,
+                    attr_type,
+                    self.schema_set,
+                    Some(&self.run_clock),
+                )
             };
             if !matches {
                 let attr_name = self.schema_set.name_table.resolve(local_name);
@@ -7417,6 +7901,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         self.validate_wildcard_attribute_lax(local_name, namespace, value)
                     }
                 };
+                if let Some(attr_key) = result.attribute_decl {
+                    self.check_attribute_locally_declared_type(
+                        ct_key, local_name, namespace, attr_key,
+                    );
+                }
                 // Wildcard-backed inheritance (XSD 1.1 §3.3.5.6 clause 3.2):
                 // If strict/lax resolved a governing declaration with
                 // {inheritable}=true, record for propagation. Skip has no
@@ -7454,6 +7943,63 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         );
         self.mark_current_invalid();
         SchemaInfo::invalid()
+    }
+
+    /// XSD 1.1, Element Locally Valid (Complex Type) clause 5 for an attribute
+    /// a wildcard of `ct_key` took with the global declaration `attr_key`
+    /// (Structures 1.1 §3.4.4.2): "For each element information item in
+    /// E.[children] and each attribute information item in E.[attributes], if
+    /// neither the ·governing type definition· nor the ·locally declared type·
+    /// is ·absent·, then the ·governing type definition· is the same as, or is
+    /// ·validly substitutable· for, the ·locally declared type·, ·without
+    /// limitation·." The locally declared type is that of an attribute use of
+    /// the name in `ct_key` or a base type
+    /// ([`attribute_locally_declared_type`](SchemaSet::attribute_locally_declared_type));
+    /// an attribute use of `ct_key` itself would have matched the attribute,
+    /// so it is one a restriction prohibited. XSD 1.0 has no such clause.
+    fn check_attribute_locally_declared_type(
+        &mut self,
+        ct_key: ComplexTypeKey,
+        local_name: NameId,
+        namespace: Option<NameId>,
+        attr_key: crate::ids::AttributeKey,
+    ) {
+        if self.schema_set.is_xsd10() {
+            return;
+        }
+        // A declaration without a type has xs:anySimpleType (§3.2.2.1).
+        let any_simple = TypeKey::Simple(self.schema_set.builtin_types().any_simple_type);
+        let Some(governing) = self
+            .schema_set
+            .arenas
+            .attributes
+            .get(attr_key)
+            .map(|d| d.resolved_type.unwrap_or(any_simple))
+        else {
+            return;
+        };
+        let Some(local) = self
+            .schema_set
+            .attribute_locally_declared_type(ct_key, local_name, namespace)
+        else {
+            return;
+        };
+        if self
+            .schema_set
+            .is_type_derived_from(governing, local, DerivationSet::empty())
+        {
+            return;
+        }
+        let attr_name = self.schema_set.name_table.resolve(local_name);
+        self.report_error(
+            "cvc-complex-type.5",
+            format!(
+                "Attribute '{}' is governed by a type that is not validly substitutable for \
+                 the type a base type declares for it",
+                attr_name
+            ),
+        );
+        self.mark_current_invalid();
     }
 
     /// Count a skip-processed attribute toward identity-constraint field
@@ -7523,11 +8069,33 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         let ct_key = match schema_type {
             Some(TypeKey::Complex(k)) => k,
-            _ => {
-                // Non-complex type (e.g. simple type selected by CTA):
-                // no attribute declarations exist, but we must produce one
-                // result per collected attribute to keep the 1:1 invariant
-                // with the typed builder's deferred_attr_refs.
+            Some(TypeKey::Simple(_)) => {
+                // A simple type selected: no attribute is allowed but the
+                // four `xsi:` ones, validated already (Element Locally Valid
+                // (Type) clause 3.1.1); the ones the caller asked to skip are
+                // skipped, as without type alternatives. One result per
+                // collected attribute keeps the 1:1 invariant with the typed
+                // builder's deferred_attr_refs.
+                for (i, (namespace, local_name, value)) in collected.iter().enumerate() {
+                    self.current_attribute = Some((*namespace, *local_name));
+                    let info = if skip_requested.contains(&i) {
+                        self.record_skipped_attribute(*local_name, *namespace);
+                        SchemaInfo::empty()
+                    } else {
+                        let info = self.report_attribute_on_simple_type(*local_name, *namespace);
+                        self.post_process_attribute(*local_name, *namespace, value, &info);
+                        self.fold_attribute_validity(&info);
+                        info
+                    };
+                    self.current_attribute = None;
+                    self.deferred_attribute_results.push(info);
+                }
+                return;
+            }
+            None => {
+                // No governing type: one empty result per collected attribute
+                // keeps the 1:1 invariant with the typed builder's
+                // deferred_attr_refs.
                 for &i in &skip_requested {
                     if let Some((namespace, local_name, _)) = collected.get(i) {
                         self.current_attribute = Some((*namespace, *local_name));
@@ -8119,13 +8687,15 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             fixed_ns,
                             attr_type,
                             self.schema_set,
+                            self.fixed_compared_by_value(attr_type, tv),
                         )
                     } else {
-                        super::simple::fixed_values_equal(
+                        super::simple::fixed_values_equal_at(
                             value,
                             &fixed_val,
                             attr_type,
                             self.schema_set,
+                            Some(&self.run_clock),
                         )
                     };
                     if !matches {
@@ -8247,13 +8817,15 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             fixed_ns,
                             attr_type,
                             self.schema_set,
+                            self.fixed_compared_by_value(attr_type, tv),
                         )
                     } else {
-                        super::simple::fixed_values_equal(
+                        super::simple::fixed_values_equal_at(
                             value,
                             &fixed_val,
                             attr_type,
                             self.schema_set,
+                            Some(&self.run_clock),
                         )
                     };
                     if !matches {
@@ -8300,386 +8872,28 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         }
     }
 
-    /// Collect all attribute uses from resolved attribute groups (recursively).
-    fn collect_group_attributes(&self, ct_data: &ComplexTypeDefData) -> Vec<GroupAttribute> {
-        let mut result = Vec::new();
-        let mut visited = HashSet::new();
-        for &group_key in &ct_data.resolved_attribute_groups {
-            self.collect_group_attributes_recursive(group_key, &mut result, &mut visited);
-        }
-        result
-    }
-
-    fn collect_group_attributes_recursive(
-        &self,
-        group_key: AttributeGroupKey,
-        result: &mut Vec<GroupAttribute>,
-        visited: &mut HashSet<AttributeGroupKey>,
-    ) {
-        if !visited.insert(group_key) {
-            return; // prevent infinite recursion on circular refs
-        }
-        let group_data = match self.schema_set.arenas.get_attribute_group(group_key) {
-            Some(g) => g,
-            None => return,
-        };
-        for (i, attr_use) in group_data.attributes.iter().enumerate() {
-            let resolved = group_data.resolved_attributes.get(i);
-            let attr_key = resolved.and_then(|r| r.resolved_ref);
-            // For `<xs:attribute ref="x:foo"/>` uses, the use's own
-            // `resolved_type` is `None` — the type lives on the global
-            // declaration. Fall back to the resolved type recorded on the
-            // global decl, otherwise simple-type validation gets skipped
-            // (the W3C `xsd003b` fixture exercises this through a redefined
-            // `simpleType` whose enum-restricted facet must be applied to
-            // an attribute reached via an attribute group).
-            let attr_type = resolved.and_then(|r| r.resolved_type).or_else(|| {
-                attr_key
-                    .and_then(|k| self.schema_set.arenas.attributes.get(k))
-                    .and_then(|d| d.resolved_type)
-            });
-            let (name, namespace) =
-                self.resolve_attr_use_name_ns(attr_use, resolved, group_data.target_namespace);
-            let (fixed_value, fixed_source) = self.attribute_use_fixed(attr_use, attr_key);
-            let (value, value_source) = self.effective_value_constraint(attr_use, attr_key);
-            result.push(GroupAttribute {
-                name,
-                namespace,
-                use_kind: attr_use.use_kind,
-                type_key: attr_type,
-                attr_key,
-                fixed_value,
-                fixed_source,
-                value: value.map(str::to_string),
-                value_source: value_source.cloned(),
-                #[cfg(feature = "xsd11")]
-                inheritable: attr_use.use_inheritable(
-                    attr_key.and_then(|k| self.schema_set.arenas.attributes.get(k)),
-                ),
-            });
-        }
-        for &nested_key in &group_data.resolved_attribute_groups {
-            self.collect_group_attributes_recursive(nested_key, result, visited);
-        }
-    }
-
     /// Visit every member of the {attribute uses} of the complex type
-    /// `ct_key`, in order: its own `<attribute>` uses, its attribute groups'
-    /// uses, then those inherited from each base type down to `xs:anyType`.
-    ///
-    /// Structures §3.4.2.4 (Mapping Rule for Attribute Uses Property): "1 The
-    /// set of attribute uses corresponding to the <attribute> \[children\], if
-    /// any. 2 The {attribute uses} of the attribute groups … 3 The attribute
-    /// uses "inherited" from the {base type definition} T" — for an extension
-    /// (3.1) all of T's; for a restriction (3.2) all except those whose name is
-    /// "3.2.1 the expanded name of the {attribute declaration} of an attribute
-    /// use which has already been included in the set, following the rules in
-    /// clause 1 or clause 2 above; 3.2.2 the expanded name of the {attribute
-    /// declaration} of what would have been an attribute use corresponding to
-    /// an <attribute> \[child\], if the <attribute> had not had use =
-    /// prohibited." So a prohibition only stops a restriction's inheritance:
-    /// it never hides a use of the type itself, an extension's is "simply
-    /// ignored", and an attribute group's prohibited `<attribute>` is no use
-    /// at all (XSD 1.0 §3.2.2: it "corresponds to nothing at all"; W3C
-    /// Bugzilla #4043). The set is cumulative down the base chain, as the
-    /// clause composes. A name is reported once.
-    ///
-    /// The one walk behind every runtime consumer of the attribute uses: the
-    /// required-attribute check, the defaulted attributes (identity-constraint
-    /// fields, ID/IDREF, `get_default_attributes`), the inheritable defaults
-    /// and `get_expected_attributes`. [`find_attribute_in_type`](Self::find_attribute_in_type)
-    /// looks one name up by the same rule.
+    /// `ct_key`: [`SchemaSet::for_each_attribute_use`], the one walk behind
+    /// every runtime consumer of the attribute uses.
     fn for_each_attribute_use(
         &self,
         ct_key: ComplexTypeKey,
-        mut visit: impl FnMut(&AttributeUseEntry<'_>),
+        visit: impl FnMut(&AttributeUseEntry<'_>),
     ) {
-        let any_type = self.schema_set.any_type_key();
-        // Names a more derived restriction keeps out of what its base types
-        // contribute (clauses 3.2.1 and 3.2.2).
-        let mut not_inherited = AttrNames::new();
-        let mut own = AttrNames::new();
-        let mut prohibited = AttrNames::new();
-        let mut current = Some(ct_key);
-        while let Some(key) = current.filter(|&key| key != any_type) {
-            let ct_data = &self.schema_set.arenas.complex_types[key];
-            let base = match ct_data.resolved_base_type {
-                Some(TypeKey::Complex(base)) if base != any_type => Some(base),
-                _ => None,
-            };
-            let groups = self.collect_group_attributes(ct_data);
-            // The names are needed only to keep a group use from repeating a
-            // use of this type, and to stop inheritance from a base still to
-            // come — not for the common type with neither.
-            let track = base.is_some() || !groups.is_empty();
-            own.clear();
-            prohibited.clear();
-
-            for (i, attr_use) in ct_data.attributes.iter().enumerate() {
-                let resolved = ct_data.resolved_attributes.get(i);
-                let (name, namespace) =
-                    self.resolve_attr_use_name_ns(attr_use, resolved, ct_data.target_namespace);
-                if attr_use.use_kind == AttributeUseKind::Prohibited {
-                    if base.is_some() {
-                        prohibited.insert((namespace, name));
-                    }
-                    continue;
-                }
-                if not_inherited.contains(&(namespace, name))
-                    || (track && !own.insert((namespace, name)))
-                {
-                    continue;
-                }
-                let attr_key = resolved.and_then(|r| r.resolved_ref);
-                let decl = attr_key.and_then(|k| self.schema_set.arenas.attributes.get(k));
-                let (value, value_source) = self.effective_value_constraint(attr_use, attr_key);
-                visit(&AttributeUseEntry {
-                    name,
-                    namespace,
-                    use_kind: attr_use.use_kind,
-                    attr_key,
-                    type_key: resolved
-                        .and_then(|r| r.resolved_type)
-                        .or_else(|| decl.and_then(|d| d.resolved_type)),
-                    value,
-                    value_source,
-                    #[cfg(feature = "xsd11")]
-                    inheritable: attr_use.use_inheritable(decl),
-                });
-            }
-
-            for ga in &groups {
-                if ga.use_kind == AttributeUseKind::Prohibited
-                    || not_inherited.contains(&(ga.namespace, ga.name))
-                    || !own.insert((ga.namespace, ga.name))
-                {
-                    continue;
-                }
-                visit(&AttributeUseEntry {
-                    name: ga.name,
-                    namespace: ga.namespace,
-                    use_kind: ga.use_kind,
-                    attr_key: ga.attr_key,
-                    type_key: ga.type_key,
-                    value: ga.value.as_deref(),
-                    value_source: ga.value_source.as_ref(),
-                    #[cfg(feature = "xsd11")]
-                    inheritable: ga.inheritable,
-                });
-            }
-
-            if base.is_some() {
-                // Clause 3: an extension inherits every use of its base (3.1:
-                // its own names cannot repeat them, and a prohibition there is
-                // ignored); a restriction none of the names it includes or
-                // prohibits (3.2).
-                not_inherited.absorb(&mut own);
-                if !matches!(
-                    ct_data.derivation_method,
-                    Some(crate::parser::frames::DerivationMethod::Extension)
-                ) {
-                    not_inherited.absorb(&mut prohibited);
-                }
-            }
-            current = base;
-        }
+        self.schema_set.for_each_attribute_use(ct_key, visit)
     }
 
-    /// Resolve the effective name and namespace for an attribute use.
-    ///
-    /// For inline attributes, returns the name directly from the use.
-    /// For `<xs:attribute ref="..."/>`, resolves through the global declaration.
-    ///
-    /// `fallback_namespace` is used when the attribute's source document is
-    /// unavailable (e.g. synthesized attributes); callers should pass the
-    /// containing type's or group's target namespace.
-    fn resolve_attr_use_name_ns(
-        &self,
-        attr_use: &AttributeUseResult,
-        resolved: Option<&ResolvedAttributeUse>,
-        fallback_namespace: Option<NameId>,
-    ) -> (NameId, Option<NameId>) {
-        if let Some(name) = attr_use.attribute.name {
-            if attr_use.attribute.ref_name.is_none() {
-                // Inline local attribute: apply form / attributeFormDefault
-                let ns = self.schema_set.effective_local_attribute_namespace(
-                    attr_use.attribute.target_namespace,
-                    attr_use.attribute.form.as_deref(),
-                    attr_use.attribute.source.as_ref(),
-                    fallback_namespace,
-                );
-                return (name, ns);
-            }
-            // ref with name — fall through to ref resolution
-        }
-        if let Some(attr_key) = resolved.and_then(|r| r.resolved_ref) {
-            if let Some(decl) = self.schema_set.arenas.attributes.get(attr_key) {
-                if let Some(name) = decl.name {
-                    return (name, decl.target_namespace);
-                }
-            }
-        }
-        (well_known::EMPTY, None)
-    }
-
-    // Effective-attribute-wildcard helpers superseded by
-    // `crate::schema::derivation::compute_runtime_attribute_wildcard`,
-    // which implements full §3.6.2.2 (own + groups intersection) plus
-    // §3.4.2.5 (extension union over the base chain) in canonical form.
-
-    /// The lexical form of an attribute use's ·effective value constraint·
-    /// with the element it was written on. Structures §3.4.4.2: "The
-    /// effective value constraint of an attribute use U is U.{value
-    /// constraint}, if present, otherwise U.{attribute declaration}.{value
-    /// constraint}, if present, otherwise the effective value constraint is
-    /// ·absent·" — the use's own `default` / `fixed` first, for a reference
-    /// in a type or in an attribute group alike.
-    fn effective_value_constraint<'s>(
-        &'s self,
-        attr_use: &'s AttributeUseResult,
-        attr_key: Option<AttributeKey>,
-    ) -> (Option<&'s str>, Option<&'s SourceRef>) {
-        let own = &attr_use.attribute;
-        if let Some(value) = own.default_value.as_deref().or(own.fixed_value.as_deref()) {
-            return (Some(value), own.source.as_ref());
-        }
-        match attr_key.and_then(|k| self.schema_set.arenas.attributes.get(k)) {
-            Some(decl) => match decl
-                .default_value
-                .as_deref()
-                .or(decl.fixed_value.as_deref())
-            {
-                Some(value) => (Some(value), decl.source.as_ref()),
-                None => (None, None),
-            },
-            None => (None, None),
-        }
-    }
-
-    /// An attribute use's fixed value — its own, otherwise its declaration's —
-    /// with the source of the element it was written on.
-    fn attribute_use_fixed(
-        &self,
-        attr_use: &crate::parser::frames::AttributeUseResult,
-        attr_key: Option<AttributeKey>,
-    ) -> (Option<String>, Option<SourceRef>) {
-        if let Some(fixed) = &attr_use.attribute.fixed_value {
-            return (Some(fixed.clone()), attr_use.attribute.source.clone());
-        }
-        match attr_key.and_then(|k| self.schema_set.arenas.attributes.get(k)) {
-            Some(decl) => (decl.fixed_value.clone(), decl.source.clone()),
-            None => (None, None),
-        }
-    }
-
-    /// Look the attribute (`local_name`, `namespace`) up among the {attribute
-    /// uses} of the complex type `ct_data` (Structures §3.4.2.4), by the rule
-    /// of [`for_each_attribute_use`](Self::for_each_attribute_use): at each
-    /// level of the base chain, the type's own `<attribute>` uses, then its
-    /// attribute groups' uses; a prohibited `<attribute>` of that name keeps
-    /// the use from being inherited only when the level is a restriction
-    /// (clause 3.2.2) — it never hides a use of the type itself, an
-    /// extension's is ignored (clause 3.1), and a group's prohibited
-    /// `<attribute>` is no use at all (W3C Bugzilla #4043).
-    ///
-    /// `Prohibited` means a restriction removed the name (the caller's
-    /// wildcard rescue may still admit the attribute), `NotFound` that no
-    /// level declares or removes it.
+    /// Look one attribute up by name among the attribute uses of the
+    /// complex type `ct_data`, for an attribute that is present:
+    /// [`SchemaSet::find_attribute_in_type`].
     fn find_attribute_in_type(
         &self,
         ct_data: &ComplexTypeDefData,
         local_name: NameId,
         namespace: Option<NameId>,
     ) -> AttributeLookup {
-        let any_type = self.schema_set.any_type_key();
-        let mut ct_data = ct_data;
-        loop {
-            let mut prohibited_here = false;
-            for (i, attr_use) in ct_data.attributes.iter().enumerate() {
-                let resolved = ct_data.resolved_attributes.get(i);
-                let (attr_name, attr_ns) =
-                    self.resolve_attr_use_name_ns(attr_use, resolved, ct_data.target_namespace);
-                if attr_name != local_name || attr_ns != namespace {
-                    continue;
-                }
-                let attr_key = resolved.and_then(|r| r.resolved_ref);
-                let attr_type = resolved.and_then(|r| r.resolved_type).or_else(|| {
-                    attr_key
-                        .and_then(|k| self.schema_set.arenas.attributes.get(k))
-                        .and_then(|d| d.resolved_type)
-                });
-
-                // Get fixed value from the attribute use or from the attribute declaration
-                let (fixed, fixed_source) = self.attribute_use_fixed(attr_use, attr_key);
-                let inheritable = attr_use.use_inheritable(
-                    attr_key.and_then(|k| self.schema_set.arenas.attributes.get(k)),
-                );
-
-                if attr_use.use_kind == AttributeUseKind::Prohibited {
-                    // In XSD 1.0, use="prohibited" combined with fixed=X is a valid
-                    // schema construct (constraint au-props-correct.5 was added in XSD 1.1).
-                    // The combination means the attribute may appear with the fixed value.
-                    // (W3C test attP031: schema valid in 1.0, instance with fixed value valid.)
-                    if fixed.is_some() && self.schema_set.is_xsd10() {
-                        return AttributeLookup::Found(
-                            attr_key,
-                            attr_type,
-                            fixed,
-                            fixed_source,
-                            inheritable,
-                        );
-                    }
-                    prohibited_here = true;
-                    continue;
-                }
-                return AttributeLookup::Found(
-                    attr_key,
-                    attr_type,
-                    fixed,
-                    fixed_source,
-                    inheritable,
-                );
-            }
-
-            // Search attribute groups. A prohibited use inside an attribute
-            // group is transparent — it does NOT propagate the prohibition to
-            // the referencing type (W3C Bugzilla #4043 / TSTF conclusion).
-            for ga in self.collect_group_attributes(ct_data) {
-                if ga.name == local_name
-                    && ga.namespace == namespace
-                    && ga.use_kind != AttributeUseKind::Prohibited
-                {
-                    #[cfg(feature = "xsd11")]
-                    let inheritable = ga.inheritable;
-                    #[cfg(not(feature = "xsd11"))]
-                    let inheritable = false;
-                    return AttributeLookup::Found(
-                        ga.attr_key,
-                        ga.type_key,
-                        ga.fixed_value,
-                        ga.fixed_source,
-                        inheritable,
-                    );
-                }
-            }
-
-            // Clause 3: the use is inherited from the base unless a
-            // restriction prohibits the name (an extension's prohibition is
-            // ignored).
-            let extension = matches!(
-                ct_data.derivation_method,
-                Some(crate::parser::frames::DerivationMethod::Extension)
-            );
-            if prohibited_here && !extension {
-                return AttributeLookup::Prohibited;
-            }
-            match ct_data.resolved_base_type {
-                Some(TypeKey::Complex(base)) if base != any_type => {
-                    ct_data = &self.schema_set.arenas.complex_types[base];
-                }
-                _ => return AttributeLookup::NotFound,
-            }
-        }
+        self.schema_set
+            .find_attribute_in_type(ct_data, local_name, namespace)
     }
 
     /// Record inheritable attributes with default/fixed values for propagation
@@ -8829,6 +9043,15 @@ fn resolve_list_qname_members(
     }
 }
 
+/// One of the four attributes of the XML Schema instance namespace that every
+/// element may carry (Structures §3.3.4.4 clause 3.1.1; §3.2.7).
+#[cfg(feature = "xsd11")]
+fn is_builtin_xsi_name(local_name: NameId) -> bool {
+    local_name == well_known::XSI_TYPE
+        || local_name == well_known::XSI_NIL
+        || local_name == well_known::XSI_SCHEMA_LOCATION
+        || local_name == well_known::XSI_NO_NAMESPACE_SCHEMA_LOCATION
+}
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;

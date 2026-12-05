@@ -1,0 +1,1 @@
+<o:order xmlns:o="urn:fixture:order" kind="caf&#xE9;"><o:id>ZZ999</o:id><o:company>Café Ltd</o:company><o:line sku="a" ref="r1"><o:qty>9</o:qty><o:price>99999999.99</o:price></o:line><o:total>0</o:total><o:issued>2099-12-31T23:59:59.999999Z</o:issued></o:order>

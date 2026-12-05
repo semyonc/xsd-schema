@@ -13,7 +13,7 @@ use super::{
     is_type_derived_from, DerivationStats,
 };
 use crate::error::SchemaError;
-use crate::ids::AttributeGroupKey;
+use crate::ids::{AttributeGroupKey, TypeKey};
 use crate::parser::frames::AttributeUseKind;
 use crate::schema::SchemaSet;
 
@@ -39,10 +39,8 @@ use crate::schema::SchemaSet;
 //     restriction check.
 //   - §3.2.2: a prohibited `<xs:attribute>` is NOT an attribute use.
 //
-// Scope limitations:
-//   - Chained redefines (`orig → v1 → v2`) resolve nested `group-ref`s via
-//     the currently bound namespace version; see
-//     `normalize_model_group_as_particle` doc comment.
+// Chained redefines (`orig → v1 → v2`): a group's self-reference is its
+// original (see `normalize_model_group_as_particle`).
 
 /// Flatten an attribute group's effective attribute uses, filtering out
 /// prohibited uses per §3.2.2 (a prohibited `<xs:attribute>` is not an
@@ -112,7 +110,7 @@ pub(super) fn validate_all_redefine_group_restrictions(
     errors: &mut Vec<SchemaError>,
     stats: &mut DerivationStats,
 ) {
-    for (_key, derived) in schema_set.arenas.model_groups.iter() {
+    for (derived_key, derived) in schema_set.arenas.model_groups.iter() {
         if !derived.redefine_requires_restriction_check {
             continue;
         }
@@ -123,22 +121,24 @@ pub(super) fn validate_all_redefine_group_restrictions(
             continue;
         };
 
-        let derived_particle = match normalize_model_group_as_particle(schema_set, derived) {
-            Ok(p) => p,
-            Err(e) => {
-                errors.push(e);
-                stats.errors += 1;
-                continue;
-            }
-        };
-        let base_particle = match normalize_model_group_as_particle(schema_set, original) {
-            Ok(p) => p,
-            Err(e) => {
-                errors.push(e);
-                stats.errors += 1;
-                continue;
-            }
-        };
+        let derived_particle =
+            match normalize_model_group_as_particle(schema_set, derived_key, derived) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(e);
+                    stats.errors += 1;
+                    continue;
+                }
+            };
+        let base_particle =
+            match normalize_model_group_as_particle(schema_set, original_key, original) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(e);
+                    stats.errors += 1;
+                    continue;
+                }
+            };
 
         // Empty-group special case (§3.8 + §3.9.6): when the derived group
         // normalizes to empty content after pointless-particle removal
@@ -230,6 +230,13 @@ pub(super) fn validate_all_redefine_attribute_group_restrictions(
         // or via the base's effective {attribute wildcard}. Also applies the
         // clause 3(b) type-subsumption check for directly-matched pairs.
         let mut failed = false;
+        // A declaration with neither a `type` nor an inline simple type has
+        // `xs:anySimpleType` (§3.2.2.1): leaving the redefining group's
+        // declaration untyped does not keep the original's type.
+        let any_simple = TypeKey::Simple(schema_set.builtin_types().any_simple_type);
+        let type_of = |a: &EffectiveAttributeUse| {
+            a.resolved_type.or_else(|| a.typeless.then_some(any_simple))
+        };
         for da in &derived_attrs {
             // (a) Direct match by (namespace, name).
             if let Some(ba) = base_attrs
@@ -238,7 +245,7 @@ pub(super) fn validate_all_redefine_attribute_group_restrictions(
             {
                 // Type tightening (clause 3(b)): derived type must equal or
                 // be derived from base type when both are resolved.
-                if let (Some(dt), Some(bt)) = (da.resolved_type, ba.resolved_type) {
+                if let (Some(dt), Some(bt)) = (type_of(da), type_of(ba)) {
                     if dt != bt && !is_type_derived_from(schema_set, dt, bt) {
                         let attr_name_str = schema_set.name_table.resolve(da.name).to_string();
                         errors.push(make_redefine_attr_group_restriction_error(

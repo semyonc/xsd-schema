@@ -55,12 +55,32 @@ pub fn validate_attribute_id_constraints(schema_set: &SchemaSet) -> SchemaResult
         }
     }
 
-    for (_key, ct_data) in schema_set.arenas.complex_types.iter() {
-        for (i, attr_use) in ct_data.attributes.iter().enumerate() {
+    // The attribute uses of complex types and of attribute groups alike: a
+    // group's declarations are attribute declarations too.
+    let owners = schema_set
+        .arenas
+        .complex_types
+        .iter()
+        .map(|(_, ct)| {
+            (
+                ct.attributes.as_slice(),
+                ct.resolved_attributes.as_slice(),
+                ct.source.as_ref(),
+            )
+        })
+        .chain(schema_set.arenas.attribute_groups.iter().map(|(_, g)| {
+            (
+                g.attributes.as_slice(),
+                g.resolved_attributes.as_slice(),
+                g.source.as_ref(),
+            )
+        }));
+    for (uses, resolved_uses, owner_source) in owners {
+        for (i, attr_use) in uses.iter().enumerate() {
             if attr_use.use_kind == AttributeUseKind::Prohibited {
                 continue;
             }
-            let resolved = ct_data.resolved_attributes.get(i);
+            let resolved = resolved_uses.get(i);
             let ref_decl = resolved
                 .and_then(|r| r.resolved_ref)
                 .and_then(|k| schema_set.arenas.attributes.get(k));
@@ -98,7 +118,7 @@ pub fn validate_attribute_id_constraints(schema_set: &SchemaSet) -> SchemaResult
                         .attribute
                         .source
                         .as_ref()
-                        .or(ct_data.source.as_ref())
+                        .or(owner_source)
                         .and_then(|s| schema_set.source_maps.locate(s));
                     return Err(SchemaError::structural(
                         "cos-attribute-decl",
@@ -174,13 +194,85 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
         }
     }
 
+    // a-props-correct.1 for the local declarations of complex types and
+    // attribute groups: their {type definition} is a simple type too
+    // (§3.2.1: "{type definition} A Simple Type Definition component.
+    // Required."), whatever the `type` attribute names.
+    let local_decls = schema_set
+        .arenas
+        .complex_types
+        .iter()
+        .map(|(_, ct)| {
+            (
+                ct.attributes.as_slice(),
+                ct.resolved_attributes.as_slice(),
+                ct.source.as_ref(),
+            )
+        })
+        .chain(schema_set.arenas.attribute_groups.iter().map(|(_, g)| {
+            (
+                g.attributes.as_slice(),
+                g.resolved_attributes.as_slice(),
+                g.source.as_ref(),
+            )
+        }));
+    for (uses, resolved, owner_source) in local_decls {
+        for (i, attr_use) in uses.iter().enumerate() {
+            if attr_use.attribute.ref_name.is_some() {
+                continue;
+            }
+            if !matches!(
+                resolved.get(i).and_then(|r| r.resolved_type),
+                Some(TypeKey::Complex(_))
+            ) {
+                continue;
+            }
+            let attr_name = attr_use
+                .attribute
+                .name
+                .map(|n| schema_set.name_table.resolve(n).to_string())
+                .unwrap_or_else(|| "(anonymous)".to_string());
+            return Err(SchemaError::structural(
+                "a-props-correct",
+                format!(
+                    "Attribute '{}' references a complex type; the type definition of an \
+                     attribute must be a simple type",
+                    attr_name,
+                ),
+                schema_set.locate(attr_use.attribute.source.as_ref().or(owner_source)),
+            ));
+        }
+    }
+
     // Attribute uses inside complex types
-    for (_key, ct) in schema_set.arenas.complex_types.iter() {
-        for (i, attr_use) in ct.attributes.iter().enumerate() {
+    // — and inside attribute groups: Attribute Use Correct (§3.5.6) is for
+    // "All attribute uses", those an attribute group contributes too, and
+    // Attribute Declaration Properties Correct (§3.2.6.1) clause 2 for every
+    // local declaration.
+    let owners = schema_set
+        .arenas
+        .complex_types
+        .iter()
+        .map(|(_, ct)| {
+            (
+                ct.attributes.as_slice(),
+                ct.resolved_attributes.as_slice(),
+                ct.source.as_ref(),
+            )
+        })
+        .chain(schema_set.arenas.attribute_groups.iter().map(|(_, g)| {
+            (
+                g.attributes.as_slice(),
+                g.resolved_attributes.as_slice(),
+                g.source.as_ref(),
+            )
+        }));
+    for (uses, resolved_uses, owner_source) in owners {
+        for (i, attr_use) in uses.iter().enumerate() {
             if attr_use.use_kind == AttributeUseKind::Prohibited {
                 continue;
             }
-            let resolved = ct.resolved_attributes.get(i);
+            let resolved = resolved_uses.get(i);
             let ref_decl = resolved
                 .and_then(|r| r.resolved_ref)
                 .and_then(|k| schema_set.arenas.attributes.get(k));
@@ -218,17 +310,26 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
             // declaration has `fixed`, then a `fixed` on the attribute use
             // "is identical to" the declaration's value (the use's `default`
             // is forbidden when the declaration is fixed) — values, compared
-            // in the declaration's type; a form the type rejects (another
-            // constraint reports it), or an unresolved type, falls back to
-            // the literals after whitespace collapse.
+            // in the declaration's type: `xs:anySimpleType` for a declaration
+            // with no type (§3.2.2.1), whose values are the literals as
+            // written (§3.1.4: "must be determined as in the preserve case");
+            // a form the type rejects (another constraint reports it), or an
+            // unresolved type, falls back to the literals after whitespace
+            // collapse.
             if let (Some(use_fixed), Some(decl_fixed)) = (
                 attr_use.attribute.fixed_value.as_deref(),
                 ref_decl.and_then(|d| d.fixed_value.as_deref()),
             ) {
                 use crate::types::facets::normalize_whitespace;
                 use crate::types::WhitespaceMode;
+                let typeless =
+                    ref_decl.is_some_and(|d| d.type_ref.is_none() && d.inline_type.is_none());
                 let identical = ref_decl
                     .and_then(|d| d.resolved_type)
+                    .or_else(|| {
+                        typeless
+                            .then_some(TypeKey::Simple(schema_set.builtin_types().any_simple_type))
+                    })
                     .and_then(|tk| {
                         // Each literal is read with the namespace bindings
                         // of the element it is written on (QName values).
@@ -257,7 +358,7 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
                         .attribute
                         .source
                         .as_ref()
-                        .or(ct.source.as_ref())
+                        .or(owner_source)
                         .and_then(|s| schema_set.source_maps.locate(s));
                     return Err(SchemaError::structural(
                         "au-props-correct",
@@ -284,7 +385,7 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
                     .attribute
                     .source
                     .as_ref()
-                    .or(ct.source.as_ref())
+                    .or(owner_source)
                     .and_then(|s| schema_set.source_maps.locate(s));
                 return Err(SchemaError::structural(
                     "au-props-correct",
@@ -323,7 +424,7 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
                     .attribute
                     .source
                     .as_ref()
-                    .or(ct.source.as_ref())
+                    .or(owner_source)
                     .and_then(|s| schema_set.source_maps.locate(s));
                 return Err(SchemaError::structural(
                     "a-props-correct",
@@ -340,18 +441,23 @@ pub fn validate_attribute_value_constraints(schema_set: &SchemaSet) -> SchemaRes
     Ok(())
 }
 
-/// `e-props-correct.2` and `e-props-correct.4`: validate that element
-/// `default`/`fixed` values are type-valid for the declared type.
+/// `e-props-correct.2` and (XSD 1.0) `e-props-correct.5`: validate that
+/// element `default`/`fixed` values are type-valid for the declared type.
 ///
 /// - `e-props-correct.2`: the value must be valid for the element's type.
-/// - `e-props-correct.4`: if the type is (or derives from) xs:ID, no value
-///   constraint is allowed.
+/// - `e-props-correct.5` (XSD 1.0): if the type, or the simple content of a
+///   complex type, is (or derives from) xs:ID, no value constraint is
+///   allowed.
 pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResult<()> {
     use crate::parser::frames::ComplexContentResult;
     use crate::types::XmlTypeCode;
 
     let id_key = schema_set.builtin_types().get_by_type_code(XmlTypeCode::Id);
     let any_type_key = TypeKey::Complex(schema_set.any_type_key());
+    // A content model is compiled once per type, however many declarations
+    // with a value constraint use it.
+    let mut emptiable: std::collections::HashMap<ComplexTypeKey, Option<bool>> =
+        std::collections::HashMap::new();
 
     for (_key, elem) in schema_set.arenas.elements.iter() {
         let (value, is_fixed) = match (&elem.default_value, &elem.fixed_value) {
@@ -378,39 +484,96 @@ pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResul
         let location = || schema_set.locate(elem.source.as_ref());
         let constraint = if is_fixed { "fixed" } else { "default" };
 
-        // src-element §3.3.3 clause 3.2: when an element declaration has a
-        // `default` or `fixed` value, the type definition must be either a
-        // simple type, a complex type with simple content, or a complex
-        // type with mixed=true. Anything else (complex non-simple, non-mixed
-        // content) is invalid.
+        // src-element §3.3.3 clause 3.2 with Element Default Valid
+        // (Immediate) clause 2.1: when an element declaration has a `default`
+        // or `fixed` value, a complex type's "{content type} must be a simple
+        // type definition or mixed" — its content type, which an extension
+        // without content of its own takes from its base, not its own
+        // `mixed` flag. Mixed content also needs an ·emptiable· particle
+        // (XSD 1.0 clause 2.2.2, 1.1 clause 2.2): the value stands for
+        // content without elements.
         if let TypeKey::Complex(ct_key) = type_key {
             if let Some(ct) = schema_set.arenas.complex_types.get(ct_key) {
-                let simple_content = matches!(ct.content, ComplexContentResult::Simple(_));
-                if !simple_content && !ct.mixed {
-                    return Err(SchemaError::structural(
-                        "src-element",
-                        format!(
-                            "Element '{}' has '{}' value but its type is a complex type \
-                             with non-mixed, non-simple content",
-                            elem_name(),
-                            constraint
-                        ),
-                        location(),
-                    ));
+                use crate::validation::info::ContentType;
+                match crate::validation::runtime::determine_content_type(schema_set, ct) {
+                    ContentType::TextOnly => {}
+                    ContentType::Mixed => {
+                        // A content model that cannot be prepared decides
+                        // nothing here; the runtime reports it.
+                        let known = *emptiable
+                            .entry(ct_key)
+                            .or_insert_with(|| schema_set.particle_emptiable(ct_key));
+                        if known == Some(false) {
+                            return Err(SchemaError::structural(
+                                "e-props-correct.2",
+                                format!(
+                                    "Element '{}' has '{}' value but its type has mixed content \
+                                     whose particle is not emptiable (Element Default Valid \
+                                     (Immediate) clause {})",
+                                    elem_name(),
+                                    constraint,
+                                    if schema_set.is_xsd11() {
+                                        "2.2"
+                                    } else {
+                                        "2.2.2"
+                                    },
+                                ),
+                                location(),
+                            ));
+                        }
+                    }
+                    ContentType::Empty | ContentType::ElementOnly => {
+                        return Err(SchemaError::structural(
+                            "src-element",
+                            format!(
+                                "Element '{}' has '{}' value but its type is a complex type \
+                                 with non-mixed, non-simple content",
+                                elem_name(),
+                                constraint
+                            ),
+                            location(),
+                        ));
+                    }
                 }
             }
         }
 
-        // e-props-correct.4: xs:ID (or derived) cannot have a value constraint.
+        // e-props-correct clause 5 (XSD 1.0; clause 4 is the substitution
+        // group's): xs:ID (or derived) cannot have a value constraint.
         // XSD 1.1 §3.3.6.1 removes this restriction (it has no analogous clause);
-        // only apply in XSD 1.0 mode.
+        // only apply in XSD 1.0 mode. XSD 1.0: "5 If the {type definition} or
+        // {type definition}'s {content type} is or is derived from ID then
+        // there must not be a {value constraint}." — the simple content of a
+        // complex type too: the inline `<simpleType>` of a `<simpleContent>`
+        // restriction where there is one, otherwise the base's, to the end
+        // of the chain, also when an extension without content of its own
+        // has it from its base.
         if !schema_set.is_xsd11() {
-            if let (Some(id_simple_key), TypeKey::Simple(st_key)) = (id_key, type_key) {
+            let simple_key = match type_key {
+                TypeKey::Simple(st_key) => Some(st_key),
+                TypeKey::Complex(ck) => schema_set
+                    .arenas
+                    .complex_types
+                    .get(ck)
+                    .filter(|ct| {
+                        matches!(
+                            crate::validation::runtime::determine_content_type(schema_set, ct),
+                            crate::validation::info::ContentType::TextOnly
+                        )
+                    })
+                    .and_then(
+                        |ct| match effective_simple_content_type_key(schema_set, ct) {
+                            Some(TypeKey::Simple(st_key)) => Some(st_key),
+                            _ => None,
+                        },
+                    ),
+            };
+            if let (Some(id_simple_key), Some(st_key)) = (id_key, simple_key) {
                 if schema_set.derives_from(st_key, id_simple_key) {
                     return Err(SchemaError::structural(
-                        "e-props-correct.4",
+                        "e-props-correct.5",
                         format!(
-                            "Element '{}' has type xs:ID (or derived) and must not have a {} value constraint",
+                            "Element '{}' has type xs:ID (or derived), or simple content of it, and must not have a {} value constraint",
                             elem_name(), constraint
                         ),
                         location(),
@@ -428,6 +591,11 @@ pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResul
             TypeKey::Complex(ck) => schema_set.arenas.complex_types.get(ck).and_then(|ct| {
                 if matches!(ct.content, ComplexContentResult::Simple(_)) {
                     Some(type_key)
+                } else if matches!(
+                    crate::validation::runtime::determine_content_type(schema_set, ct),
+                    crate::validation::info::ContentType::TextOnly
+                ) {
+                    simple_content_ancestor(schema_set, ct)
                 } else {
                     effective_simple_content_type_key(schema_set, ct)
                 }
@@ -454,6 +622,31 @@ pub fn validate_element_value_constraints(schema_set: &SchemaSet) -> SchemaResul
     }
 
     Ok(())
+}
+
+/// The nearest type `type_def` derives from whose content is a
+/// `<simpleContent>` one: the type whose content type an extension without
+/// content of its own has (XSD 1.0 §3.4.2 clause 3.2.1), with the facets of
+/// its restrictions.
+fn simple_content_ancestor(
+    schema_set: &SchemaSet,
+    type_def: &crate::arenas::ComplexTypeDefData,
+) -> Option<TypeKey> {
+    let mut current = type_def;
+    // A derivation chain holds each complex type once at most.
+    for _ in 0..=schema_set.arenas.complex_types.len() {
+        let Some(TypeKey::Complex(base_key)) = current.resolved_base_type else {
+            return None;
+        };
+        current = schema_set.arenas.complex_types.get(base_key)?;
+        if matches!(
+            current.content,
+            crate::parser::frames::ComplexContentResult::Simple(_)
+        ) {
+            return Some(TypeKey::Complex(base_key));
+        }
+    }
+    None
 }
 
 /// `ct-props-correct.4` / `ag-props-correct.2`: every complex type's
@@ -662,6 +855,71 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
                         type_name, first_name, second_name,
                     ),
                     location,
+                ));
+            }
+        }
+    }
+
+    // Every attribute group in effect, on its own, whether a complex type
+    // uses it or not: Attribute Group Definition Properties Correct (§3.6.6)
+    // clause 2, "No two distinct members of the {attribute uses} have
+    // {attribute declaration}s with the same expanded name"; XSD 1.0 also
+    // allows one ID-typed use at most, as for a complex type. A group a
+    // redefinition or an override replaced is not in effect (the redefining
+    // group takes in its original's uses).
+    for (key, group) in schema_set.arenas.attribute_groups.iter() {
+        let Some(name) = group.name else {
+            continue;
+        };
+        if schema_set.lookup_attribute_group(group.target_namespace, name) != Some(key) {
+            continue;
+        }
+        seen.clear();
+        attrs.clear();
+        by_name.clear();
+        visiting_groups.clear();
+        walk_attribute_group(schema_set, key, &mut visiting_groups, &mut seen, &mut attrs);
+        attrs.retain(|eau| eau.use_kind != AttributeUseKind::Prohibited);
+        let group_name = || format_type_name(schema_set, Some(name), group.target_namespace);
+        let location = || {
+            group
+                .source
+                .as_ref()
+                .and_then(|s| schema_set.source_maps.locate(s))
+        };
+        for attr in &attrs {
+            if by_name
+                .insert((attr.target_namespace, attr.name), ())
+                .is_some()
+            {
+                return Err(SchemaError::structural(
+                    "ag-props-correct",
+                    format!(
+                        "Attribute group '{}': two distinct attribute declarations with the \
+                         same expanded name '{}' (ag-props-correct clause 2)",
+                        group_name(),
+                        schema_set.name_table.resolve(attr.name),
+                    ),
+                    location(),
+                ));
+            }
+        }
+        if let Some(id_key) = id_key_for_xsd10 {
+            let mut id_attrs = attrs.iter().filter(|attr| match attr.resolved_type {
+                Some(TypeKey::Simple(st_key)) => schema_set.derives_from(st_key, id_key),
+                _ => false,
+            });
+            if let (Some(first), Some(second)) = (id_attrs.next(), id_attrs.next()) {
+                return Err(SchemaError::structural(
+                    "ag-props-correct",
+                    format!(
+                        "Attribute group '{}': attributes '{}' and '{}' both have \
+                         xs:ID-derived types (XSD 1.0 only)",
+                        group_name(),
+                        schema_set.name_table.resolve(first.name),
+                        schema_set.name_table.resolve(second.name),
+                    ),
+                    location(),
                 ));
             }
         }
@@ -1057,10 +1315,14 @@ pub fn validate_local_decl_target_namespace(schema_set: &SchemaSet) -> SchemaRes
 ///
 /// Active for both XSD 1.0 and 1.1.
 pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -> SchemaResult<()> {
-    use crate::parser::frames::{ComplexContentResult, ParticleResult, ParticleTerm};
+    use crate::parser::frames::{
+        particle_element_slots, particle_is_no_component, ComplexContentResult, ParticleResult,
+        ParticleTerm,
+    };
     use std::collections::HashMap;
 
     type Entry = (TypeKey, Option<SourceRef>);
+    type Entries = HashMap<(Option<NameId>, NameId), Vec<Entry>>;
 
     // head → direct substitution members. Built once so the per-ref expansion
     // is O(direct members) instead of an O(elements) arena scan per ref.
@@ -1080,9 +1342,37 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
         flat_idx: &mut usize,
         subst_index: &HashMap<ElementKey, Vec<ElementKey>>,
         out: &mut HashMap<(Option<NameId>, NameId), Vec<Entry>>,
+        alone: &mut Vec<Entries>,
+        // The named model group whose particles these are (a redefining
+        // group's reference to itself is its original:
+        // `SchemaSet::model_group_ref_within`).
+        within: Option<crate::ids::ModelGroupKey>,
         depth: usize,
     ) {
         if depth > schema_set.recursion_bound(100) {
+            return;
+        }
+        // An `<element>`, `<group ref>`, `<all>`, `<choice>`, `<sequence>` or
+        // `<any>` with minOccurs = maxOccurs = 0 "corresponds to no component
+        // at all" (Structures §3.3.2, §3.7.2, §3.8.2, §3.10.2; XSD 1.0 alike):
+        // nothing in it is a declaration of the content model. Its elements
+        // still hold their slots of `local_keys`, so the walk steps over them.
+        if particle_is_no_component(particle) {
+            *flat_idx += particle_element_slots(particle);
+            // A model group definition referenced in it, also through an
+            // inline compositor, keeps its {model group}, a component of its
+            // own, and Element Declarations Consistent holds for every model
+            // group: check each alone, without the declarations of this
+            // content model.
+            check_referenced_groups_alone(
+                schema_set,
+                particle,
+                target_ns,
+                subst_index,
+                alone,
+                within,
+                depth + 1,
+            );
             return;
         }
         match &particle.term {
@@ -1144,9 +1434,11 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                 if let Some(ref_qn) = &group.ref_name {
                     // Group refs don't advance the outer flat_idx; the
                     // model-group arena owns its own resolved_particle_elements.
-                    if let Some(group_key) =
-                        schema_set.lookup_model_group(ref_qn.namespace, ref_qn.local_name)
-                    {
+                    if let Some(group_key) = schema_set.model_group_ref_within(
+                        within,
+                        ref_qn.namespace,
+                        ref_qn.local_name,
+                    ) {
                         let mg = &schema_set.arenas.model_groups[group_key];
                         let inner_ns = mg.target_namespace.or(target_ns);
                         let mut inner_idx = 0usize;
@@ -1159,6 +1451,8 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                                 &mut inner_idx,
                                 subst_index,
                                 out,
+                                alone,
+                                Some(group_key),
                                 depth + 1,
                             );
                         }
@@ -1173,6 +1467,8 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                             flat_idx,
                             subst_index,
                             out,
+                            alone,
+                            within,
                             depth + 1,
                         );
                     }
@@ -1182,6 +1478,64 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
         }
     }
 
+    /// Every model group definition that `particle` references, directly or
+    /// through inline compositors at any depth, walked on its own into an
+    /// entry map of `alone`.
+    fn check_referenced_groups_alone(
+        schema_set: &SchemaSet,
+        particle: &ParticleResult,
+        target_ns: Option<NameId>,
+        subst_index: &HashMap<ElementKey, Vec<ElementKey>>,
+        alone: &mut Vec<Entries>,
+        within: Option<crate::ids::ModelGroupKey>,
+        depth: usize,
+    ) {
+        if depth > schema_set.recursion_bound(100) {
+            return;
+        }
+        let ParticleTerm::Group(group) = &particle.term else {
+            return;
+        };
+        let Some(ref_qn) = &group.ref_name else {
+            for child in &group.particles {
+                check_referenced_groups_alone(
+                    schema_set,
+                    child,
+                    target_ns,
+                    subst_index,
+                    alone,
+                    within,
+                    depth + 1,
+                );
+            }
+            return;
+        };
+        let Some(group_key) =
+            schema_set.model_group_ref_within(within, ref_qn.namespace, ref_qn.local_name)
+        else {
+            return;
+        };
+        let mg = &schema_set.arenas.model_groups[group_key];
+        let inner_ns = mg.target_namespace.or(target_ns);
+        let mut own = Entries::new();
+        let mut inner_idx = 0usize;
+        for child in &mg.particles {
+            walk_particle(
+                schema_set,
+                child,
+                inner_ns,
+                &mg.resolved_particle_elements,
+                &mut inner_idx,
+                subst_index,
+                &mut own,
+                alone,
+                Some(group_key),
+                depth + 1,
+            );
+        }
+        alone.push(own);
+    }
+
     for (_key, ct) in schema_set.arenas.complex_types.iter() {
         let ComplexContentResult::Complex(cc) = &ct.content else {
             continue;
@@ -1189,7 +1543,10 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
         let Some(particle) = cc.particle.as_ref() else {
             continue;
         };
-        let mut entries: HashMap<(Option<NameId>, NameId), Vec<Entry>> = HashMap::new();
+        let mut entries = Entries::new();
+        // Model groups referenced only from zero-occurrence particles, each
+        // checked on its own.
+        let mut alone: Vec<Entries> = Vec::new();
         let mut flat_idx = 0usize;
         walk_particle(
             schema_set,
@@ -1199,6 +1556,8 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
             &mut flat_idx,
             &subst_index,
             &mut entries,
+            &mut alone,
+            None,
             0,
         );
 
@@ -1210,8 +1569,10 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
         let mut current = ct;
         let mut chain_guard = 0usize;
         while matches!(current.derivation_method, Some(DerivationMethod::Extension)) {
+            // Every ancestor's particle is part of the content model: the
+            // chain is read to its end (`SchemaSet::type_chain_bound`).
             chain_guard += 1;
-            if chain_guard > 100 {
+            if chain_guard > schema_set.type_chain_bound() {
                 break;
             }
             let Some(TypeKey::Complex(base_key)) = current.resolved_base_type else {
@@ -1231,6 +1592,8 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                         &mut base_flat_idx,
                         &subst_index,
                         &mut entries,
+                        &mut alone,
+                        None,
                         0,
                     );
                 }
@@ -1238,7 +1601,7 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
             current = base_ct;
         }
 
-        for ((ns, name), list) in &entries {
+        for ((ns, name), list) in std::iter::once(&entries).chain(&alone).flatten() {
             if list.len() < 2 {
                 continue;
             }
@@ -1258,6 +1621,52 @@ pub fn validate_substitution_group_element_consistency(schema_set: &SchemaSet) -
                         "Element declarations for '{}' in the same content model \
                          (counting substitution-group expansion) have different \
                          {{type definition}}s (§3.8.6.3 / cos-element-consistent)",
+                        qn_str
+                    ),
+                    location,
+                ));
+            }
+        }
+    }
+    // Every model group definition, on its own (Element Declarations
+    // Consistent holds for every model group, §3.8.6.3), whether a content
+    // model references it or not.
+    for (mg_key, mg) in schema_set.arenas.model_groups.iter() {
+        let Some(mg_name) = mg.name else {
+            continue;
+        };
+        if schema_set.lookup_model_group(mg.target_namespace, mg_name) != Some(mg_key) {
+            continue;
+        }
+        let mut own = Entries::new();
+        let mut alone: Vec<Entries> = Vec::new();
+        let mut idx = 0usize;
+        for child in &mg.particles {
+            walk_particle(
+                schema_set,
+                child,
+                mg.target_namespace,
+                &mg.resolved_particle_elements,
+                &mut idx,
+                &subst_index,
+                &mut own,
+                &mut alone,
+                Some(mg_key),
+                0,
+            );
+        }
+        for ((ns, name), list) in std::iter::once(&own).chain(&alone).flatten() {
+            let first_type = list[0].0;
+            if let Some((_, other_src)) = list[1..].iter().find(|(t, _)| *t != first_type) {
+                let qn_str = format_type_name(schema_set, Some(*name), *ns);
+                let location = schema_set
+                    .locate(other_src.as_ref())
+                    .or_else(|| schema_set.locate(mg.source.as_ref()));
+                return Err(SchemaError::structural(
+                    "cos-element-consistent",
+                    format!(
+                        "Element declarations for '{}' in model group definition have \
+                         different {{type definition}}s (§3.8.6.3 / cos-element-consistent)",
                         qn_str
                     ),
                     location,

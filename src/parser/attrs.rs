@@ -42,19 +42,9 @@ impl ParsedAttribute {
     }
 }
 
-/// Parse attributes from a quick-xml BytesStart (values normalized with the
-/// XML 1.0 rules)
-pub fn parse_attributes<'a>(
-    attrs: impl Iterator<Item = Result<Attribute<'a>, quick_xml::events::attributes::AttrError>>,
-    ns_context: &mut NamespaceContext,
-    source: Option<SourceRef>,
-) -> SchemaResult<Vec<ParsedAttribute>> {
-    parse_attributes_in(attrs, ns_context, source, XmlVersion::Implicit1_0)
-}
-
-/// [`parse_attributes`] with the values normalized for the document's XML
-/// `version` (XML 1.1 also reads NEL, CR NEL and LINE SEPARATOR as line
-/// ends).
+/// Parse the attributes of a start tag (quick-xml's), with the values
+/// normalized for the document's XML `version` (XML 1.0 / 1.1 §3.3.3; XML 1.1
+/// also reads NEL, CR NEL and LINE SEPARATOR as line ends).
 pub(crate) fn parse_attributes_in<'a>(
     attrs: impl Iterator<Item = Result<Attribute<'a>, quick_xml::events::attributes::AttrError>>,
     ns_context: &mut NamespaceContext,
@@ -82,7 +72,7 @@ pub(crate) fn parse_attributes_in<'a>(
             .into_owned();
 
         // Split into prefix and local name
-        let (local_name_bytes, prefix_bytes) = crate::parser::reader::split_qname(name);
+        let (local_name_bytes, prefix_bytes) = crate::parser::reader::split_qname(name.as_bytes());
 
         let name_table = ns_context.name_table_mut();
         let local_name_str =
@@ -166,6 +156,37 @@ pub fn categorize_attributes(
     }
 
     (xsd_attrs, foreign_attrs)
+}
+
+/// The ·actual value· of the schema-document attributes of an XSD element:
+/// the attribute's normalized value with respect to its type in the schema for
+/// schema documents (Structures §3.1.3; Datatypes §4.3.6). Every such type is
+/// `whiteSpace="collapse"` (names, QNames, URIs, the derivation, namespace and
+/// keyword sets, booleans, numbers) but those of `value` (a facet's: the base
+/// type's), `fixed` and `default` (the declaration's type), and of the XPath
+/// expressions `xpath` and `test`, which keep their value as written.
+pub(crate) fn collapse_schema_attribute_values(
+    attrs: &mut [ParsedAttribute],
+    name_table: &NameTable,
+) {
+    let kept: Vec<NameId> = ["value", "fixed", "default", "xpath", "test"]
+        .into_iter()
+        .filter_map(|name| name_table.get(name))
+        .collect();
+    for attr in attrs {
+        if attr.namespace.is_some() || kept.contains(&attr.local_name) {
+            continue;
+        }
+        let collapsed = crate::types::facets::normalize_whitespace(
+            &attr.value,
+            crate::types::facets::WhitespaceMode::Collapse,
+        );
+        // Compared as strings: one #x9, #xA or #xD written as a character
+        // reference becomes one #x20, which keeps the length.
+        if collapsed != attr.value {
+            attr.value = collapsed.into_owned();
+        }
+    }
 }
 
 /// Attribute lookup helper
@@ -252,24 +273,23 @@ pub fn parse_boolean(value: &str) -> Result<bool, String> {
 /// `unbounded` — and it is only observable on a document with more than
 /// `u32::MAX` sibling occurrences. Every literal that fits in `u32` is exact.
 pub fn parse_occurs(value: &str) -> Result<Option<u32>, String> {
+    // Both attributes are read after white space collapse (`minOccurs` is an
+    // `xs:nonNegativeInteger`, `maxOccurs` a union of it and the `xs:NMTOKEN`
+    // `unbounded`): only the XML white space #x20, #x9, #xD, #xA goes.
+    let value = value.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     if value == "unbounded" {
         Ok(None)
     } else {
         // An `xs:nonNegativeInteger`: zero "may be preceded by a positive
         // ("+") or a negative ("-") sign" (XSD 1.0 §3.3.20.1).
         let value = crate::types::validators::unsigned_lexical(value);
-        match value.parse::<u32>() {
-            Ok(n) => Ok(Some(n)),
-            Err(_) => {
-                // Accept valid non-negative integers that overflow u32:
-                // saturate to the representable maximum (documented above).
-                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-                    Ok(Some(u32::MAX))
-                } else {
-                    Err(format!("Invalid occurrence value: '{}'", value))
-                }
-            }
+        let digits = value.strip_prefix('+').unwrap_or(value);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid occurrence value: '{}'", value));
         }
+        // Accept valid non-negative integers that overflow u32: saturate to
+        // the representable maximum (documented above).
+        Ok(Some(digits.parse::<u32>().unwrap_or(u32::MAX)))
     }
 }
 
@@ -333,6 +353,26 @@ mod tests {
         assert_eq!(parse_occurs("-0"), Ok(Some(0)));
         assert_eq!(parse_occurs("-00"), Ok(Some(0)));
         assert_eq!(parse_occurs("+0"), Ok(Some(0)));
+        // Collapsed XML white space; nothing a parser would add beyond
+        // `('+' | '-')? digit+`.
+        assert_eq!(parse_occurs(" 1 "), Ok(Some(1)));
+        assert_eq!(parse_occurs("\t unbounded\n"), Ok(None));
+        assert_eq!(
+            parse_occurs("+79228162514264337593543950335"),
+            Ok(Some(u32::MAX))
+        );
+        for bad in [
+            "++1",
+            "+-0",
+            "1_0",
+            "\u{a0}1",
+            "1\u{3000}",
+            "+",
+            "1 2",
+            "0x1",
+        ] {
+            assert!(parse_occurs(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

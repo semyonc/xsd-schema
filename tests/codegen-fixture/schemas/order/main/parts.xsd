@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:o="urn:fixture:order"
+    targetNamespace="urn:fixture:order" elementFormDefault="qualified">
+  <xs:complexType name="Line">
+    <xs:sequence>
+      <xs:element name="qty" type="xs:positiveInteger"/>
+      <xs:element name="price" type="o:Price"/>
+      <xs:element name="due" type="o:Day" minOccurs="0"/>
+      <xs:element name="hash" type="o:Hash" minOccurs="0"/>
+      <xs:element name="blob" type="o:Blob" minOccurs="0"/>
+      <xs:element name="paid" type="xs:boolean" minOccurs="0"/>
+      <xs:element name="weight" type="xs:double" minOccurs="0"/>
+      <xs:element name="year" type="xs:gYear" minOccurs="0"/>
+      <xs:element name="wait" type="xs:duration" minOccurs="0"/>
+      <xs:element name="tag" type="xs:NCName" minOccurs="0" maxOccurs="2"/>
+      <xs:element name="lang" type="xs:language" minOccurs="0"/>
+      <xs:element name="at" type="xs:time" minOccurs="0"/>
+    </xs:sequence>
+    <xs:attribute name="sku" type="xs:string" use="required"/>
+    <xs:attribute name="ref" type="xs:ID"/>
+  </xs:complexType>
+
+  <xs:simpleType name="Price">
+    <xs:restriction base="xs:decimal">
+      <xs:totalDigits value="10"/>
+      <xs:fractionDigits value="2"/>
+      <xs:minExclusive value="0"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="Day">
+    <xs:restriction base="xs:date">
+      <xs:minInclusive value="1999-12-31"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="Hash">
+    <xs:restriction base="xs:hexBinary">
+      <xs:length value="4"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="Blob">
+    <xs:restriction base="xs:base64Binary">
+      <xs:maxLength value="64"/>
+    </xs:restriction>
+  </xs:simpleType>
+</xs:schema>

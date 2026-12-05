@@ -12,6 +12,13 @@
 //!   responsible for `end_validation` on this path; see the
 //!   [`ValidationEventHandler`] trait for hook ordering.
 //!
+//! Each layer has a counterpart for a document that is in memory as a whole,
+//! [`drive_quick_xml_bytes`] and [`drive_quick_xml_with_bytes`]: they read the
+//! byte slice in place, without copying each event into a buffer first, and
+//! are otherwise the same — the same checks, events, hooks, diagnostics and
+//! byte positions. The `BufRead` functions accept a slice too (`&[u8]` is a
+//! `BufRead`) but read it through a buffer.
+//!
 //! The text is read through the crate's well-formedness layer
 //! ([`crate::xml`]): a document that is not well-formed is refused with
 //! [`DriveWithError::NotWellFormed`], and the runtime's
@@ -41,7 +48,9 @@ use crate::validation::errors::ValidationError;
 use crate::validation::info::{SchemaInfo, SchemaValidity};
 use crate::validation::runtime::ValidationRuntime;
 use crate::validation::validator::ValidationSink;
-use crate::xml::reader::{AttrKind, AttrSpan, Recheck, WfError, WfReader};
+use crate::xml::reader::{
+    AttrKind, AttrSpan, NextEvent, Recheck, SliceWfReader, WfError, WfReader,
+};
 use crate::xml::{LimitExceeded, NotWellFormed};
 use crate::xml_entity::resolve_general_ref;
 
@@ -111,7 +120,7 @@ pub enum DriveWithError<E> {
 
 /// View of an element-start (or empty) event passed to handler hooks.
 ///
-/// Borrowed slices live until the next `read_event_into` call, so hooks must
+/// Borrowed slices live until the driver reads the next event, so hooks must
 /// not retain references past their return.
 #[derive(Clone, Copy)]
 pub struct ElementStartView<'a> {
@@ -199,14 +208,55 @@ pub struct EndElementInfo {
     pub validation_attempted: crate::validation::info::ValidationAttempted,
 }
 
+/// What the run found for the element that has just ended, lent to
+/// [`ValidationEventHandler::after_end_element_values`] for the duration of
+/// the call: the values are the run's own, so what a handler builds from them
+/// agrees with the run's verdict — also for a type whose XSD 1.1 assertions
+/// read the current dateTime, which a second validation of the content could
+/// read at another instant.
+///
+/// Both are absent for an element whose content is not a valid value of its
+/// type, that is nilled, or that has no simple content (a complex type with
+/// element-only, mixed or empty content; an element no type governs). An
+/// element that is not valid for another reason — a `fixed` value it does not
+/// match, an ID that occurs twice — keeps the values its content gave: its
+/// `[validity]` is in the [`EndElementInfo`] beside them.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct EndElementValues<'a> {
+    /// The element's typed value — its \[schema actual value\] — exactly as
+    /// [`SchemaInfo::typed_value`] holds it after
+    /// [`ValidationRuntime::validate_end_element`]: of the governing type, a
+    /// union's value carrying the member type that accepted it, a QName /
+    /// NOTATION resolved with the bindings in scope. As there, it can be
+    /// `None` for a valid element with simple content when the run retains no
+    /// typed values
+    /// ([`ValidationFlags::BUILD_PSVI_TYPED_VALUES`](crate::validation::ValidationFlags::BUILD_PSVI_TYPED_VALUES)
+    /// cleared) and nothing needed the value: a string or number type
+    /// validated in its lexical form alone. It is present whenever the value
+    /// decides anything a tree needs beyond the type's own `whiteSpace` — a
+    /// list, a union, an `xs:ID` / `xs:IDREF` / `xs:QName` / `xs:NOTATION`
+    /// type, a type with an assertion, a `default` / `fixed` value taken.
+    pub typed_value: Option<&'a crate::types::value::XmlValue>,
+    /// The element's \[schema normalized value\] (Structures §3.3.5.4) as
+    /// [`SchemaInfo::normalized_value`] holds it: for an element that took
+    /// its declaration's `default` / `fixed` value (clause 5.1 of Element
+    /// Locally Valid (Element)), the {lexical form} of the value constraint.
+    /// `None` where the run validated the lexical form alone, as for
+    /// `typed_value`.
+    pub normalized_value: Option<&'a str>,
+}
+
 /// How a text/CDATA event was dispatched into the runtime.
 #[derive(Debug, Clone, Copy)]
 pub enum TextKind {
-    /// `Event::Text` whose unescaped content is all whitespace —
-    /// forwarded to `runtime.validate_whitespace`.
+    /// `Event::Text` whose unescaped content is all XML white space (#x20,
+    /// #x9, #xD, #xA) — forwarded to `runtime.validate_whitespace`.
     Whitespace,
-    /// `Event::Text` with non-whitespace content —
-    /// forwarded to `runtime.validate_text`.
+    /// `Event::Text` with any other character — for example a no-break space,
+    /// or U+0085 or U+2028 in an XML 1.0 document or as a character reference
+    /// (a literal one in an XML 1.1 document has become #xA) — forwarded to
+    /// `runtime.validate_text`.
     Character,
     /// `Event::CData` — always forwarded to `runtime.validate_text`.
     CData,
@@ -241,8 +291,11 @@ pub enum TextKind {
 /// 9. Body events: `on_text`, `on_comment`, `on_processing_instruction`.
 /// 10. On the closing event:
 ///     1. (internal) `runtime.validate_end_element`
-///     2. `after_end_element`
+///     2. `after_end_element` — or, for a handler whose `wants_typed_values`
+///        is `true`, `after_end_element_values` in its place
 ///     3. `on_element_end_offset`
+///
+/// `wants_typed_values` is asked once, before the first event.
 pub trait ValidationEventHandler {
     /// Caller's hook-error type. Reported through
     /// [`DriveWithError::Hook`].
@@ -307,12 +360,74 @@ pub trait ValidationEventHandler {
     }
 
     /// `depth` is the depth at which the element existed (1 = root close).
+    ///
+    /// Not called for a handler whose
+    /// [`wants_typed_values`](Self::wants_typed_values) is `true`: such a
+    /// handler gets
+    /// [`after_end_element_values`](Self::after_end_element_values) in its
+    /// place (whose default calls this one).
     fn after_end_element(
         &mut self,
         _info: &EndElementInfo,
         _depth: usize,
     ) -> Result<(), Self::Error> {
         Ok(())
+    }
+
+    /// Whether the handler wants the typed values the run finds, to build
+    /// from them — a typed tree, typed records — rather than from a second
+    /// validation of the lexical forms. The default is `false`: the handler
+    /// gets verdicts only, and the driver ends each element on the runtime's
+    /// value-free path.
+    ///
+    /// When it returns `true`, the driver
+    ///
+    /// * ends each element on the runtime's value-returning path and calls
+    ///   [`after_end_element_values`](Self::after_end_element_values) in
+    ///   place of [`after_end_element`](Self::after_end_element), lending it
+    ///   the element's typed value and \[schema normalized value\]
+    ///   ([`EndElementValues`]);
+    /// * gives every defaulted attribute that has a type its typed value
+    ///   ([`DefaultAttribute::typed_value`](crate::validation::DefaultAttribute::typed_value)
+    ///   in [`EndOfAttributesView::default_attributes`]), which is otherwise
+    ///   present only under
+    ///   [`ValidationFlags::BUILD_PSVI_TYPED_VALUES`](crate::validation::ValidationFlags::BUILD_PSVI_TYPED_VALUES)
+    ///   or for a type with `xs:QName` / `xs:NOTATION` values.
+    ///
+    /// Neither changes what is validated or reported: the errors, the
+    /// warnings and every `[validity]` are those of a handler that does not
+    /// ask. The request costs each element end what the runtime's value path
+    /// costs over its value-free one (the element's normalized value is
+    /// kept), and a defaulted attribute the reading of its literal.
+    ///
+    /// The driver asks once, before the first event of the document. A
+    /// handler that wraps another one forwards both this method and
+    /// `after_end_element_values` to it — a wrapper that forwards neither
+    /// hides the request, and the inner handler then gets `after_end_element`
+    /// without the values. The quick-xml drivers ([`drive_quick_xml_with`]
+    /// and its `_in` / `_bytes` forms, and the typed build over them) honour
+    /// it.
+    fn wants_typed_values(&self) -> bool {
+        false
+    }
+
+    /// The end of an element for a handler whose
+    /// [`wants_typed_values`](Self::wants_typed_values) is `true`: `info`
+    /// and `depth` as [`after_end_element`](Self::after_end_element) gets
+    /// them, and `values`, the element's typed value and \[schema normalized
+    /// value\] as the run found them, borrowed from the runtime for the
+    /// duration of the call ([`EndElementValues`]).
+    ///
+    /// The default forwards to `after_end_element(info, depth)`, so a handler
+    /// that only asks for the typed values of defaulted attributes keeps its
+    /// end hook.
+    fn after_end_element_values(
+        &mut self,
+        info: &EndElementInfo,
+        _values: EndElementValues<'_>,
+        depth: usize,
+    ) -> Result<(), Self::Error> {
+        self.after_end_element(info, depth)
     }
 
     fn on_text(&mut self, _kind: TextKind, _text: &str) -> Result<(), Self::Error> {
@@ -385,6 +500,10 @@ impl ValidationEventHandler for NoopHandler {
 /// is refused ([`DriveError::NotWellFormed`], [`DriveError::LimitExceeded`]).
 /// A document type declaration in the prolog is accepted and not processed;
 /// comments and PIs are dropped.
+///
+/// For a document that is already in memory as a whole, prefer
+/// [`drive_quick_xml_bytes`]: the same validation, reading the bytes in place
+/// instead of through a buffer.
 pub fn drive_quick_xml<R, S>(
     reader: R,
     runtime: &mut ValidationRuntime<'_, S>,
@@ -410,16 +529,75 @@ where
     S: ValidationSink,
 {
     let mut handler = NoopHandler;
-    let outcome = drive_quick_xml_with_in(reader, runtime, schema_set, &mut handler, buf).map_err(
-        |e| match e {
-            DriveWithError::Io(e) => DriveError::Io(e),
-            DriveWithError::NotWellFormed(e) => DriveError::NotWellFormed(e),
-            DriveWithError::LimitExceeded(e) => DriveError::LimitExceeded(e),
-            DriveWithError::Hook(_) => unreachable!("NoopHandler is infallible"),
-        },
-    )?;
+    let outcome = drive_quick_xml_with_in(reader, runtime, schema_set, &mut handler, buf)
+        .map_err(layer_1_error)?;
     runtime.end_validation().map_err(DriveError::Validation)?;
     Ok(outcome)
+}
+
+/// [`drive_quick_xml`] for a document that is in memory as a whole: the
+/// bytes are read in place, each event borrowing `input` instead of being
+/// copied into a buffer first.
+///
+/// What is checked and reported is the same as for [`drive_quick_xml`] over
+/// the same bytes: the well-formedness rules and parse limits, the
+/// diagnostics the runtime's sink receives, the outcome and every error
+/// (with its byte position). Calls `runtime.end_validation()`.
+///
+/// ```
+/// use xsd_schema::validation::{
+///     drive_quick_xml_bytes, CollectingValidationSink, SchemaValidator, SchemaValidity,
+///     ValidationFlags,
+/// };
+/// use xsd_schema::SchemaSetBuilder;
+///
+/// let schema_set = SchemaSetBuilder::new()
+///     .add_source(
+///         r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+///              <xs:element name="qty" type="xs:positiveInteger"/>
+///            </xs:schema>"#,
+///         "qty.xsd",
+///     )?
+///     .compile()?
+///     .into_schema_set();
+/// let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+///
+/// // A message received whole.
+/// let message: Vec<u8> = b"<qty>0</qty>".to_vec();
+/// let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+/// let mut runtime = validator.start_run(CollectingValidationSink {
+///     errors: &mut errors,
+///     warnings: &mut warnings,
+/// });
+/// let outcome = drive_quick_xml_bytes(&message, &mut runtime, &schema_set)?;
+/// drop(runtime);
+/// assert_eq!(outcome.root_validity, Some(SchemaValidity::Invalid));
+/// assert_eq!(errors[0].instance_path().unwrap().to_string(), "/Q{}qty[1]");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn drive_quick_xml_bytes<S>(
+    input: &[u8],
+    runtime: &mut ValidationRuntime<'_, S>,
+    schema_set: &SchemaSet,
+) -> Result<DriveOutcome, DriveError>
+where
+    S: ValidationSink,
+{
+    let mut handler = NoopHandler;
+    let outcome = drive_quick_xml_with_bytes(input, runtime, schema_set, &mut handler)
+        .map_err(layer_1_error)?;
+    runtime.end_validation().map_err(DriveError::Validation)?;
+    Ok(outcome)
+}
+
+/// A layer-2 error of the layer-1 helpers, whose handler is infallible.
+fn layer_1_error(e: DriveWithError<Infallible>) -> DriveError {
+    match e {
+        DriveWithError::Io(e) => DriveError::Io(e),
+        DriveWithError::NotWellFormed(e) => DriveError::NotWellFormed(e),
+        DriveWithError::LimitExceeded(e) => DriveError::LimitExceeded(e),
+        DriveWithError::Hook(never) => match never {},
+    }
 }
 
 // ── Layer 2: handler-driven ───────────────────────────────────────────────
@@ -429,6 +607,10 @@ where
 ///
 /// **Does NOT call `runtime.end_validation()`.** The caller must do so after
 /// any post-stream state collection (e.g. `runtime.schema_location_hints()`).
+///
+/// For a document that is already in memory as a whole, prefer
+/// [`drive_quick_xml_with_bytes`]: the same hooks in the same order, reading
+/// the bytes in place instead of through a buffer.
 pub fn drive_quick_xml_with<R, S, H>(
     reader: R,
     runtime: &mut ValidationRuntime<'_, S>,
@@ -457,9 +639,98 @@ where
     S: ValidationSink,
     H: ValidationEventHandler,
 {
+    let xml_reader = WfReader::new(reader, runtime.parse_limits(), false);
+    drive_events(xml_reader, runtime, schema_set, handler, buf)
+}
+
+/// [`drive_quick_xml_with`] for a document that is in memory as a whole: the
+/// bytes are read in place, each event borrowing `input` instead of being
+/// copied into a buffer first.
+///
+/// The hooks are called in the same order with the same views, byte offsets
+/// and errors as [`drive_quick_xml_with`] over the same bytes. **Does NOT
+/// call `runtime.end_validation()`**, like [`drive_quick_xml_with`].
+///
+/// ```
+/// use xsd_schema::validation::{
+///     drive_quick_xml_with_bytes, CollectingValidationSink, SchemaValidator,
+///     ValidationEventHandler, ValidationFlags,
+/// };
+/// use xsd_schema::SchemaSetBuilder;
+///
+/// /// Records where each element starts in the input.
+/// #[derive(Default)]
+/// struct Starts(Vec<usize>);
+///
+/// impl ValidationEventHandler for Starts {
+///     type Error = std::convert::Infallible;
+///     fn on_element_start_offset(&mut self, byte_pos: usize) -> Result<(), Self::Error> {
+///         self.0.push(byte_pos);
+///         Ok(())
+///     }
+/// }
+///
+/// let schema_set = SchemaSetBuilder::new()
+///     .add_source(
+///         r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+///              <xs:element name="list">
+///                <xs:complexType><xs:sequence>
+///                  <xs:element name="item" type="xs:string" maxOccurs="unbounded"/>
+///                </xs:sequence></xs:complexType>
+///              </xs:element>
+///            </xs:schema>"#,
+///         "list.xsd",
+///     )?
+///     .compile()?
+///     .into_schema_set();
+/// let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+///
+/// let document = b"<list><item>a</item><item>b</item></list>";
+/// let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+/// let mut runtime = validator.start_run(CollectingValidationSink {
+///     errors: &mut errors,
+///     warnings: &mut warnings,
+/// });
+/// let mut starts = Starts::default();
+/// drive_quick_xml_with_bytes(document, &mut runtime, &schema_set, &mut starts)?;
+/// runtime.end_validation()?;
+/// drop(runtime);
+/// assert!(errors.is_empty());
+/// assert_eq!(starts.0, [0, 6, 20]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn drive_quick_xml_with_bytes<S, H>(
+    input: &[u8],
+    runtime: &mut ValidationRuntime<'_, S>,
+    schema_set: &SchemaSet,
+    handler: &mut H,
+) -> Result<DriveOutcome, DriveWithError<H::Error>>
+where
+    S: ValidationSink,
+    H: ValidationEventHandler,
+{
+    let xml_reader = SliceWfReader::from_slice(input, runtime.parse_limits(), false);
+    // Not written to: the events borrow `input`.
+    let mut buf = Vec::new();
+    drive_events(xml_reader, runtime, schema_set, handler, &mut buf)
+}
+
+/// The drivers' loop, over either source of the well-formedness layer.
+fn drive_events<'i, B, W, S, H>(
+    mut xml_reader: WfReader<B, W>,
+    runtime: &mut ValidationRuntime<'_, S>,
+    schema_set: &SchemaSet,
+    handler: &mut H,
+    buf: &mut Vec<u8>,
+) -> Result<DriveOutcome, DriveWithError<H::Error>>
+where
+    B: BufRead,
+    WfReader<B, W>: NextEvent<'i>,
+    S: ValidationSink,
+    H: ValidationEventHandler,
+{
     // Every check of the shared well-formedness layer, and the run's parse
     // limits, hold for an event before it reaches this loop.
-    let mut xml_reader = WfReader::new(reader, runtime.parse_limits(), false);
 
     // prefix bytes -> stack of URI strings (top-of-stack = current binding)
     let mut prefix_map = PrefixMap::default();
@@ -491,43 +762,59 @@ where
     // The reader clears the buffer itself before each read.
     buf.clear();
 
+    // Asked once: whether element ends go through the runtime's value path
+    // and defaulted attributes come with their typed values.
+    let wants_values = handler.wants_typed_values();
+
+    // The events are taken apart by value: each arm then drops only the
+    // payload it holds, which the compiler sees whole. Matched by reference,
+    // the whole `Result<Event, _>` was dropped after every event, through a
+    // drop function that the release build did not always inline.
     loop {
-        let event = xml_reader.read_event_into(buf);
+        let event = xml_reader.next_event(buf);
         let event_start = xml_reader.event_start() as usize;
+        let event = match event {
+            Ok(event) => event,
+            Err(e) => {
+                // The text gathered so far is validated before the error, as
+                // before any other event.
+                flush_text_run(&mut pending_text, runtime, handler)?;
+                return Err(drive_error(e));
+            }
+        };
 
         // A run of character data containing `&amp;` or `&#65;` is reported as
         // Text / GeneralRef / Text, so gather the whole run before validating
         // it — splitting it would classify the pieces separately and report a
         // single ill-placed run more than once.
-        match &event {
-            Ok(Event::Text(e)) if depth > 0 => {
+        let event = match event {
+            Event::Text(e) if depth > 0 => {
                 // XML 1.0 / 1.1 line-end normalization (§2.11).
-                pending_text.push_str(
-                    &e.xml_content(xml_reader.quick_xml_version())
-                        .map_err(|_| drive_error(xml_reader.recheck().utf8()))?,
-                );
+                pending_text.push_str(&e.xml_content(xml_reader.quick_xml_version()));
                 continue;
             }
-            Ok(Event::GeneralRef(e)) if depth > 0 => {
+            Event::GeneralRef(e) if depth > 0 => {
                 pending_text.push_str(
-                    &resolve_general_ref(e)
+                    &resolve_general_ref(&e)
                         .map_err(|e| drive_error(xml_reader.recheck().decoding(e)))?,
                 );
                 continue;
             }
-            _ => flush_text_run(&mut pending_text, runtime, handler)?,
-        }
+            event => event,
+        };
+        flush_text_run(&mut pending_text, runtime, handler)?;
 
         match event {
-            Ok(Event::Start(ref e)) => {
+            Event::Start(e) => {
                 handle_start_or_empty(
-                    e,
+                    &e,
                     false,
                     event_start,
                     &xml_reader,
                     runtime,
                     schema_set,
                     handler,
+                    wants_values,
                     &mut prefix_map,
                     &mut scope_stack,
                     &mut ns_snapshot,
@@ -536,15 +823,16 @@ where
                     &mut root_validity,
                 )?;
             }
-            Ok(Event::Empty(ref e)) => {
+            Event::Empty(e) => {
                 handle_start_or_empty(
-                    e,
+                    &e,
                     true,
                     event_start,
                     &xml_reader,
                     runtime,
                     schema_set,
                     handler,
+                    wants_values,
                     &mut prefix_map,
                     &mut scope_stack,
                     &mut ns_snapshot,
@@ -553,60 +841,41 @@ where
                     &mut root_validity,
                 )?;
             }
-            Ok(Event::End(_)) => {
-                // Streaming consumers receive only `[validity]` and `[validation
-                // attempted]` per element, so use the value-free end path (no
-                // per-element SchemaInfo).
-                let (end_validity, validation_attempted) = runtime.validate_end_element_verdict();
-                let end = EndElementInfo {
-                    validity: end_validity,
-                    validation_attempted,
-                };
-                handler
-                    .after_end_element(&end, depth)
-                    .map_err(DriveWithError::Hook)?;
+            Event::End(_end) => {
                 let end_pos = xml_reader.buffer_position() as usize;
-                handler
-                    .on_element_end_offset(end_pos)
-                    .map_err(DriveWithError::Hook)?;
+                let end_validity = close_element(runtime, handler, wants_values, depth, end_pos)?;
                 if depth == 1 {
                     root_validity = Some(end_validity);
                 }
                 pop_xmlns_scope(&mut prefix_map, &mut scope_stack, &mut ns_snapshot);
                 depth = depth.saturating_sub(1);
             }
-            Ok(Event::CData(ref e)) if depth > 0 => {
-                let s = std::str::from_utf8(e.as_ref())
-                    .map_err(|_| drive_error(xml_reader.recheck().utf8()))?;
-                runtime.validate_text(s);
+            Event::CData(e) if depth > 0 => {
+                // XML 1.0 / 1.1 line-end normalization (§2.11), as for text.
+                let s = crate::xml::reader::cdata_content(&e, xml_reader.quick_xml_version());
+                runtime.validate_text(&s);
                 handler
-                    .on_text(TextKind::CData, s)
+                    .on_text(TextKind::CData, &s)
                     .map_err(DriveWithError::Hook)?;
             }
-            Ok(Event::Text(_) | Event::GeneralRef(_) | Event::CData(_)) => {
+            Event::Text(_) | Event::GeneralRef(_) | Event::CData(_) => {
                 // Outside any element: white space (the reader refuses
                 // anything else there) — significant for neither validator
                 // nor handler.
             }
-            Ok(Event::Comment(ref e)) => {
-                let s = std::str::from_utf8(e.as_ref())
-                    .map_err(|_| drive_error(xml_reader.recheck().utf8()))?;
-                handler.on_comment(s).map_err(DriveWithError::Hook)?;
+            Event::Comment(e) => {
+                handler.on_comment(&e).map_err(DriveWithError::Hook)?;
             }
-            Ok(Event::PI(ref e)) => {
-                let raw = std::str::from_utf8(e.as_ref())
-                    .map_err(|_| drive_error(xml_reader.recheck().utf8()))?;
-                let (target, data) = parse_pi_content(raw);
+            Event::PI(e) => {
+                let (target, data) = parse_pi_content(&e);
                 handler
                     .on_processing_instruction(target, data)
                     .map_err(DriveWithError::Hook)?;
             }
-            Ok(Event::DocType(ref e)) => {
+            Event::DocType(e) => {
                 // In the prolog (the reader refuses one anywhere else). The
                 // keyword is checked on the markup before the hook sees it.
-                let text = std::str::from_utf8(e.as_ref())
-                    .map_err(|_| drive_error(xml_reader.recheck().utf8()))?
-                    .to_string();
+                let text = String::from(&*e);
                 xml_reader.confirm_doctype(buf).map_err(drive_error)?;
                 let name_end = text
                     .find([' ', '\t', '\n', '\r', '['])
@@ -619,14 +888,14 @@ where
                     })
                     .map_err(DriveWithError::Hook)?;
             }
-            Ok(Event::Decl(_)) => {
+            Event::Decl(_) => {
                 if let Some(declaration) = xml_reader.declaration() {
                     handler
-                        .on_xml_declaration(declaration)
+                        .on_xml_declaration(&declaration.to_declaration())
                         .map_err(DriveWithError::Hook)?;
                 }
             }
-            Ok(Event::Eof) => {
+            Event::Eof => {
                 if depth != 0 {
                     // The reader refuses input that ends inside an element
                     // before it returns `Eof`.
@@ -634,7 +903,6 @@ where
                 }
                 break;
             }
-            Err(e) => return Err(drive_error(e)),
         }
     }
 
@@ -657,8 +925,12 @@ fn drive_error<E>(e: WfError) -> DriveWithError<E> {
 
 /// Validate and forward an accumulated run of character data, then reset it.
 ///
-/// Whitespace-only runs go through the whitespace path, which element-only
-/// content models ignore; anything else is character content.
+/// Runs of XML white space only go through the whitespace path, which
+/// element-only content models ignore; anything else is character content.
+// Inlined into each instance of the loop (`drive_events` runs once per
+// source): with two callers LLVM would keep these out of line, which costs the
+// buffered path about 2 % of its instructions on many small elements.
+#[inline(always)]
 fn flush_text_run<S, H>(
     pending: &mut String,
     runtime: &mut ValidationRuntime<'_, S>,
@@ -672,7 +944,7 @@ where
         return Ok(());
     }
 
-    let kind = if pending.chars().all(|c| c.is_whitespace()) {
+    let kind = if crate::validation::is_xml_white_space(pending) {
         runtime.validate_whitespace(pending);
         TextKind::Whitespace
     } else {
@@ -685,14 +957,15 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_start_or_empty<R, S, H>(
+fn handle_start_or_empty<R, W, S, H>(
     e: &BytesStart<'_>,
     is_empty: bool,
     event_start: usize,
-    xml_reader: &WfReader<R>,
+    xml_reader: &WfReader<R, W>,
     runtime: &mut ValidationRuntime<'_, S>,
     schema_set: &SchemaSet,
     handler: &mut H,
+    wants_values: bool,
     prefix_map: &mut PrefixMap,
     scope_stack: &mut Vec<Vec<Vec<u8>>>,
     ns_snapshot: &mut Option<NamespaceContextSnapshot>,
@@ -712,7 +985,7 @@ where
 
     // 1. Push xmlns scope, collect declarations as (prefix_string, uri_string).
     // The tag's attributes, as the reader found them while checking it.
-    let tag: &[u8] = e;
+    let tag = e.as_bytes();
     let spans = xml_reader.attributes();
     let version = xml_reader.quick_xml_version();
     // The reader checked the tag (UTF-8, bound prefixes, references): `at`
@@ -838,7 +1111,12 @@ where
     let eoa_info = runtime.validate_end_of_attributes();
     #[cfg(feature = "xsd11")]
     let deferred = runtime.take_deferred_attribute_results();
-    let defaults = runtime.take_default_attributes();
+    // With their typed values for a handler that asked for them.
+    let defaults = if wants_values {
+        runtime.take_default_attributes_typed()
+    } else {
+        runtime.take_default_attributes()
+    };
     let eoa_view = EndOfAttributesView {
         info: &eoa_info,
         default_attributes: &defaults,
@@ -851,21 +1129,8 @@ where
 
     // 7. For empty elements, close inline.
     if is_empty {
-        // Streaming consumers receive only `[validity]` and `[validation
-        // attempted]` per element (the handler hook takes an `EndElementInfo`),
-        // so use the value-free end path.
-        let (end_validity, validation_attempted) = runtime.validate_end_element_verdict();
-        let end = EndElementInfo {
-            validity: end_validity,
-            validation_attempted,
-        };
-        handler
-            .after_end_element(&end, *depth)
-            .map_err(DriveWithError::Hook)?;
         let end_pos = xml_reader.buffer_position() as usize;
-        handler
-            .on_element_end_offset(end_pos)
-            .map_err(DriveWithError::Hook)?;
+        let end_validity = close_element(runtime, handler, wants_values, *depth, end_pos)?;
         if *depth == 1 {
             *root_validity = Some(end_validity);
         }
@@ -876,8 +1141,72 @@ where
     Ok(())
 }
 
+/// End the open element, for `<e/>` and `</e>` alike: the runtime's end step,
+/// the handler's end hook, then its end offset `end_pos`. Returns the
+/// element's `[validity]`.
+///
+/// A handler that did not ask for typed values (`wants_values` = `false`, the
+/// default) receives only `[validity]` and `[validation attempted]`, so the
+/// element ends on the runtime's value-free path (no per-element
+/// `SchemaInfo`, no normalized value kept). One that asked gets the element's
+/// typed value and \[schema normalized value\] with them: the runtime ends the
+/// element on its value path and lends what it holds for the call
+/// (`ValidationRuntime::validate_end_element_with`).
+// Inlined into its two callers, as the helpers below are: `wants_values` is a
+// constant `false` for a handler that keeps the trait's default, which leaves
+// the first branch alone in the loop.
+#[inline(always)]
+fn close_element<S, H>(
+    runtime: &mut ValidationRuntime<'_, S>,
+    handler: &mut H,
+    wants_values: bool,
+    depth: usize,
+    end_pos: usize,
+) -> Result<SchemaValidity, DriveWithError<H::Error>>
+where
+    S: ValidationSink,
+    H: ValidationEventHandler,
+{
+    let end_validity = if !wants_values {
+        let (validity, validation_attempted) = runtime.validate_end_element_verdict();
+        let end = EndElementInfo {
+            validity,
+            validation_attempted,
+        };
+        handler
+            .after_end_element(&end, depth)
+            .map_err(DriveWithError::Hook)?;
+        validity
+    } else {
+        runtime.validate_end_element_with(
+            |validity, validation_attempted, typed_value, normalized_value| {
+                let end = EndElementInfo {
+                    validity,
+                    validation_attempted,
+                };
+                let values = EndElementValues {
+                    typed_value,
+                    normalized_value,
+                };
+                handler
+                    .after_end_element_values(&end, values, depth)
+                    .map(|()| validity)
+                    .map_err(DriveWithError::Hook)
+            },
+        )?
+    };
+    handler
+        .on_element_end_offset(end_pos)
+        .map_err(DriveWithError::Hook)?;
+    Ok(end_validity)
+}
+
 /// Collect xmlns / xmlns:* declarations of the tag into `prefix_map`.
 /// Returns the (prefix, uri) declarations so they can be exposed to handlers.
+// Inlined into each instance of the loop (`drive_events` runs once per
+// source): with two callers LLVM would keep these out of line, which costs the
+// buffered path about 2 % of its instructions on many small elements.
+#[inline(always)]
 fn push_xmlns_scope<E>(
     tag: &[u8],
     spans: &[AttrSpan],
@@ -937,14 +1266,17 @@ fn pop_xmlns_scope(
 
 /// The element's local name, namespace URI and prefix, borrowed from the tag
 /// and the bindings in scope.
+// Inlined into each instance of the loop (`drive_events` runs once per
+// source): with two callers LLVM would keep these out of line, which costs the
+// buffered path about 2 % of its instructions on many small elements.
+#[inline(always)]
 fn resolve_element_qname<'a, E>(
     e: &'a BytesStart<'_>,
     at: Recheck,
     prefix_map: &'a PrefixMap,
 ) -> Result<(&'a str, &'a str, &'a str), DriveWithError<E>> {
-    let (prefix_bytes, local_bytes) = split_prefix_local(e.name().0);
-    let local = std::str::from_utf8(local_bytes).map_err(|_| drive_error(at.utf8()))?;
-    let prefix = std::str::from_utf8(prefix_bytes).map_err(|_| drive_error(at.utf8()))?;
+    let (prefix, local) = split_prefix_local(e.name().0);
+    let prefix_bytes = prefix.as_bytes();
     let namespace = if prefix_bytes.is_empty() {
         prefix_map
             .get(prefix_bytes)
@@ -959,6 +1291,10 @@ fn resolve_element_qname<'a, E>(
     Ok((local, namespace, prefix))
 }
 
+// Inlined into each instance of the loop (`drive_events` runs once per
+// source): with two callers LLVM would keep these out of line, which costs the
+// buffered path about 2 % of its instructions on many small elements.
+#[inline(always)]
 fn scan_xsi_attributes<E>(
     tag: &[u8],
     spans: &[AttrSpan],
@@ -1034,10 +1370,10 @@ fn build_ns_context(prefix_map: &PrefixMap, schema_set: &SchemaSet) -> Namespace
     snapshot
 }
 
-fn split_prefix_local(name: &[u8]) -> (&[u8], &[u8]) {
-    match name.iter().position(|&b| b == b':') {
-        Some(pos) => (&name[..pos], &name[pos + 1..]),
-        None => (b"", name),
+fn split_prefix_local(name: &str) -> (&str, &str) {
+    match name.split_once(':') {
+        Some((prefix, local)) => (prefix, local),
+        None => ("", name),
     }
 }
 

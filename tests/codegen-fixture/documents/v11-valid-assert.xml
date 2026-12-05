@@ -1,0 +1,2 @@
+<!-- Every assertion holds: valid, and left to the dynamic validator. -->
+<event xmlns="urn:fixture:v11" code="ok"><at>2026-11-28T10:00:00Z</at><checked><low>1</low><high>3</high></checked><window><low>2</low><high>2</high><label>w</label></window><even>8</even></event>

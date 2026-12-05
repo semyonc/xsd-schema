@@ -702,6 +702,7 @@ struct GroupSelfRefScan {
 fn count_group_self_refs(
     particles: &[ParticleResult],
     expected_name: NameId,
+    expected_namespace: Option<NameId>,
     scan: &mut GroupSelfRefScan,
 ) {
     for particle in particles {
@@ -711,7 +712,12 @@ fn count_group_self_refs(
                     // Syntactic group reference. Check for self-match;
                     // never recurse into its (empty-by-AST-invariant)
                     // particles vector.
-                    if ref_name.local_name == expected_name {
+                    // "the same as the ·actual value· of its own name
+                    // attribute plus target namespace" (6.1): the
+                    // namespace counts too.
+                    if ref_name.local_name == expected_name
+                        && ref_name.namespace == expected_namespace
+                    {
                         scan.count += 1;
                         scan.min_occurs = particle.min_occurs;
                         scan.max_occurs = particle.max_occurs;
@@ -723,7 +729,7 @@ fn count_group_self_refs(
                         grp.name.is_none(),
                         "named group definition unexpectedly nested in a particle list"
                     );
-                    count_group_self_refs(&grp.particles, expected_name, scan);
+                    count_group_self_refs(&grp.particles, expected_name, expected_namespace, scan);
                 }
             }
         }
@@ -765,7 +771,12 @@ fn validate_self_reference_group(
         min_occurs: 0,
         max_occurs: None,
     };
-    count_group_self_refs(&group.particles, expected_name, &mut scan);
+    count_group_self_refs(
+        &group.particles,
+        expected_name,
+        group.target_namespace,
+        &mut scan,
+    );
 
     match scan.count {
         // Clause 6.2 (src-redefine §6.2): the redefining group has no
@@ -842,7 +853,10 @@ fn validate_self_reference_attribute_group(
 
     let mut self_refs = 0u32;
     for attr_group_ref in &group.attribute_groups {
-        if attr_group_ref.local_name == expected_name {
+        // Name plus target namespace (7.1), as for a model group.
+        if attr_group_ref.local_name == expected_name
+            && attr_group_ref.namespace == group.target_namespace
+        {
             self_refs += 1;
         }
     }
@@ -1705,7 +1719,7 @@ mod tests {
             min_occurs: 0,
             max_occurs: None,
         };
-        count_group_self_refs(&particles, group_name, &mut scan);
+        count_group_self_refs(&particles, group_name, None, &mut scan);
         assert_eq!(
             scan.count, 0,
             "walker must treat ParticleTerm::Element as terminal per \
@@ -1721,7 +1735,7 @@ mod tests {
             min_occurs: 0,
             max_occurs: None,
         };
-        count_group_self_refs(&particles_with_ref, group_name, &mut scan);
+        count_group_self_refs(&particles_with_ref, group_name, None, &mut scan);
         assert_eq!(
             scan.count, 1,
             "sanity check: walker detects a top-level self-ref"

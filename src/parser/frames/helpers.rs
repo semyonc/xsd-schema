@@ -158,7 +158,7 @@ fn parse_derivation_set_opt(value: Option<&str>) -> SchemaResult<Option<Derivati
     }
 
     let mut set = DerivationSet::empty();
-    for token in value.split_whitespace() {
+    for token in crate::types::facets::split_xml_whitespace(value) {
         match token {
             "extension" => set |= DerivationSet::EXTENSION,
             "restriction" => set |= DerivationSet::RESTRICTION,
@@ -192,8 +192,9 @@ fn parse_qname_ref(
     name_table: &NameTable,
     ns_snapshot: &NamespaceContextSnapshot,
 ) -> SchemaResult<QNameRef> {
-    // xs:QName has whiteSpace=collapse.
-    let value = value.trim();
+    // xs:QName has whiteSpace=collapse: XML white space only (U+1680 is a
+    // name character).
+    let value = crate::types::facets::trim_xml_whitespace(value);
     let (local, prefix) = if let Some(pos) = value.find(':') {
         let prefix = &value[..pos];
         let local = &value[pos + 1..];
@@ -202,23 +203,14 @@ fn parse_qname_ref(
         (value, None)
     };
 
-    // Validate QName lexical form: both prefix and local part must be non-empty
-    // NCNames (no colons allowed in either part).
-    if local.is_empty() || local.contains(':') {
+    // Validate QName lexical form: both prefix and local part must be
+    // NCNames (Datatypes §3.3.18): not empty, no colon, name characters only.
+    if !crate::namespace::is_ncname(local) || prefix.is_some_and(|p| !crate::namespace::is_ncname(p)) {
         return Err(SchemaError::structural(
             "src-resolve",
             format!("Invalid QName: '{}'", value),
             None,
         ));
-    }
-    if let Some(p) = prefix {
-        if p.is_empty() {
-            return Err(SchemaError::structural(
-                "src-resolve",
-                format!("Invalid QName: '{}'", value),
-                None,
-            ));
-        }
     }
 
     // Use add() (intern-or-get) rather than get() so that forward-referenced
@@ -263,8 +255,7 @@ fn parse_qname_list(
     name_table: &NameTable,
     ns_snapshot: &NamespaceContextSnapshot,
 ) -> SchemaResult<Vec<QNameRef>> {
-    value
-        .split_whitespace()
+    crate::types::facets::split_xml_whitespace(value)
         .map(|s| parse_qname_ref(s, name_table, ns_snapshot))
         .collect()
 }
@@ -285,7 +276,7 @@ fn parse_namespace_constraint(
         "##local" => Ok(WildcardNamespace::Local),
         _ => {
             let mut namespaces = Vec::new();
-            for s in value.split_whitespace() {
+            for s in crate::types::facets::split_xml_whitespace(value) {
                 match s {
                     "##targetNamespace" => namespaces.push(NamespaceToken::TargetNamespace),
                     "##local" => namespaces.push(NamespaceToken::Local),
@@ -320,8 +311,7 @@ pub(crate) fn parse_not_namespace(
     let Some(value) = value else {
         return Vec::new();
     };
-    value
-        .split_whitespace()
+    crate::types::facets::split_xml_whitespace(value)
         .map(|s| match s {
             "##targetNamespace" => NamespaceToken::TargetNamespace,
             "##local" => NamespaceToken::Local,
@@ -349,7 +339,7 @@ pub(crate) fn parse_not_qname(
         return Ok(Vec::new());
     };
     let mut items = Vec::new();
-    for s in value.split_whitespace() {
+    for s in crate::types::facets::split_xml_whitespace(value) {
         match s {
             "##defined" => items.push(NotQNameItem::Defined),
             "##definedSibling" => {
@@ -365,28 +355,20 @@ pub(crate) fn parse_not_qname(
             }
             _ => {
                 // Validate QName lexical form: split on the FIRST colon and
-                // require that both parts are non-empty NCNames with no
-                // additional colons. This rejects ":name", "name:", and
-                // "a:b:c" forms (covers wild038 / wild039).
+                // require that both parts are NCNames (no further colons).
+                // This rejects ":name", "name:", "a:b:c" (covers wild038 /
+                // wild039) and a token with a character no name has, as
+                // `t:a&#xA0;b`.
                 let (prefix, local) = match s.split_once(':') {
                     Some((p, l)) => (Some(p), l),
                     None => (None, s),
                 };
-                if local.is_empty() || local.contains(':') {
+                if !crate::namespace::is_ncname(local) || prefix.is_some_and(|p| !crate::namespace::is_ncname(p)) {
                     return Err(SchemaError::structural(
                         "w-props-correct",
                         format!("Invalid QName '{}' in notQName", s),
                         None,
                     ));
-                }
-                if let Some(p) = prefix {
-                    if p.is_empty() {
-                        return Err(SchemaError::structural(
-                            "w-props-correct",
-                            format!("Invalid QName '{}' in notQName", s),
-                            None,
-                        ));
-                    }
                 }
 
                 let namespace = if let Some(p) = prefix {
@@ -436,19 +418,26 @@ pub(crate) fn parse_not_qname(
 ///
 /// Applies whitespace collapse (the schema-for-schemas types these attributes
 /// as `nonNegativeInteger`/`positiveInteger`) and strips an optional leading `+`.
+/// The digits are checked before the parse: `u32::from_str` would take a
+/// second `+` (`++5`).
 fn parse_nonneg_integer<T: std::str::FromStr>(value: &str, facet_name: &str) -> SchemaResult<T> {
-    let trimmed = value.trim();
-    // An `xs:nonNegativeInteger`: zero "may be preceded by a positive ("+") or
-    // a negative ("-") sign" (XSD 1.0 §3.3.20.1, Datatypes 1.1 §3.4.20.1).
-    let trimmed = crate::types::validators::unsigned_lexical(trimmed);
-    let text = trimmed.strip_prefix('+').unwrap_or(trimmed);
-    text.parse().map_err(|_| {
+    use crate::types::facets::{normalize_whitespace, WhitespaceMode};
+    let invalid = || {
         SchemaError::structural(
             "st-props-correct",
             format!("Invalid {} value '{}': must be a nonNegativeInteger", facet_name, value),
             None,
         )
-    })
+    };
+    let collapsed = normalize_whitespace(value, WhitespaceMode::Collapse);
+    // An `xs:nonNegativeInteger`: zero "may be preceded by a positive ("+") or
+    // a negative ("-") sign" (XSD 1.0 §3.3.20.1, Datatypes 1.1 §3.4.20.1).
+    let trimmed = crate::types::validators::unsigned_lexical(&collapsed);
+    let text = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    text.parse().map_err(|_| invalid())
 }
 
 /// Apply a facet to a facet set

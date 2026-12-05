@@ -742,34 +742,16 @@ fn compute_effective_open_content_bounded(
 /// Determine whether a complex type's *explicit content type* is empty per
 /// §3.4.2.3 clause 3 (needed for clause 5.2.2's `appliesToEmpty` gate).
 ///
-/// For extension with no derivation-level particle, the explicit content is
-/// the base's — so recurse. For restriction or non-derivation types the
-/// explicit content is the derivation's own content.
+/// For an extension with no content of its own, the base's {content type}
+/// decides (clauses 4.2.1, 4.2.2): the same answer the compiler and the
+/// runtime use (`ComplexTypeDefData::explicit_content_type_is_empty`).
 #[cfg(feature = "xsd11")]
 fn explicit_content_is_empty(
     schema_set: &SchemaSet,
     type_data: &crate::arenas::ComplexTypeDefData,
-    depth: u32,
+    _depth: u32,
 ) -> bool {
-    if depth as usize > schema_set.recursion_bound(100) {
-        return true;
-    }
-    // Use the §3.4.2.3 5.2.2 gate (explicit content type variety = empty),
-    // which incorporates the effective-mixed promotion of step 3.1.1.
-    if !type_data.content.explicit_content_type_is_empty() {
-        return false;
-    }
-    if matches!(
-        type_data.derivation_method,
-        Some(DerivationMethod::Extension)
-    ) {
-        if let Some(TypeKey::Complex(base_key)) = type_data.resolved_base_type {
-            if let Some(base_data) = schema_set.arenas.complex_types.get(base_key) {
-                return explicit_content_is_empty(schema_set, base_data, depth + 1);
-            }
-        }
-    }
-    true
+    type_data.explicit_content_type_is_empty(schema_set)
 }
 
 /// Convert a `DefaultOpenContent` (schema-model form built from the
@@ -1062,6 +1044,11 @@ fn base_content_single_wildcard<'a>(
 /// not subject to this check: the position constraint of sequence keeps the
 /// conflict from arising structurally, leaving runtime dynamic EDC as the
 /// catcher.
+///
+/// An XSD 1.1 rule, for XSD 1.1 schema sets only: the cargo feature makes the
+/// code available, the schema set's version says whether the rule applies.
+/// Under XSD 1.0 a wildcard inside `xs:all` is itself an error (All Group
+/// Limited), reported by the XSD 1.0 checks.
 #[cfg(feature = "xsd11")]
 pub(super) fn validate_all_group_restriction_edc(
     schema_set: &SchemaSet,
@@ -1069,6 +1056,10 @@ pub(super) fn validate_all_group_restriction_edc(
     base: &crate::arenas::ComplexTypeDefData,
 ) -> SchemaResult<()> {
     use crate::parser::frames::ProcessContents;
+
+    if !schema_set.is_xsd11() {
+        return Ok(());
+    }
 
     let derived_particle = complex_content_particle(&derived.content);
     let (effective_base, base_particle) = effective_base_content_particle(schema_set, base);

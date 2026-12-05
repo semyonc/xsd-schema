@@ -6,15 +6,22 @@
 
 | Document | Description |
 | --- | --- |
-| [What's New in 0.3](doc/WHATS_NEW.md) | A short overview of what 0.3.0 brings: new capabilities, correctness and conformance, safety and limits, performance, and the breaking changes. |
+| [What's New in 0.4](doc/WHATS_NEW.md) | A short overview of what 0.4.0 brings: validation generated at build time, new capabilities, correctness and conformance, the renewed dependencies, performance, and the breaking changes. |
 | [Introduction](doc/INTRODUCTION.md) | Public API overview, feature sets, schema loading, validation flow, XPath entry points, and async loading notes. |
 | [Architecture Overview](doc/OVERVIEW.md) | Crate structure, pipeline diagram, module map, key abstractions, milestone history, and build reference. |
+| [Generated Validation](doc/GENERATED_VALIDATION.md) | Validation modules written by a build script for schemas known when the project is built: the set-up, the module's `check` and `validate`, what the tables cover and what they cost, with examples. |
 | [Extensibility Guide](doc/EXTENSIBILITY.md) | Extension points for annotations/appinfo, schema loaders, DOM navigation, and custom XPath functions. |
 | [Unsafe Code](doc/UNSAFE.md) | Inventory of unsafe blocks, safety invariants, and Miri verification commands. |
 | [Composing XML from Rust](doc/COMPOSE.md) | XPath 2.0 with Rust values bound as `$variables`, the Lisp-style `form!` constructor, iterator pipelines for the FLWOR clauses, and serialization. |
 | [Implementation Limits](doc/IMPLEMENTATION_LIMITS.md) | Where values are bounded and what happens at the bound: `xs:decimal` beyond `rust_decimal` — exact validation, the typed value, the `xs-decimal-capacity` warning, XPath behaviour; regular expressions nested more than 64 levels deep. |
-| [Upgrading to 0.3](doc/UPGRADING_0_3.md) | Every breaking change with the 0.2.x and the 0.3 code, then the verdict changes users will see. |
+| [Upgrading to 0.4](doc/UPGRADING_0_4.md) | Coming from 0.3.x: the minimum Rust version, every breaking change with the 0.3.x and the 0.4 code, the behaviour changes of the new dependencies, then the verdict changes users will see. |
+| [What's New in 0.3](doc/WHATS_NEW_0_3.md), [Upgrading to 0.3](doc/UPGRADING_0_3.md) | Coming from 0.2.x: the overview of 0.3.0, and every breaking change with the 0.2.x and the 0.3 code, then its verdict changes. |
 | [Changelog](CHANGELOG.md) | Release notes for every version, with upgrade notes for breaking releases. |
+
+To validate documents against schemas that are fixed when the project is
+created, compile them at build time into validation tables inside the binary,
+with the dynamic validator for every document the tables do not accept:
+[Generated Validation](doc/GENERATED_VALIDATION.md).
 
 To see exactly what the validator compiled for a complex type — the authored
 particle tree, the automaton it became, counters, and where each state comes
@@ -31,10 +38,19 @@ constructor — use the composition layer:
 | Suite | Command | Total | Passed | Failed | Skipped | Errors | Pass rate |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | W3C XSD 1.0  | `cargo test --test conformance --features xsd11 --release -- --test-suite ../../xsdtests --version 1.0` | 39,510 | 39,461 | 15 | 34 | 0 | 99.96% |
-| W3C XSD 1.1  | `cargo test --test conformance --features xsd11 --release -- --test-suite ../../xsdtests --version 1.1` | 2,319 | 2,313 | 6 | 0 | 0 | 99.7% |
+| W3C XSD 1.1  | `cargo test --test conformance --features xsd11 --release -- --test-suite ../../xsdtests --version 1.1` | 2,319 | 2,314 | 5 | 0 | 0 | 99.8% |
 | XQTS XPath 2.0 | `cargo test --test xqts_xpath --features xsd11 --release -- -s ../../XQTS_1_0_2 --all -v -f` | 8,047 | 8,047 | 0 | 0 | 0 | 100.0% |
 
-All 15 remaining XSD 1.0 failures and all 6 XSD 1.1 failures are documented
+These results are for the build with the `xsd11` feature, the XSD 1.0 suite
+included. The project is aimed at XSD 1.1, since validators for XSD 1.0 are
+already available to Rust programs, and its conformance work is done in that
+build. Without the feature, patterns are translated for the `regex` crate:
+that build does not check a pattern's syntax, and some character classes keep
+that crate's Unicode data
+([Implementation Limits](doc/IMPLEMENTATION_LIMITS.md#without-the-xsd11-feature)),
+so the suites are not part of that build's claims.
+
+All 15 remaining XSD 1.0 failures and all 5 XSD 1.1 failures are documented
 disputes: W3C-queried tests (Bugzilla 4146/4680/4957/6901/29085), tests that
 contradict other accepted tests in the same suite (the `elemM002` /
 `xsd015.e` family vs. Saxon's `Missing` group), or documented waivers.
@@ -73,24 +89,70 @@ strategy runs in its own subprocess (so RSS deltas are clean), timing is average
 over 10 iterations, and the schema is compiled **once, off the clock**.
 
 - **streaming** — push-based, no DOM (`drive_quick_xml` + `SchemaValidator`)
+- **streaming (compiled)** — validation tables generated at build time, no
+  schema at run time: a generated module's `check`
+  ([Generated Validation](doc/GENERATED_VALIDATION.md))
 - **DOM (roxmltree)** — third-party tree via the `DomNavigator` trait
 - **DOM (BufferDoc)** — built-in compact 16-byte-node document
 
 | Strategy | Parser | Time | Throughput | RSS delta |
 | --- | --- | ---: | ---: | ---: | 
-| streaming | quick-xml | 231 ms | 67.5 MB/s | **736 KB** |
-| DOM (roxmltree) | roxmltree | 212 ms | 73.3 MB/s | 88.5 MB |
-| DOM (BufferDoc) | quick-xml | 291 ms | 53.4 MB/s | 61.6 MB |
+| streaming | quick-xml | 227 ms | 68.6 MB/s | **640 KB** |
+| streaming (compiled) | quick-xml | 61 ms | 257.2 MB/s | 256 KB |
+| DOM (roxmltree) | roxmltree | 224 ms | 69.5 MB/s | 88.5 MB |
+| DOM (BufferDoc) | quick-xml | 290 ms | 53.6 MB/s | 50.0 MB |
 
-Re-measured 2026-11-07 with Rust 1.99.1 (eight runs per strategy, medians,
-spread under 3 %), after the per-element and per-value work listed under
-0.3.1 in the changelog; the streaming row again on 2026-11-08, after
-the streaming driver stopped copying element names (eight runs alternating
-with the previous build, which measured 258 ms in the same session; spread
-under 8 %). The DOM rows do not go through that driver. The 0.3.0 table
-(2026-10-29) read 322 / 279 / 357 ms, and on the same machine and toolchain
-0.2.3 measures 296 / 252 / 325 ms: the cost the exact value-space facet checks
-of 0.3.0 added on this facet-heavy corpus is won back.
+The compiled row is for a document the tables answer fully: this dataset is
+valid, and they answered `Valid` in every run; the comparison with other
+engines is in the next table.
+
+Re-measured 2026-11-29 with Rust 1.99.1 for 0.4.0, on quick-xml 0.42 and
+regexml-fork 0.4 (eight runs per strategy, alternating with the engines of the
+next table, medians, spread under 6 %). On 2026-11-10 the three rows of dynamic
+validation (streaming, roxmltree, BufferDoc, in that order here and below)
+measured 237 / 214 / 297 ms, alternating with a build of 0.3.1, which measured
+229 / 214 / 293 ms in the same session. All three rows were within what two
+builds differ by on this machine without doing different work, so the times did
+not separate 0.4.0 from 0.3.1. Counted in executed instructions, which repeat
+to a few tenths of a percent, the streaming and BufferDoc rows do about 2 %
+more work and the roxmltree row the same: quick-xml 0.42 checks every event
+for UTF-8 as it reads, which makes reading alone about a quarter slower than
+with 0.41
+([quick-xml issue 1039](https://github.com/tafia/quick-xml/issues/1039)), and
+reading is a small part of validation. regexml-fork 0.4 does not show
+here, as this schema has no patterns; a 990-item NF-e document, whose schema
+has 74, validates in 33 ms instead of 51 ms. The 0.3.1 table (2026-11-07 and
+-08) read 231 / 212 / 291 ms, the 0.3.0 table (2026-10-29) 322 / 279 / 357 ms,
+and on the same machine and toolchain 0.2.3 measures 296 / 252 / 325 ms.
+
+### Throughput against libxml2 and Xerces-J
+
+| Engine | Reads | `corpus100k`, 15.56 MB | | NF-e, 990 items, 0.73 MB | |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `xsd-schema`, generated tables (`check`) | streaming | 60.5 ms | 257.2 MB/s | 4.13 ms | 175.9 MB/s |
+| `xsd-schema`, generated tables (`validate`) | streaming | 60.7 ms | 256.4 MB/s | 4.37 ms | 166.5 MB/s |
+| `xsd-schema`, dynamic validation | streaming | 226.7 ms | 68.6 MB/s | 30.9 ms | 23.5 MB/s |
+| Xerces-J 2.12.2, after warm-up | streaming | 111.6 ms | 139.4 MB/s | 18.1 ms | 40.1 MB/s |
+| libxml2 2.9.13 | builds a tree | 102.3 ms | 152.2 MB/s | 12.6 ms | 57.5 MB/s |
+
+Measured in the same session as the table above: parse and validation of a
+document already in memory, the schema prepared off the clock (for the
+generated tables, by the build script; for the JVM, after 15 warm-up runs on
+`corpus100k` and 100 on NF-e), each engine in its own process, eight rounds
+alternating the engines, medians; the spread between the fastest and the
+slowest run is at most 2.6 % on `corpus100k` and 4.9 % on NF-e. The machine is
+an Apple M3 Pro on macOS 27.2.1, on AC power; Rust 1.99.1 (release builds),
+OpenJDK 17.0.13 (Temurin) for Xerces-J 2.12.2, libxml2 2.9.13. NF-e is the
+Brazilian e-invoice schema 4.00, whose types have many patterns, with a
+document of invented values. Every row validates XSD 1.0; libxml2 validates XSD
+1.0 only and builds a tree of the document. Both documents are valid, and the
+generated tables answered `Valid` in every run: a document they do not accept,
+or one that uses a construct they do not cover, also takes the dynamic
+validator, at the cost of the dynamic row. The generated tables decide validity
+only: no typed values and no PSVI. The module was built as a user builds it
+(`plan` and the default features), so its `validate` compiles the fallback
+schema set once per process before its first `Ok`: about 15 ms on NF-e, inside
+the 60 runs of that row.
 
 
 

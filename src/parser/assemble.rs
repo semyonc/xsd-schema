@@ -1179,15 +1179,16 @@ fn convert_override(
     // Override children should NOT inherit the overriding document's defaults.
     // Per F.2, they are conceptually placed into the overridden document D2',
     // so D2's blockDefault/finalDefault should apply instead. We assemble
-    // with empty defaults here; the correct defaults are applied later in
-    // `apply_override()` once D2 is known.
+    // with placeholders no attribute writes (so an explicit `block=""` or
+    // `final=""` is told apart from an absent one); the defaults replace them
+    // in `apply_override()` once D2 is known.
     let saved_block = std::mem::replace(
         &mut assembler.block_default,
-        crate::schema::model::DerivationSet::empty(),
+        crate::schema::model::OVERRIDE_BLOCK_UNSET,
     );
     let saved_final = std::mem::replace(
         &mut assembler.final_default,
-        crate::schema::model::DerivationSet::empty(),
+        crate::schema::model::OVERRIDE_FINAL_UNSET,
     );
 
     let result = convert_override_body(override_result, assembler);

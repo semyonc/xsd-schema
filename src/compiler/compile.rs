@@ -1326,38 +1326,6 @@ impl<'a> LazyBase<'a> {
     }
 }
 
-/// Recognize the XSD 1.0 empty-base xs:all + group-ref-to-all extension
-/// shape (mgO007, mgZ003) and produce its AllGroup matcher. Returns `None`
-/// when the shape doesn't apply, leaving the caller to fall through.
-#[cfg(feature = "xsd11")]
-fn try_xsd10_empty_base_all_extension(
-    ctx: &mut CompileContext<'_>,
-    schema_set: &SchemaSet,
-    type_def: &ComplexTypeDefData,
-    is_extension: bool,
-    base: &mut LazyBase<'_>,
-) -> NfaCompileResult<Option<ContentModelMatcher>> {
-    if !is_extension || !schema_set.is_xsd10() || base.def().is_none() {
-        return Ok(None);
-    }
-    match base.get()? {
-        ContentModelMatcher::AllGroup(model) if model.particles.is_empty() => {}
-        _ => return Ok(None),
-    }
-    let ComplexContentResult::Complex(def) = &type_def.content else {
-        return Ok(None);
-    };
-    let Some(particle) = def.particle.as_ref() else {
-        return Ok(None);
-    };
-    let Some(group_data) = resolve_top_level_all_group_ref(particle, schema_set) else {
-        return Ok(None);
-    };
-    Ok(Some(compile_top_level_all_group_ref_matcher(
-        ctx, schema_set, type_def, particle, group_data,
-    )?))
-}
-
 /// The explicit form of a symbolic `##other` / `##targetNamespace`
 /// constraint whose wildcard is declared in a schema document with target
 /// namespace `declared` (Structures §3.10.2.2: `##other` is "not" with the
@@ -1499,12 +1467,7 @@ fn compile_top_level_all_group_ref_matcher(
         model.outer_optional = true;
     }
     let base_matcher = ContentModelMatcher::AllGroup(model);
-    let open_content = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let open_content = resolve_open_content(schema_set, type_def);
     Ok(attach_open_content(schema_set, base_matcher, open_content))
 }
 
@@ -1535,12 +1498,7 @@ fn attach_own_open_content(
     type_def: &ComplexTypeDefData,
     matcher: ContentModelMatcher,
 ) -> ContentModelMatcher {
-    let open_content = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let open_content = resolve_open_content(schema_set, type_def);
     attach_open_content(schema_set, matcher, open_content)
 }
 
@@ -1647,12 +1605,7 @@ fn compile_all_group_extension_matcher(
         return Ok(None);
     };
 
-    let open_content = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let open_content = resolve_open_content(schema_set, type_def);
 
     // Determine what the extension adds — nothing for a particle with
     // minOccurs = maxOccurs = 0 (no component, §3.7.2 / §3.8.2; its explicit
@@ -1665,7 +1618,9 @@ fn compile_all_group_extension_matcher(
 
     match own_particle {
         None => {
-            // Extension adds only attributes — return base AllGroup directly
+            // Extension adds only attributes — return base AllGroup directly.
+            // (The caller takes an extension whose explicit content is empty
+            // before it asks here; this arm keeps the function whole.)
             let matcher = ContentModelMatcher::AllGroup(base_all_model);
             Ok(Some(attach_open_content(schema_set, matcher, open_content)))
         }
@@ -1786,10 +1741,11 @@ fn compile_nfa_matcher(
     schema_set: &SchemaSet,
     type_def: &ComplexTypeDefData,
     is_extension: bool,
+    own: bool,
     base: &mut LazyBase<'_>,
 ) -> NfaCompileResult<ContentModelMatcher> {
     let own_nfa = match &type_def.content {
-        ComplexContentResult::Complex(def) => match &def.particle {
+        ComplexContentResult::Complex(def) if own => match &def.particle {
             Some(particle) => {
                 ctx.resolved_particle_types = type_def.resolved_content_particle_types.to_vec();
                 ctx.resolved_particle_elements =
@@ -1799,7 +1755,9 @@ fn compile_nfa_matcher(
             }
             None => None,
         },
-        ComplexContentResult::Empty | ComplexContentResult::Simple(_) => None,
+        ComplexContentResult::Complex(_)
+        | ComplexContentResult::Empty
+        | ComplexContentResult::Simple(_) => None,
     };
 
     // For extensions, prepend the base type's content model. Capture base's effective
@@ -1844,8 +1802,13 @@ fn compile_nfa_matcher(
                         // attach_open_content(AllGroup, None) preserves it.
                         return Ok(attach_own_open_content(schema_set, type_def, base_matcher));
                     }
-                    // Extension has own particles — convert AllGroup to NFA for concat
-                    // (XSD 1.0 path; XSD 1.1 is handled above via compile_base_all_group)
+                    // The extension has content of its own after an all-group
+                    // base: a sequence of the two. The derivation checks
+                    // refuse that for a base all group with particles (All
+                    // Group Limited, both versions) and the XSD 1.1 merge is
+                    // compiled above, so the group converted here is an
+                    // empty one (a mixed or open `<xs:all/>` base), which the
+                    // conversion keeps exactly.
                     Some(all_group_to_nfa(model))
                 }
             }
@@ -1875,20 +1838,10 @@ fn compile_nfa_matcher(
             inherited_oc.as_ref(),
         )
     } else {
-        resolve_open_content(
-            schema_set,
-            &type_def.content,
-            type_def.open_content.as_ref(),
-            type_def.source.as_ref(),
-        )
+        resolve_open_content(schema_set, type_def)
     };
     #[cfg(not(feature = "xsd11"))]
-    let open_content = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let open_content = resolve_open_content(schema_set, type_def);
 
     Ok(attach_open_content(schema_set, base_matcher, open_content))
 }
@@ -1917,32 +1870,89 @@ fn compile_content_model_matcher_impl(
         return Ok(matcher);
     }
 
-    // An extension of a base whose {content type} has {variety} empty takes
-    // its own content as a restriction would: Structures 1.1 §3.4.2.3.3
-    // clause "4.2.1 If the {base type definition} is a simple type definition
-    // or is a complex type definition whose {content type}.{variety} = empty
-    // or simple, then a Content Type as per clause 4.1.1 and clause 4.1.2
-    // above" (XSD 1.0 §3.4.2 clause 3.2.2, "a pair as per clause 3.1.2
-    // above"). An all group there — inline or referenced — is the
-    // {particle} of the content type (All Group Limited clause 1.2), not a
-    // member of a sequence after the base's (empty) particle.
+    // XSD 1.0: the extension's content type as §3.4.2 decides it
+    // (`schema::content_type`, the determination the derivation checks use):
+    // clause 3.2.2, a base whose content type is empty (`<xs:all/>`,
+    // `<xs:sequence/>`, `<xs:choice minOccurs="0"/>`, no content, W3C mgZ003,
+    // mgO007), leaves the extension's own effective content, compiled as a
+    // restriction's would be, so an all group there (inline or referenced) is
+    // the content type's {particle} (All Group Limited clause 1.2) and gets the
+    // strict all-group matcher; clause 3.2.1, an empty effective content
+    // (also a particle with minOccurs = maxOccurs = 0), keeps the base's
+    // content type; clause 3.2.3 is the sequence of the two, where the
+    // derivation check has refused an all group on either side.
+    if is_extension && schema_set.is_xsd10() {
+        use crate::schema::content_type::{xsd10_extension, Xsd10Extension};
+        return match xsd10_extension(schema_set, type_def) {
+            Xsd10Extension::OwnContent => {
+                match compile_all_group_matcher(&mut ctx, schema_set, type_def, false)? {
+                    Some(matcher) => Ok(matcher),
+                    None => {
+                        compile_nfa_matcher(&mut ctx, schema_set, type_def, false, true, &mut base)
+                    }
+                }
+            }
+            Xsd10Extension::BaseContent => {
+                // The extension's own particle is no particle of its content
+                // type, but it is compiled all the same, so that errors in it
+                // (an unresolved group reference) are reported as before.
+                check_unused_own_particle(&mut ctx, type_def)?;
+                compile_nfa_matcher(&mut ctx, schema_set, type_def, true, false, &mut base)
+            }
+            Xsd10Extension::Sequence => {
+                compile_nfa_matcher(&mut ctx, schema_set, type_def, true, true, &mut base)
+            }
+        };
+    }
+
+    // XSD 1.1: an extension of a base whose {content type} has {variety}
+    // empty takes its own content as a restriction would: Structures 1.1
+    // §3.4.2.3.3 clause "4.2.1 If the {base type definition} is a simple type
+    // definition or is a complex type definition whose {content
+    // type}.{variety} = empty or simple, then a Content Type as per clause
+    // 4.1.1 and clause 4.1.2 above". An all group there — inline or
+    // referenced — is the {particle} of the content type (All Group Limited
+    // clause 1.2), not a member of a sequence after the base's (empty)
+    // particle.
     if is_extension && extends_empty_content(schema_set, type_def) {
         if let Some(matcher) = compile_all_group_matcher(&mut ctx, schema_set, type_def, false)? {
             return Ok(matcher);
         }
-        return compile_nfa_matcher(&mut ctx, schema_set, type_def, false, &mut base);
+        return compile_nfa_matcher(&mut ctx, schema_set, type_def, false, true, &mut base);
     }
 
-    // XSD 1.0: empty-base xs:all extended via a top-level group reference to
-    // an xs:all. Without this branch the xsd11-feature path below would
-    // reject the schema even when the SchemaSet runs in XSD 1.0 mode
-    // (mgO007, mgZ003). Per §3.4.2.2 / §3.8 cos-all-limited, the empty base
-    // contributes nothing so the result is the extension's own all-group.
-    #[cfg(feature = "xsd11")]
-    if let Some(matcher) =
-        try_xsd10_empty_base_all_extension(&mut ctx, schema_set, type_def, is_extension, &mut base)?
-    {
-        return Ok(matcher);
+    // XSD 1.1: an extension whose ·explicit content· is empty has its base's
+    // content model. Structures 1.1 §3.4.2.3.3: the explicit content is empty
+    // when "2.1.1 There is no <group>, <all>, <choice> or <sequence> among the
+    // [children]; 2.1.2 There is an <all> or <sequence> among the [children]
+    // with no [children] of its own excluding <annotation>; 2.1.3 There is
+    // among the [children] a <choice> element whose minOccurs [attribute] has
+    // the ·actual value· 0 and which has no [children] of its own except for
+    // <annotation>; 2.1.4 The <group>, <all>, <choice> or <sequence> element
+    // among the [children] has a maxOccurs [attribute] with an ·actual value·
+    // of 0". Then "4.2.2 If the {base type definition} is a complex type
+    // definition whose {content type}.{variety} = element-only or mixed and
+    // the ·effective content· is empty, then {base type definition}.{content
+    // type}"; for a mixed extension the effective content is an empty
+    // sequence (clause 3.1.1), and the particle is the ·base particle· itself
+    // over an all group (clause 4.2.3.1) or a sequence of it and that empty
+    // sequence (clause 4.2.3.3): the base's content model in every case.
+    //
+    // The decision reads the extension's content, not whether a particle
+    // was kept: one with maxOccurs="0" stays in the type when a declaration
+    // in it has yet to be checked (a `default`, a `fixed`, a group
+    // reference). Taking it for content of the extension would send an
+    // all-group base through the general matcher, which keeps none of an all
+    // group's constraints. The kept particle is still compiled, for its
+    // errors only and as a type's own content is: an all group (inline or
+    // referenced) by the all-group path, which checks its occurrence range
+    // and leaves one that occurs zero times alone, anything else as a
+    // particle.
+    if is_extension && type_def.content.is_empty() {
+        if compile_all_group_matcher(&mut ctx, schema_set, type_def, false)?.is_none() {
+            check_unused_own_particle(&mut ctx, type_def)?;
+        }
+        return compile_nfa_matcher(&mut ctx, schema_set, type_def, true, false, &mut base);
     }
 
     // XSD 1.1: extension from an all-group base type — produce the all-group
@@ -1959,7 +1969,34 @@ fn compile_content_model_matcher_impl(
     }
 
     // Standard NFA path (sequences, choices, named group refs, extensions)
-    compile_nfa_matcher(&mut ctx, schema_set, type_def, is_extension, &mut base)
+    compile_nfa_matcher(
+        &mut ctx,
+        schema_set,
+        type_def,
+        is_extension,
+        true,
+        &mut base,
+    )
+}
+
+/// Compile the own particle of an extension whose content type holds none of
+/// it (its explicit content is empty: `maxOccurs="0"`, a compositor without
+/// children), for the errors the compilation reports: an unresolved group
+/// reference, an occurrence range with minOccurs above maxOccurs. The
+/// result is not part of the content model.
+fn check_unused_own_particle(
+    ctx: &mut CompileContext<'_>,
+    type_def: &ComplexTypeDefData,
+) -> NfaCompileResult<()> {
+    if let ComplexContentResult::Complex(def) = &type_def.content {
+        if let Some(particle) = &def.particle {
+            ctx.resolved_particle_types = type_def.resolved_content_particle_types.to_vec();
+            ctx.resolved_particle_elements = type_def.resolved_content_particle_elements.to_vec();
+            ctx.content_flat_idx = Some(0);
+            ctx.compile_particle(particle)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `type_def`'s {base type definition} is a complex type whose
@@ -1989,12 +2026,7 @@ fn effective_open_content_for_extension(
     base_target_ns: Option<NameId>,
     inherited: Option<&OpenContent>,
 ) -> Option<OpenContent> {
-    let own_oc = resolve_open_content(
-        schema_set,
-        &type_def.content,
-        type_def.open_content.as_ref(),
-        type_def.source.as_ref(),
-    );
+    let own_oc = resolve_open_content(schema_set, type_def);
     match own_oc {
         // Clause 6.1: own OC absent or mode="none" → inherit base OC.
         None => inherited.cloned(),
@@ -2199,10 +2231,11 @@ fn attach_open_content(
 
 fn resolve_open_content(
     schema_set: &SchemaSet,
-    content: &ComplexContentResult,
-    explicit: Option<&OpenContentResult>,
-    source: Option<&SourceRef>,
+    type_def: &ComplexTypeDefData,
 ) -> Option<OpenContent> {
+    let content = &type_def.content;
+    let explicit = type_def.open_content.as_ref();
+    let source = type_def.source.as_ref();
     if !schema_set.is_xsd11() {
         return None;
     }
@@ -2236,7 +2269,7 @@ fn resolve_open_content(
     // AND effective mixed = false (step 3.1.2). When mixed=true, an empty
     // explicit content promotes to a non-empty mixed content type, so
     // appliesToEmpty=false should still attach the OC.
-    if !default.applies_to_empty && content.explicit_content_type_is_empty() {
+    if !default.applies_to_empty && type_def.explicit_content_type_is_empty(schema_set) {
         return None;
     }
 

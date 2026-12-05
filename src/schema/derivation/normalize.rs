@@ -105,6 +105,10 @@ struct ParticleNormalizer<'a> {
     resolved_types: &'a [Option<TypeKey>],
     flat_index: usize,
     depth: usize,
+    /// The named model group whose particles are being normalized: a
+    /// redefining group's reference to itself is its original
+    /// (`SchemaSet::model_group_ref_within`).
+    within: Option<crate::ids::ModelGroupKey>,
 }
 
 const MAX_PARTICLE_RESTRICTION_DEPTH: usize = 100;
@@ -121,6 +125,7 @@ impl<'a> ParticleNormalizer<'a> {
             resolved_types,
             flat_index: 0,
             depth: 0,
+            within: None,
         }
     }
 
@@ -269,7 +274,7 @@ impl<'a> ParticleNormalizer<'a> {
         if let Some(ref_name) = &group.ref_name {
             let group_key = self
                 .schema_set
-                .lookup_model_group(ref_name.namespace, ref_name.local_name)
+                .model_group_ref_within(self.within, ref_name.namespace, ref_name.local_name)
                 .ok_or_else(|| SchemaError::internal("model group reference was not resolved"))?;
             let group_data = self
                 .schema_set
@@ -285,6 +290,7 @@ impl<'a> ParticleNormalizer<'a> {
                 &group_data.resolved_particle_types,
             );
             nested.depth = self.depth;
+            nested.within = Some(group_key);
             let particles = group_data
                 .particles
                 .iter()
@@ -506,16 +512,14 @@ pub(super) fn normalize_type_particle(
 /// Normalize a top-level named model group into a `NormalizedParticle` for
 /// §src-redefine 6.2.2 restriction comparisons.
 ///
-/// **Chain-of-redefine caveat**: when called on an original whose own
-/// particles include `group-ref`s, those refs are resolved via
-/// `schema_set.lookup_model_group` inside [`ParticleNormalizer::normalize_group`]
-/// — which returns the *currently bound* version. For a chain
-/// `orig → v1 → v2`, v1's inner group-refs resolve to whatever the
-/// current namespace binding is, not to what v1 saw at creation time. This
-/// is a pre-existing limitation shared with the complex-type restriction
-/// path; it is not fixed here.
+/// `group_key` is the group's own key: its particles are walked as the
+/// group's, so a self-reference among them (the group is itself a
+/// redefinition, `orig → v1 → v2` with `v1` referring to itself) is its
+/// original (`SchemaSet::model_group_ref_within`), not the group under
+/// check that now holds the name. Other references resolve by name.
 pub(super) fn normalize_model_group_as_particle(
     schema_set: &SchemaSet,
+    group_key: crate::ids::ModelGroupKey,
     group_data: &crate::arenas::ModelGroupData,
 ) -> SchemaResult<NormalizedParticle> {
     let compositor = group_data
@@ -527,6 +531,7 @@ pub(super) fn normalize_model_group_as_particle(
         group_data.target_namespace,
         &group_data.resolved_particle_types,
     );
+    normalizer.within = Some(group_key);
     let particles = group_data
         .particles
         .iter()

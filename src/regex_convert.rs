@@ -21,10 +21,34 @@ use crate::regex_xsd_unicode::{
 };
 use crate::schema::model::XsdVersion;
 
+/// XML 1.0 (fifth edition) `NameStartChar`, written for a `regex` class (the
+/// `:` as `\x3A`, which would otherwise start `[:name:]` after a `[`).
+const XML_NAME_START: &str = r"\x3AA-Z_a-z\x{C0}-\x{D6}\x{D8}-\x{F6}\x{F8}-\x{2FF}\x{370}-\x{37D}\x{37F}-\x{1FFF}\x{200C}-\x{200D}\x{2070}-\x{218F}\x{2C00}-\x{2FEF}\x{3001}-\x{D7FF}\x{F900}-\x{FDCF}\x{FDF0}-\x{FFFD}\x{10000}-\x{EFFFF}";
+
+/// The rest of XML 1.0 (fifth edition) `NameChar`.
+const XML_NAME_REST: &str = r"\-.0-9\x{B7}\x{300}-\x{36F}\x{203F}-\x{2040}";
+
+// The ASCII members of `XML_NAME_START` (`:`, `A-Z`, `_`, `a-z`) and of
+// `XML_NAME_REST` (`-`, `.`, `0-9`), and the ASCII characters that are not
+// name start characters, and not name characters: the plan's pattern tables
+// write `\i`, `\I`, `\c` and `\C` from them (`name_class`).
+#[cfg(feature = "plan-build")]
+const ASCII_NAME_START: &str = r"\x3AA-Z_a-z";
+#[cfg(feature = "plan-build")]
+const ASCII_NAME_REST: &str = r"\-.0-9";
+#[cfg(feature = "plan-build")]
+const ASCII_NOT_NAME_START: &str = r"\x00-\x39\x3B-\x40\x5B-\x5E\x60\x7B-\x7F";
+#[cfg(feature = "plan-build")]
+const ASCII_NOT_NAME: &str = r"\x00-\x2C\x2F\x3B-\x40\x5B-\x5E\x60\x7B-\x7F";
+
 /// Options for pattern conversion.
 #[derive(Debug, Clone, Copy)]
 pub struct ConvertOptions {
-    /// Whether to anchor the pattern with `^...$` (XSD = true, XPath = false)
+    /// Whether the pattern is an XSD pattern (true) or an XPath expression
+    /// (false). An XSD pattern is matched as a whole: the translation anchors
+    /// the whole expression, all its branches, at both ends, and writes `^`
+    /// and `$` outside a character class as the ordinary characters they are
+    /// there. An XPath expression is not anchored, and `^` and `$` anchor.
     pub anchor: bool,
     /// XSD version — selects `\p{X}` lowering. `V1_0` expands recognized
     /// general-category names to Unicode-3.0 ranges; `V1_1` passes through.
@@ -168,10 +192,11 @@ fn strip_inline_comments(pattern: &str) -> String {
 /// Convert XSD/XPath regex pattern to Rust regex syntax.
 ///
 /// Handles XSD-specific character class escapes:
-/// - `\i` -> `[A-Za-z_:]` (XML initial name character)
-/// - `\I` -> `[^A-Za-z_:]` (not initial name character)
-/// - `\c` -> `[A-Za-z0-9._:\-]` (XML name character)
-/// - `\C` -> `[^A-Za-z0-9._:\-]` (not name character)
+/// - `\i`, `\I` -> the XML name start characters and their complement
+/// - `\c`, `\C` -> the XML name characters and their complement
+/// - `\s`, `\S` -> `[\x20\t\n\r]` and its complement (`regex`'s `\s` is
+///   Unicode `White_Space`)
+/// - `.` in a pattern -> `[^\n\r]` (`regex`'s `.` leaves out LF only)
 ///
 /// Block escapes `\p{IsX}` / `\P{IsX}` are written out as the code-point
 /// ranges of block `X`, which the `regex` crate cannot name, and a character
@@ -184,6 +209,17 @@ fn strip_inline_comments(pattern: &str) -> String {
 /// name under `V1_0` included, are passed through verbatim for the regex
 /// engine to judge.
 ///
+/// An XSD pattern (`options.anchor`) is matched against the whole value:
+/// "the regular expression language defined here implicitly anchors all
+/// regular expressions at the head and tail" (XSD 1.0 Part 2 Appendix F, XSD
+/// 1.1 Appendix G), and a regular expression is "branch ( '|' branch )*", so
+/// the anchors hold every branch: `a|ab` becomes `^(?:^a|ab$)$`, which
+/// `is_match` reads as the two values `a` and `ab`. `^` and `$` outside a
+/// character class are normal characters in both grammars ("\[10\] Char ::=
+/// \[^.\\?*+()|#x5B#x5D\]", "\[73\] NormalChar ::= \[^.\\?*+{}()|#x5B#x5D\]")
+/// and are written escaped. An XPath expression (not `anchor`) is not
+/// anchored, and `^` and `$` keep their meaning as anchors there.
+///
 /// # Arguments
 /// - `pattern`: The XSD/XPath regex pattern
 /// - `options`: Conversion options (anchoring, XSD version)
@@ -191,7 +227,48 @@ fn strip_inline_comments(pattern: &str) -> String {
 /// # Returns
 /// A pattern in the syntax of the `regex` crate.
 pub fn convert_xml_pattern(pattern: &str, options: ConvertOptions) -> String {
-    convert(pattern, options).0
+    convert(
+        pattern,
+        options,
+        Carets::for_options(options),
+        NameClasses::Xml,
+    )
+    .0
+}
+
+/// How `\i`, `\I`, `\c` and `\C` are written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameClasses {
+    /// As XML's name characters: the pattern facets.
+    Xml,
+    /// As classes equal to XML's on ASCII (`name_class`): the plan's pattern
+    /// tables, which trust these escapes on ASCII only
+    /// (`plan::alphabet::trusted`). Written out in full, the classes make the
+    /// tables' determinization of counted repetitions, such as
+    /// `\c{3,6}://(\c{1,10}\.){1,3}\c{3}`, pass its size limit.
+    #[cfg(feature = "plan-build")]
+    Ascii,
+}
+
+/// How `^` and `$` outside a character class are written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carets {
+    /// As the characters themselves: XSD patterns.
+    Literal,
+    /// As anchors: XPath expressions, and the patterns of
+    /// `RegexCompat::LenientMs`, which reads them the way .NET does.
+    Anchors,
+}
+
+impl Carets {
+    /// The reading of an XSD pattern (`anchor`) or an XPath expression.
+    fn for_options(options: ConvertOptions) -> Self {
+        if options.anchor {
+            Carets::Literal
+        } else {
+            Carets::Anchors
+        }
+    }
 }
 
 /// [`convert_xml_pattern`], with two kinds of mistake reported as errors
@@ -211,7 +288,45 @@ pub(crate) fn try_convert_xml_pattern(
     pattern: &str,
     options: ConvertOptions,
 ) -> Result<String, String> {
-    match convert(pattern, options) {
+    match convert(
+        pattern,
+        options,
+        Carets::for_options(options),
+        NameClasses::Xml,
+    ) {
+        (converted, None) => Ok(converted),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// [`try_convert_xml_pattern`] with `\i`, `\I`, `\c` and `\C` written as
+/// their ASCII members: the text the plan's pattern tables are built from.
+#[cfg(feature = "plan-build")]
+pub(crate) fn try_convert_xml_pattern_ascii_names(
+    pattern: &str,
+    options: ConvertOptions,
+) -> Result<String, String> {
+    match convert(
+        pattern,
+        options,
+        Carets::for_options(options),
+        NameClasses::Ascii,
+    ) {
+        (converted, None) => Ok(converted),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// [`try_convert_xml_pattern`] for a pattern facet under
+/// `RegexCompat::LenientMs`: the whole value is still matched, but `^` and `$`
+/// outside a class are anchors, as .NET reads them (see
+/// [`lenient_ms_preprocess`]).
+#[cfg_attr(feature = "xsd11", allow(dead_code))]
+pub(crate) fn try_convert_lenient_pattern(
+    pattern: &str,
+    options: ConvertOptions,
+) -> Result<String, String> {
+    match convert(pattern, options, Carets::Anchors, NameClasses::Xml) {
         (converted, None) => Ok(converted),
         (_, Some(error)) => Err(error),
     }
@@ -225,13 +340,29 @@ struct OpenClass {
     content_start: usize,
     /// Whether it is a negative character group (`[^…]`).
     negated: bool,
+    /// Whether it is the subtrahend of a class subtraction (`-[…]`).
+    subtrahend: bool,
 }
 
 /// [`convert_xml_pattern`], also returning the first mistake
 /// [`try_convert_xml_pattern`] reports (the converted text carries it as
 /// written).
-fn convert(pattern: &str, options: ConvertOptions) -> (String, Option<String>) {
-    let extra_capacity = if options.anchor { 4 } else { 0 };
+///
+/// An anchored pattern is written as `^(?:^…$)$`: the inner text is what the
+/// translation wrote before it grouped the branches (`^` + the converted
+/// pattern + `$`), so the `regex` crate accepts the texts it accepted then
+/// (up to its size and nesting limits, which the group moves by a little). A
+/// pattern whose parentheses do not pair up is left ungrouped, `^…$`, which
+/// the `regex` crate refuses as before (the group would pair them), and so is
+/// one with a `(?…x…)` flag group, no XSD syntax, whose `#` comments would
+/// swallow the group's end.
+fn convert(
+    pattern: &str,
+    options: ConvertOptions,
+    carets: Carets,
+    names: NameClasses,
+) -> (String, Option<String>) {
+    let extra_capacity = if options.anchor { 8 } else { 0 };
     // Under V1_0, `\d` / `\D` / `\w` / `\W` and `\p{X}` expand to multi-KB
     // explicit ranges; over-allocate to avoid repeated reallocations
     // (mirrors `rewrite_xsd10_category_escapes` at line 184).
@@ -249,31 +380,53 @@ fn convert(pattern: &str, options: ConvertOptions) -> (String, Option<String>) {
     // The character classes open at this point, innermost last: the
     // subtrahend of a class subtraction is a class inside the class.
     let mut classes: Vec<OpenClass> = Vec::new();
+    // A subtraction operator was just written: the next `[` opens its
+    // subtrahend.
+    let mut subtraction = false;
+    // A subtrahend was just closed: its class must close now.
+    let mut after_subtrahend = false;
+    // Groups open outside classes, and whether a `)` ever closed one that was
+    // not open.
+    let mut depth = 0usize;
+    let mut unpaired = false;
+    // A `(?…x…)` flag group (no XSD syntax; the `regex` crate's verbose mode,
+    // where `#` starts a comment that would swallow the closing `)$`).
+    let mut verbose = false;
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         let in_class = !classes.is_empty();
+        if std::mem::take(&mut after_subtrahend) && ch != ']' {
+            error.get_or_insert_with(|| {
+                "a character class subtraction must be the last part of its class".to_string()
+            });
+        }
         if ch == '\\' {
             let Some(&next) = chars.peek() else {
                 result.push('\\');
                 continue;
             };
             match next {
-                // XSD-specific character class escapes
-                'i' => {
+                // XSD-specific character class escapes: `\i` the XML name
+                // start characters, `\c` the name characters (Datatypes
+                // §G.4.2.5, "the set of initial name characters, those
+                // ·matched· by NameStartChar in [XML]", "the set of name
+                // characters, those ·matched· by NameChar"), as XML 1.0
+                // fifth edition lists them — the tables the `xsd11` engine
+                // uses (the plan's pattern tables write their ASCII members,
+                // `NameClasses::Ascii`); `\s` the four XML white-space characters
+                // (`[#x20\t\n\r]`), not the `regex` crate's Unicode
+                // white space.
+                'i' | 'I' | 'c' | 'C' => {
                     chars.next();
-                    result.push_str(r"[A-Za-z_:]");
+                    result.push_str(&name_class(next, names, &classes));
                 }
-                'I' => {
+                's' => {
                     chars.next();
-                    result.push_str(r"[^A-Za-z_:]");
+                    result.push_str(r"[\x20\t\n\r]");
                 }
-                'c' => {
+                'S' => {
                     chars.next();
-                    result.push_str(r"[A-Za-z0-9._:\-]");
-                }
-                'C' => {
-                    chars.next();
-                    result.push_str(r"[^A-Za-z0-9._:\-]");
+                    result.push_str(r"[^\x20\t\n\r]");
                 }
                 // XSD 1.0 multi-character class escapes \d, \D, \w, \W —
                 // expand to explicit Unicode-3.0 ranges so the regex engine
@@ -289,8 +442,8 @@ fn convert(pattern: &str, options: ConvertOptions) -> (String, Option<String>) {
                     chars.next();
                 }
                 // Standard escapes - pass through
-                'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'n' | 'r' | 't' | '\\' | '|' | '.' | '?'
-                | '*' | '+' | '{' | '}' | '(' | ')' | '[' | ']' | '^' | '$' | '-' => {
+                'd' | 'D' | 'w' | 'W' | 'n' | 'r' | 't' | '\\' | '|' | '.' | '?' | '*' | '+'
+                | '{' | '}' | '(' | ')' | '[' | ']' | '^' | '$' | '-' => {
                     result.push('\\');
                     result.push(next);
                     chars.next();
@@ -316,6 +469,15 @@ fn convert(pattern: &str, options: ConvertOptions) -> (String, Option<String>) {
                 }
             }
         } else if ch == '[' {
+            // Inside a class, a `[` opens the subtrahend of a subtraction and
+            // nothing else (XSD has no nested classes; the `regex` crate
+            // would read one as a union).
+            let subtrahend = std::mem::take(&mut subtraction);
+            if in_class && !subtrahend {
+                error.get_or_insert_with(|| {
+                    "a '[' inside a character class must start a subtraction ('-[')".to_string()
+                });
+            }
             let negated = chars.next_if_eq(&'^').is_some();
             let start = result.len();
             result.push_str(if negated { "[^" } else { "[" });
@@ -323,29 +485,135 @@ fn convert(pattern: &str, options: ConvertOptions) -> (String, Option<String>) {
                 start,
                 content_start: result.len(),
                 negated,
+                subtrahend,
             });
         } else if ch == ']' {
-            if classes
-                .pop()
-                .is_some_and(|open| result.len() == open.content_start)
-            {
-                error.get_or_insert_with(|| "empty character class".to_string());
+            if let Some(open) = classes.pop() {
+                if result.len() == open.content_start {
+                    error.get_or_insert_with(|| "empty character class".to_string());
+                }
+                after_subtrahend = open.subtrahend;
             }
             result.push(']');
         } else if ch == '-' && in_class {
-            push_class_hyphen(&mut result, &mut classes, &chars, &mut error);
+            subtraction = push_class_hyphen(&mut result, &mut classes, &chars, &mut error);
+        } else if in_class {
+            push_class_char(&mut result, &classes, ch);
         } else {
+            match ch {
+                '^' | '$' if carets == Carets::Literal => result.push('\\'),
+                '(' => {
+                    depth += 1;
+                    let mut flags = chars.clone();
+                    if flags.next_if_eq(&'?').is_some()
+                        && flags
+                            .take_while(|c| c.is_ascii_alphabetic() || *c == '-')
+                            .any(|c| c == 'x')
+                    {
+                        verbose = true;
+                    }
+                }
+                ')' => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => unpaired = true,
+                },
+                // XSD's `.` is every character but LF and CR (Datatypes
+                // §G.4.2.5: "[^\n\r]"); the `regex` crate's leaves out LF
+                // only, as XPath's does (outside dot-all mode).
+                '.' if options.anchor => {
+                    result.push_str(r"[^\n\r]");
+                    continue;
+                }
+                _ => {}
+            }
             result.push(ch);
         }
     }
 
     if options.anchor {
         result.push('$');
+        if depth == 0 && !unpaired && !verbose {
+            result.insert_str(0, "^(?:");
+            result.push_str(")$");
+        }
     }
     (result, error)
 }
 
-/// Convert a `-` inside a character class.
+/// Copy a character of a character class that is not a `-`, written so that
+/// the `regex` crate reads it as that one character. Its class syntax has
+/// more than XSD's: `&&` (intersection) and `~~` (symmetric difference), so a
+/// `&` or `~` is escaped; and `[:name:]` / `[:^name:]` (an ASCII class), so a
+/// `:` that starts a class is written as `\x3A`. XSD reads all three as
+/// themselves (a `[` inside a class only starts a subtraction there, and
+/// `[:alpha:]` is the class of `:`, `a`, `l`, `p`, `h`).
+fn push_class_char(out: &mut String, classes: &[OpenClass], ch: char) {
+    match ch {
+        '&' => out.push_str(r"\&"),
+        '~' => out.push_str(r"\~"),
+        ':' if classes
+            .last()
+            .is_some_and(|open| out.len() == open.content_start) =>
+        {
+            out.push_str(r"\x3A")
+        }
+        _ => out.push(ch),
+    }
+}
+
+/// The class `convert` writes for `\i`, `\I`, `\c` or `\C` (`escape`) inside
+/// the open `classes`.
+///
+/// `NameClasses::Xml`: XML's name start characters or name characters, or
+/// their complement. `NameClasses::Ascii` (the plan's tables): a class equal
+/// to that one on ASCII, and past ASCII empty where the escape adds to the
+/// language and full where it takes away from it — inside an odd number of
+/// classes that are negated or are a subtrahend (not both; a class's `^`
+/// covers its group only, and [`push_class_hyphen`] clears `negated` when the
+/// subtraction starts). So a table's language is the facet's on ASCII and
+/// never larger than the facet's, wherever the escape's class is read as a
+/// class: the `regex` crate takes it apart where it ends a range (`[!-\C]`, no
+/// XSD syntax), and the plan builds no table for such a pattern
+/// (`plan::alphabet::classify`).
+#[cfg_attr(not(feature = "plan-build"), allow(unused_variables))]
+fn name_class(escape: char, names: NameClasses, classes: &[OpenClass]) -> String {
+    let start = matches!(escape, 'i' | 'I');
+    let complement = matches!(escape, 'I' | 'C');
+    match names {
+        NameClasses::Xml => {
+            let caret = if complement { "^" } else { "" };
+            if start {
+                format!("[{caret}{XML_NAME_START}]")
+            } else {
+                format!("[{caret}{XML_NAME_START}{XML_NAME_REST}]")
+            }
+        }
+        #[cfg(feature = "plan-build")]
+        NameClasses::Ascii => {
+            let members = if start {
+                ASCII_NAME_START.to_string()
+            } else {
+                format!("{ASCII_NAME_START}{ASCII_NAME_REST}")
+            };
+            let takes_away = classes
+                .iter()
+                .filter(|open| open.negated != open.subtrahend)
+                .count()
+                % 2
+                == 1;
+            match (complement, takes_away) {
+                (false, false) => format!("[{members}]"),
+                (false, true) => format!("[{members}\\x{{80}}-\\x{{10FFFF}}]"),
+                (true, false) if start => format!("[{ASCII_NOT_NAME_START}]"),
+                (true, false) => format!("[{ASCII_NOT_NAME}]"),
+                (true, true) => format!("[^{members}]"),
+            }
+        }
+    }
+}
+
+/// Convert a `-` inside a character class; `true` when it is the
+/// subtraction operator, so that the next `[` opens the subtrahend.
 ///
 /// XSD 1.1 §G.4.2 \[76\]: "A '-' character is recognized as a subtraction
 /// operator (and hence, as terminating the posCharGroup or negCharGroup) if
@@ -357,13 +625,15 @@ fn convert(pattern: &str, options: ConvertOptions) -> (String, Option<String>) {
 /// and `-` minus `b`) is escaped, since `regex` reads `---` otherwise. Any
 /// other hyphen is copied. A `-[` with no member before it is an `error`
 /// (the group before a subtraction is not empty, and a `[` is no member);
-/// its hyphen is copied.
+/// its hyphen is copied. Two hyphens in a row are an `error` unless the
+/// second is the operator (`regex` reads `--` as a set difference, and
+/// regexml refuses it in either version of the grammar).
 fn push_class_hyphen(
     out: &mut String,
     classes: &mut [OpenClass],
     rest: &std::iter::Peekable<std::str::Chars<'_>>,
     error: &mut Option<String>,
-) {
+) -> bool {
     let mut ahead = rest.clone();
     match (ahead.next(), ahead.next()) {
         (Some('['), _)
@@ -375,6 +645,7 @@ fn push_class_hyphen(
                 "a character class subtraction needs a character group before its '-'".to_string()
             });
             out.push('-');
+            false
         }
         (Some('['), _) => {
             if let Some(open) = classes.last_mut().filter(|open| open.negated) {
@@ -384,9 +655,23 @@ fn push_class_hyphen(
                 open.negated = false;
             }
             out.push_str("--");
+            true
         }
-        (Some('-'), Some('[')) => out.push_str(r"\-"),
-        _ => out.push('-'),
+        (Some('-'), Some('[')) => {
+            out.push_str(r"\-");
+            false
+        }
+        (Some('-'), _) => {
+            error.get_or_insert_with(|| {
+                "two hyphens in a row inside a character class ('--') are no XSD syntax".to_string()
+            });
+            out.push('-');
+            false
+        }
+        _ => {
+            out.push('-');
+            false
+        }
     }
 }
 
@@ -870,19 +1155,24 @@ mod tests {
     #[test]
     fn test_initial_name_char_escape() {
         let result = convert_xml_pattern(r"\i", ConvertOptions::xpath());
-        assert_eq!(result, r"[A-Za-z_:]");
+        assert_eq!(result, format!("[{XML_NAME_START}]"));
         let regex = Regex::new(&result).unwrap();
         assert!(regex.is_match("A"));
         assert!(regex.is_match("_"));
+        assert!(regex.is_match(":"));
+        assert!(regex.is_match("\u{e9}"));
+        assert!(regex.is_match("\u{1680}"));
         assert!(!regex.is_match("1"));
+        assert!(!regex.is_match("\u{b7}"));
     }
 
     #[test]
     fn test_not_initial_name_char_escape() {
         let result = convert_xml_pattern(r"\I", ConvertOptions::xpath());
-        assert_eq!(result, r"[^A-Za-z_:]");
+        assert_eq!(result, format!("[^{XML_NAME_START}]"));
         let regex = Regex::new(&result).unwrap();
         assert!(!regex.is_match("A"));
+        assert!(!regex.is_match("\u{e9}"));
         assert!(regex.is_match("1"));
         assert!(regex.is_match(" "));
     }
@@ -890,28 +1180,99 @@ mod tests {
     #[test]
     fn test_name_char_escape() {
         let result = convert_xml_pattern(r"\c", ConvertOptions::xpath());
-        assert_eq!(result, r"[A-Za-z0-9._:\-]");
+        assert_eq!(result, format!("[{XML_NAME_START}{XML_NAME_REST}]"));
         let regex = Regex::new(&result).unwrap();
         assert!(regex.is_match("A"));
         assert!(regex.is_match("1"));
         assert!(regex.is_match("-"));
+        assert!(regex.is_match("\u{b7}"));
+        assert!(regex.is_match("\u{300}"));
         assert!(!regex.is_match(" "));
+        assert!(!regex.is_match("\u{a0}"));
     }
 
     #[test]
     fn test_not_name_char_escape() {
         let result = convert_xml_pattern(r"\C", ConvertOptions::xpath());
-        assert_eq!(result, r"[^A-Za-z0-9._:\-]");
+        assert_eq!(result, format!("[^{XML_NAME_START}{XML_NAME_REST}]"));
         let regex = Regex::new(&result).unwrap();
         assert!(!regex.is_match("A"));
         assert!(!regex.is_match("1"));
         assert!(regex.is_match(" "));
+        assert!(regex.is_match("\u{a0}"));
     }
 
     #[test]
     fn test_xsd_anchoring() {
         let result = convert_xml_pattern("abc", ConvertOptions::xsd());
-        assert_eq!(result, "^abc$");
+        assert_eq!(result, "^(?:^abc$)$");
+    }
+
+    /// An XSD pattern is matched as a whole, all its branches together
+    /// (XSD 1.0 Part 2 Appendix F: "\[1\] regExp ::= branch ( '|' branch )*",
+    /// implicitly anchored "at the head and tail"); a branch may be empty.
+    #[test]
+    fn test_xsd_anchoring_holds_every_branch() {
+        for options in [ConvertOptions::xsd(), ConvertOptions::xsd_v1_0()] {
+            let full = |pattern: &str| Regex::new(&convert_xml_pattern(pattern, options)).unwrap();
+            let r = full("a|ab");
+            assert!(r.is_match("a") && r.is_match("ab"));
+            assert!(!r.is_match("abc") && !r.is_match("xab"));
+            let r = full(r"\d{5}|\d{5}-\d{4}");
+            assert!(r.is_match("12345") && r.is_match("12345-6789"));
+            assert!(!r.is_match("12345-67") && !r.is_match("x12345-6789"));
+            let r = full("a|");
+            assert!(r.is_match("") && r.is_match("a") && !r.is_match("aa"));
+            let r = full("(|a)b");
+            assert!(r.is_match("b") && r.is_match("ab") && !r.is_match("aab"));
+        }
+    }
+
+    /// `^` and `$` outside a class are characters in an XSD pattern ("\[10\]
+    /// Char ::= \[^.\\?*+()|#x5B#x5D\]") and anchors in an XPath expression or
+    /// under `LenientMs`.
+    #[test]
+    fn test_carets_by_dialect() {
+        let r = Regex::new(&convert_xml_pattern("^a$|b", ConvertOptions::xsd())).unwrap();
+        assert!(r.is_match("^a$") && r.is_match("b"));
+        assert!(!r.is_match("a") && !r.is_match("^a$b"));
+        let r = Regex::new(&convert_xml_pattern("[$^]x$", ConvertOptions::xsd())).unwrap();
+        assert!(r.is_match("$x$") && r.is_match("^x$") && !r.is_match("$x"));
+        let r = Regex::new(&convert_xml_pattern("^a", ConvertOptions::xpath())).unwrap();
+        assert!(r.is_match("ab") && !r.is_match("ba"));
+        let lenient = try_convert_lenient_pattern("^abc$|d", ConvertOptions::xsd()).unwrap();
+        let r = Regex::new(&lenient).unwrap();
+        assert!(r.is_match("abc") && r.is_match("d"));
+        assert!(!r.is_match("^abc$") && !r.is_match("abcd"));
+    }
+
+    /// A `(?…x…)` flag group (the `regex` crate's verbose mode, no XSD syntax)
+    /// is not grouped either: a `#` comment there runs to the end of the text
+    /// and would swallow the group's end. The text is what it was before.
+    #[test]
+    fn test_verbose_flag_group_stays_ungrouped() {
+        assert_eq!(
+            convert_xml_pattern("(?x)a#c", ConvertOptions::xsd()),
+            "^(?x)a#c$"
+        );
+        assert!(Regex::new(&convert_xml_pattern("(?x)a#c", ConvertOptions::xsd())).is_ok());
+        let lenient =
+            try_convert_lenient_pattern(r"(?x) \d+ # digits", ConvertOptions::xsd()).unwrap();
+        assert!(Regex::new(&lenient).is_ok(), "{lenient}");
+    }
+
+    /// Unpaired parentheses are not grouped (the group would pair them): the
+    /// `regex` crate refuses the text as it did before the branches were
+    /// grouped.
+    #[test]
+    fn test_unpaired_parentheses_stay_refused() {
+        for pattern in ["a)|(b", "(a", "a)", ")("] {
+            let text = convert_xml_pattern(pattern, ConvertOptions::xsd());
+            assert!(Regex::new(&text).is_err(), "{pattern:?}: {text}");
+        }
+        // Escaped and class parentheses do not count.
+        let r = Regex::new(&convert_xml_pattern(r"\(|[)]", ConvertOptions::xsd())).unwrap();
+        assert!(r.is_match("(") && r.is_match(")") && !r.is_match("()"));
     }
 
     #[test]
@@ -923,8 +1284,12 @@ mod tests {
     #[test]
     fn test_xml_name_pattern() {
         let result = convert_xml_pattern(r"\i\c*", ConvertOptions::xsd());
-        assert_eq!(result, r"^[A-Za-z_:][A-Za-z0-9._:\-]*$");
+        assert_eq!(
+            result,
+            format!("^(?:^[{XML_NAME_START}][{XML_NAME_START}{XML_NAME_REST}]*$)$")
+        );
         let regex = Regex::new(&result).unwrap();
+        assert!(regex.is_match("\u{e9}t\u{e9}"));
         assert!(regex.is_match("foo"));
         assert!(regex.is_match("foo:bar"));
         assert!(regex.is_match("_bar"));
@@ -933,8 +1298,9 @@ mod tests {
 
     #[test]
     fn test_standard_escapes_preserved() {
+        // `\s` is XSD's four characters, not the engine's Unicode class.
         let result = convert_xml_pattern(r"\d+\s*\w+", ConvertOptions::xpath());
-        assert_eq!(result, r"\d+\s*\w+");
+        assert_eq!(result, r"\d+[\x20\t\n\r]*\w+");
     }
 
     #[test]
@@ -946,8 +1312,8 @@ mod tests {
     #[test]
     fn test_v1_0_expands_p_category_escape() {
         let result = convert_xml_pattern(r"\p{Lu}*", ConvertOptions::xsd_v1_0());
-        assert!(result.starts_with("^["));
-        assert!(result.ends_with("]*$"));
+        assert!(result.starts_with("^(?:^["));
+        assert!(result.ends_with("]*$)$"));
         assert!(!result.contains("\\p{"));
         let regex = Regex::new(&result).unwrap();
         assert!(regex.is_match("A"));
@@ -1086,6 +1452,97 @@ mod tests {
         for regex in both_versions(r"[-a-c\-]+") {
             assert!(regex.is_match("-abc-"));
             assert!(!regex.is_match("d"));
+        }
+    }
+
+    /// The class syntax of the `regex` crate that XSD does not have is
+    /// written so that `regex` reads XSD's meaning: `[:name:]` (an ASCII
+    /// class there, here the class of its characters), `&&` and `~~` (set
+    /// operations there, literal characters here).
+    #[test]
+    fn test_regex_class_syntax_is_escaped() {
+        for options in [ConvertOptions::xsd_v1_0(), ConvertOptions::xsd()] {
+            for (pattern, text) in [
+                (r"[a-z-[:^alpha:]]", r"^[a-z--[\x3A^alpha:]]$"),
+                (r"[a-z-[:-c]]", r"^[a-z--[\x3A-c]]$"),
+                (r"[:alpha:]", r"^[\x3Aalpha:]$"),
+                (r"[^:a]", r"^[^\x3Aa]$"),
+                (r"[a:]", r"^[a:]$"),
+                (r"[a&&b]", r"^[a\&\&b]$"),
+                (r"[a~~b]", r"^[a\~\~b]$"),
+                ("a&&b~~c", "^a&&b~~c$"),
+            ] {
+                // The branches are grouped inside the anchors (see `convert`).
+                assert_eq!(
+                    try_convert_xml_pattern(pattern, options),
+                    Ok(format!("^(?:{text})$")),
+                    "{pattern}"
+                );
+            }
+        }
+        let accepts = |pattern: &str, yes: &str, no: &str| {
+            for regex in both_versions(pattern) {
+                for c in yes.chars() {
+                    assert!(regex.is_match(&c.to_string()), "{pattern} accepts {c:?}");
+                }
+                for c in no.chars() {
+                    assert!(!regex.is_match(&c.to_string()), "{pattern} refuses {c:?}");
+                }
+            }
+        };
+        // a-z minus the six characters `:`, `^`, `a`, `l`, `p`, `h`.
+        accepts(r"[a-z-[:^alpha:]]", "bcxz", "alph:^1");
+        accepts(r"[a-z-[:alpha:]]", "bcxz", "alph:");
+        accepts(r"[0-9a-z-[:^digit:]]", "0129abcz", "digt:^");
+        accepts(r"[a-z-[:-c]]", "dxz", "abc:");
+        accepts(r"[:alpha:]", ":alph", "bz");
+        accepts(r"[a&&b]", "a&b", "c");
+        accepts(r"[a~~b]", "a~b", "c");
+        accepts(r"[a-z-[a&&b]]", "cxz", "ab&");
+        accepts(r"[^&~]", "ab", "&~");
+    }
+
+    /// The rest of the class syntax of the `regex` crate is no XSD syntax
+    /// either, and regexml refuses it in both versions of the grammar: two
+    /// hyphens in a row that are not a literal hyphen before a subtraction
+    /// (`regex`: a set difference), a `[` inside a class that does not start
+    /// a subtraction (`regex`: a nested class, so a union or an ASCII class),
+    /// and anything after a subtraction's subtrahend. They are errors.
+    #[test]
+    fn test_regex_class_syntax_that_xsd_lacks_is_an_error() {
+        let hyphens = "two hyphens in a row inside a character class ('--') are no XSD syntax";
+        let nested = "a '[' inside a character class must start a subtraction ('-[')";
+        let last = "a character class subtraction must be the last part of its class";
+        for options in [ConvertOptions::xsd_v1_0(), ConvertOptions::xsd()] {
+            for (pattern, error) in [
+                ("[a--b]", hyphens),
+                ("[--a]", hyphens),
+                ("[a--]", hyphens),
+                ("[+--]", hyphens),
+                ("[a-c--]", hyphens),
+                ("[a[b]]", nested),
+                ("[[:alpha:]]", nested),
+                ("[^[a]]", nested),
+                ("[a-z-[b]-[c]]", last),
+                ("[a-z-[b]c]", last),
+                ("[a-z-[:^alpha:]a]", last),
+            ] {
+                assert_eq!(
+                    try_convert_xml_pattern(pattern, options),
+                    Err(error.to_string()),
+                    "{pattern}"
+                );
+            }
+        }
+        // Still valid: a literal hyphen before the operator, nested
+        // subtractions, a subtraction from a negative group.
+        for pattern in [
+            r"[a--[b]]",
+            r"[a-z-[b-y-[c]]]",
+            r"[^a-z-[0-9]]",
+            r"[\--[b]]",
+        ] {
+            both_versions(pattern);
         }
     }
 
@@ -1239,7 +1696,10 @@ mod tests {
     #[test]
     fn test_mixed_pattern() {
         let result = convert_xml_pattern(r"\i\c*:\d+", ConvertOptions::xsd());
-        assert_eq!(result, r"^[A-Za-z_:][A-Za-z0-9._:\-]*:\d+$");
+        assert_eq!(
+            result,
+            format!("^(?:^[{XML_NAME_START}][{XML_NAME_START}{XML_NAME_REST}]*:\\d+$)$")
+        );
         let regex = Regex::new(&result).unwrap();
         assert!(regex.is_match("item:123"));
         assert!(!regex.is_match("123:abc"));
@@ -1248,7 +1708,7 @@ mod tests {
     #[test]
     fn test_empty_pattern() {
         let result = convert_xml_pattern("", ConvertOptions::xsd());
-        assert_eq!(result, "^$");
+        assert_eq!(result, "^(?:^$)$");
 
         let result = convert_xml_pattern("", ConvertOptions::xpath());
         assert_eq!(result, "");

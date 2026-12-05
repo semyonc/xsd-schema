@@ -8,6 +8,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) use crate::clock::HostClock;
+use crate::clock::SharedClock;
 use crate::ids::NameId;
 use crate::namespace::context::NamespaceContextSnapshot;
 use crate::namespace::qname::QualifiedName;
@@ -45,7 +47,8 @@ pub struct XPathContext<'a> {
     pub default_element_ns: Option<NameId>,
     /// Default namespace for unprefixed function names (fn: namespace)
     pub default_function_ns: Option<&'static str>,
-    /// Implicit timezone
+    /// Implicit timezone; `None` is UTC (see
+    /// [`DynamicContext::effective_implicit_timezone`]).
     pub implicit_timezone: Option<TimezoneOffset>,
     /// Base URI for relative URI resolution
     pub base_uri: Option<String>,
@@ -792,41 +795,6 @@ impl<V> Default for VarStore<V> {
 }
 
 // ============================================================================
-// The host's clock
-// ============================================================================
-
-/// The current instant and the host's local offset at that instant, read
-/// together once per dynamic context.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct HostClock {
-    /// The current instant.
-    pub(crate) now: chrono::DateTime<chrono::Utc>,
-    /// The host's local offset at `now`.
-    pub(crate) offset: TimezoneOffset,
-}
-
-impl HostClock {
-    fn now() -> Self {
-        let now = chrono::Utc::now();
-        Self {
-            now,
-            offset: host_offset_at(now),
-        }
-    }
-}
-
-/// The host's local offset (`chrono::Local`, the process's `TZ`) at `instant`,
-/// in whole minutes.
-pub(crate) fn host_offset_at(instant: chrono::DateTime<chrono::Utc>) -> TimezoneOffset {
-    use chrono::{Offset, TimeZone};
-    let seconds = chrono::Local
-        .offset_from_utc_datetime(&instant.naive_utc())
-        .fix()
-        .local_minus_utc();
-    TimezoneOffset((seconds / 60) as i16)
-}
-
-// ============================================================================
 // DynamicContext (for eval-time)
 // ============================================================================
 
@@ -849,20 +817,40 @@ pub(crate) fn host_offset_at(instant: chrono::DateTime<chrono::Utc>) -> Timezone
 /// reads [`implicit_timezone`](Self::implicit_timezone) in every comparison,
 /// in the subtraction of two date/time values, in the one-argument
 /// `fn:adjust-*-to-timezone` functions and in `fn:implicit-timezone`. When it
-/// is `None`, the context falls back to the host's local offset (the `TZ` of
-/// the process, through `chrono::Local`), read the first time it is needed
-/// and kept for the rest of this context's evaluation, together with the
-/// instant `fn:current-dateTime` reports — so both are ·stable· (F&O §16.3)
-/// even across a daylight-saving change.
-/// [`implicit_timezone_or_host`](Self::implicit_timezone_or_host) is the
-/// timezone in force.
+/// is `None`, the implicit timezone is UTC (`Z`) — not the host's local
+/// offset, so that a result does not depend on the `TZ` of the machine.
+/// [`effective_implicit_timezone`](Self::effective_implicit_timezone) is the
+/// timezone in force. A host that wants its local time sets the offset it
+/// computes, with whatever time-zone library it uses:
+///
+/// ```
+/// use xsd_schema::namespace::table::NameTable;
+/// use xsd_schema::types::value::TimezoneOffset;
+/// use xsd_schema::xpath::{RoXmlNavigator, XPathContext, XPathExpr};
+///
+/// // The host's local offset now, in minutes east of UTC: from the host's
+/// // own time-zone library (here a fixed +01:00).
+/// let local_minutes = 60;
+/// let names = NameTable::new();
+/// let ctx = XPathContext::new(&names)
+///     .with_implicit_timezone(TimezoneOffset(local_minutes));
+/// let expr = XPathExpr::compile("string(implicit-timezone())", &ctx).unwrap();
+/// let result = expr.evaluator(&ctx).run::<RoXmlNavigator<'static>>().unwrap();
+/// assert_eq!(result.to_owned_string().as_deref(), Some("PT1H"));
+/// ```
 ///
 /// [`current_datetime`](Self::current_datetime), when set, is what
-/// `fn:current-dateTime` returns; otherwise the function returns the current
-/// instant expressed in the implicit timezone, and keeps it. A host that
-/// evaluates several expressions as one unit of work sets both
-/// fields on every dynamic context it builds, so that they stay the same
-/// throughout.
+/// `fn:current-dateTime` returns; otherwise the function reads the system
+/// clock the first time it is called in this context and returns that
+/// instant expressed in the implicit timezone, and keeps it, so that it is
+/// ·stable· (F&O §16.3). A host that evaluates several expressions as one
+/// unit of work sets both fields on every dynamic context it builds, so that
+/// they stay the same throughout; the XSD 1.1 validation runtime gives every
+/// expression of one run the run's instant
+/// ([`ValidationRuntime::set_current_time`](crate::validation::ValidationRuntime::set_current_time)).
+/// On `wasm32-unknown-unknown`, whose
+/// standard library has no clock, `fn:current-dateTime` without a
+/// `current_datetime` raises the dynamic error XPDY0002.
 pub struct DynamicContext<'a, N: DomNavigator> {
     /// Reference to the static context
     pub static_context: &'a XPathContext<'a>,
@@ -874,16 +862,19 @@ pub struct DynamicContext<'a, N: DomNavigator> {
     pub context_size: usize,
     /// Current date/time (stable for entire query evaluation)
     pub current_datetime: Option<DateTimeValue>,
-    /// Implicit timezone; `None` falls back to the host's local offset (see
-    /// [`implicit_timezone_or_host`](Self::implicit_timezone_or_host)).
+    /// Implicit timezone; `None` is UTC (see
+    /// [`effective_implicit_timezone`](Self::effective_implicit_timezone)).
     pub implicit_timezone: Option<TimezoneOffset>,
     /// Base URI for resolving relative URIs
     pub base_uri: Option<String>,
     /// The host's clock, read once: the instant `fn:current-dateTime` reports
-    /// when [`current_datetime`](Self::current_datetime) is not set, and the
-    /// host's offset at that instant, the implicit timezone when
-    /// [`implicit_timezone`](Self::implicit_timezone) is not set.
-    host_clock: std::cell::OnceCell<HostClock>,
+    /// when [`current_datetime`](Self::current_datetime) is not set (`None`
+    /// on a target without a clock).
+    host_clock: std::cell::OnceCell<Option<HostClock>>,
+    /// The clock of the validation run this evaluation belongs to, if any:
+    /// `host_clock` is read from it, so that every expression of the run
+    /// reports one instant (XSD 1.1 Structures §3.13.4.2 clause 6).
+    run_clock: Option<&'a SharedClock>,
     /// Variable bindings (indexed by VarSlotId from NameBinder)
     pub variables: VarStore<super::functions::XPathValue<N>>,
     /// Function evaluator for eval-time dispatch (None = use builtins).
@@ -949,6 +940,7 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
             implicit_timezone: static_context.implicit_timezone,
             base_uri: static_context.base_uri.clone(),
             host_clock: std::cell::OnceCell::new(),
+            run_clock: None,
             variables: VarStore::new(var_count),
             function_evaluator: None,
             extension: None,
@@ -994,9 +986,8 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
     }
 
     /// The implicit timezone in force:
-    /// [`implicit_timezone`](Self::implicit_timezone) when it is set, else the
-    /// host's local offset, read once for this context (see the
-    /// [type documentation](Self)).
+    /// [`implicit_timezone`](Self::implicit_timezone) when it is set, else
+    /// UTC (see the [type documentation](Self)).
     ///
     /// ```
     /// use xsd_schema::namespace::table::NameTable;
@@ -1007,17 +998,26 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
     /// let ctx = XPathContext::new(&names);
     /// let dynamic = DynamicContext::<RoXmlNavigator<'static>>::new(&ctx, 0)
     ///     .with_implicit_timezone(TimezoneOffset::from_hm(5, 30));
-    /// assert_eq!(dynamic.implicit_timezone_or_host(), TimezoneOffset::from_hm(5, 30));
+    /// assert_eq!(dynamic.effective_implicit_timezone(), TimezoneOffset::from_hm(5, 30));
     ///
-    /// // Without one, the host's offset — the same value every time it is asked.
-    /// let host = DynamicContext::<RoXmlNavigator<'static>>::new(&ctx, 0);
-    /// assert_eq!(host.implicit_timezone_or_host(), host.implicit_timezone_or_host());
+    /// // Without one, UTC, whatever the `TZ` of the process.
+    /// let default = DynamicContext::<RoXmlNavigator<'static>>::new(&ctx, 0);
+    /// assert_eq!(default.effective_implicit_timezone(), TimezoneOffset::UTC);
     /// ```
+    pub fn effective_implicit_timezone(&self) -> TimezoneOffset {
+        self.implicit_timezone
+            .unwrap_or(super::operators::DEFAULT_IMPLICIT_TIMEZONE)
+    }
+
+    /// The implicit timezone in force; renamed
+    /// [`effective_implicit_timezone`](Self::effective_implicit_timezone),
+    /// since the default is no longer the host's offset but UTC.
+    #[deprecated(
+        since = "0.4.0",
+        note = "renamed `effective_implicit_timezone`; the default is UTC, not the host's offset"
+    )]
     pub fn implicit_timezone_or_host(&self) -> TimezoneOffset {
-        match self.implicit_timezone {
-            Some(tz) => tz,
-            None => self.host_clock().offset,
-        }
+        self.effective_implicit_timezone()
     }
 
     /// The warnings this evaluation has raised since they were last taken
@@ -1047,9 +1047,21 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
         }
     }
 
-    /// The host's clock, read the first time it is needed.
-    pub(crate) fn host_clock(&self) -> &HostClock {
-        self.host_clock.get_or_init(HostClock::now)
+    /// The host's clock, read the first time it is needed — the instant of
+    /// the validation run this evaluation belongs to
+    /// ([`set_run_clock`](Self::set_run_clock)), else the system clock — or
+    /// `None` on a target without a clock.
+    pub(crate) fn host_clock(&self) -> Option<HostClock> {
+        *self.host_clock.get_or_init(|| match self.run_clock {
+            Some(run) => run.instant(),
+            None => HostClock::now(),
+        })
+    }
+
+    /// Make this evaluation part of the validation run whose clock is
+    /// `clock`: its current dateTime is the run's instant.
+    pub(crate) fn set_run_clock(&mut self, clock: &'a SharedClock) {
+        self.run_clock = Some(clock);
     }
 
     /// Get the context item, returning an error if undefined.
@@ -1586,6 +1598,83 @@ mod tests {
             result,
             Err(super::super::error::XPathError::XPST0008 { .. })
         ));
+    }
+
+    /// A target without a clock (`wasm32-unknown-unknown`): the context's
+    /// clock reads `None`, and `fn:current-dateTime` raises XPDY0002 unless
+    /// the host sets the current dateTime.
+    #[test]
+    fn current_date_time_without_a_clock_needs_the_host() {
+        use crate::xpath::functions::datetime::current_datetime;
+        use crate::xpath::RoXmlNavigator;
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        let mut dynamic = DynamicContext::<RoXmlNavigator<'static>>::new(&ctx, 0);
+        dynamic.host_clock.set(None).expect("not read yet");
+        match current_datetime(&mut dynamic, Vec::new()) {
+            Err(err) => assert_eq!(err.error_code(), Some("XPDY0002")),
+            Ok(_) => panic!("current-dateTime() without a clock"),
+        }
+        let given = crate::xpath::operators::datetime_from_unix(0, 0, TimezoneOffset::UTC)
+            .expect("the epoch");
+        let mut dynamic =
+            DynamicContext::<RoXmlNavigator<'static>>::new(&ctx, 0).with_current_datetime(given);
+        dynamic.host_clock.set(None).expect("not read yet");
+        let Ok(value) = current_datetime(&mut dynamic, Vec::new()) else {
+            panic!("current-dateTime() with the host's value");
+        };
+        let Some(XmlItem::Atomic(value)) = value.first() else {
+            panic!("one atomic value");
+        };
+        assert_eq!(value.to_string_value(), "1970-01-01T00:00:00Z");
+    }
+
+    /// `fn:current-dateTime`, `fn:current-date` and `fn:current-time` from a
+    /// fixed reading of the clock — half a second before the epoch — in the implicit
+    /// timezone +01:00: the instant shifted into the timezone, across midnight
+    /// and the year, with its fraction. The context's clock cell is seeded, so
+    /// the test reads no system clock (and runs under an isolated Miri).
+    #[test]
+    fn current_date_time_from_a_fixed_clock() {
+        use crate::xpath::error::XPathError;
+        use crate::xpath::functions::datetime::{current_date, current_datetime, current_time};
+        use crate::xpath::functions::XPathValue;
+        use crate::xpath::RoXmlNavigator;
+        type Nav = RoXmlNavigator<'static>;
+        fn lexical(result: Result<XPathValue<Nav>, XPathError>) -> String {
+            let Ok(value) = result else {
+                panic!("a value from the fixed clock");
+            };
+            let Some(XmlItem::Atomic(value)) = value.first() else {
+                panic!("one atomic value");
+            };
+            value.to_string_value()
+        }
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        // A fresh context for each function, so that each reads the clock.
+        let fixed = || {
+            let dynamic = DynamicContext::<Nav>::new(&ctx, 0)
+                .with_implicit_timezone(TimezoneOffset::from_hm(1, 0));
+            let clock = HostClock {
+                seconds: -1,
+                nanos: 500_000_000,
+            };
+            dynamic.host_clock.set(Some(clock)).expect("not read yet");
+            dynamic
+        };
+        assert_eq!(
+            lexical(current_datetime(&mut fixed(), Vec::new())),
+            "1970-01-01T00:59:59.5+01:00"
+        );
+        assert_eq!(
+            lexical(current_date(&mut fixed(), Vec::new())),
+            "1970-01-01+01:00"
+        );
+        assert_eq!(
+            lexical(current_time(&mut fixed(), Vec::new())),
+            "00:59:59.5+01:00"
+        );
     }
 }
 

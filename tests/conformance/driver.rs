@@ -24,6 +24,18 @@
 #[path = "report.rs"]
 mod report;
 
+#[cfg(feature = "plan-build")]
+#[path = "plan_diff.rs"]
+mod plan_diff;
+
+#[cfg(feature = "plan-build")]
+#[path = "plan_validate.rs"]
+mod plan_validate;
+
+#[cfg(feature = "plan-build")]
+#[path = "../common/emitted_plan.rs"]
+mod emitted_plan;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -370,15 +382,14 @@ impl TestSuiteParser {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                     let name_ref = e.local_name();
-                    let local_name = String::from_utf8_lossy(name_ref.as_ref()).to_string();
+                    let local_name = name_ref.as_ref().to_string();
 
                     match local_name.as_str() {
                         "testSuite" | "testSet" => {
                             // Extract version from testSet if present
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"version" {
-                                    testset_version_attr =
-                                        Some(String::from_utf8_lossy(&attr.value).to_string());
+                                if attr.key.as_ref() == "version" {
+                                    testset_version_attr = Some(attr.value.to_string());
                                 }
                             }
                         }
@@ -386,8 +397,8 @@ impl TestSuiteParser {
                             // Follow testSetRef links to external manifest files
                             for attr in e.attributes().flatten() {
                                 let key = attr.key.as_ref();
-                                if key == b"xlink:href" || key == b"href" {
-                                    let href = String::from_utf8_lossy(&attr.value);
+                                if key == "xlink:href" || key == "href" {
+                                    let href = &attr.value;
                                     let ref_path = manifest_dir.join(href.as_ref());
                                     if ref_path.exists() {
                                         let ver = testset_version_attr.as_deref();
@@ -414,13 +425,11 @@ impl TestSuiteParser {
                             group_version_attr = None;
                             for attr in e.attributes().flatten() {
                                 match attr.key.as_ref() {
-                                    b"name" => {
-                                        current_group =
-                                            String::from_utf8_lossy(&attr.value).to_string();
+                                    "name" => {
+                                        current_group = attr.value.to_string();
                                     }
-                                    b"version" => {
-                                        group_version_attr =
-                                            Some(String::from_utf8_lossy(&attr.value).to_string());
+                                    "version" => {
+                                        group_version_attr = Some(attr.value.to_string());
                                     }
                                     _ => {}
                                 }
@@ -435,13 +444,11 @@ impl TestSuiteParser {
                             let mut test_name = String::new();
                             for attr in e.attributes().flatten() {
                                 match attr.key.as_ref() {
-                                    b"name" => {
-                                        test_name =
-                                            String::from_utf8_lossy(&attr.value).to_string();
+                                    "name" => {
+                                        test_name = attr.value.to_string();
                                     }
-                                    b"version" => {
-                                        test_version_attr =
-                                            Some(String::from_utf8_lossy(&attr.value).to_string());
+                                    "version" => {
+                                        test_version_attr = Some(attr.value.to_string());
                                     }
                                     _ => {}
                                 }
@@ -498,8 +505,8 @@ impl TestSuiteParser {
                             if let Some(ref mut test) = current_test {
                                 for attr in e.attributes().flatten() {
                                     let key = attr.key.as_ref();
-                                    if key == b"xlink:href" || key == b"href" {
-                                        let href = String::from_utf8_lossy(&attr.value);
+                                    if key == "xlink:href" || key == "href" {
+                                        let href = &attr.value;
                                         let schema_path = manifest_dir.join(href.as_ref());
                                         test.schema_files.push(schema_path);
                                     }
@@ -510,8 +517,8 @@ impl TestSuiteParser {
                             if let Some(ref mut test) = current_test {
                                 for attr in e.attributes().flatten() {
                                     let key = attr.key.as_ref();
-                                    if key == b"xlink:href" || key == b"href" {
-                                        let href = String::from_utf8_lossy(&attr.value);
+                                    if key == "xlink:href" || key == "href" {
+                                        let href = &attr.value;
                                         let instance_path = manifest_dir.join(href.as_ref());
                                         test.instance_file = Some(instance_path);
                                     }
@@ -525,15 +532,11 @@ impl TestSuiteParser {
 
                                 for attr in e.attributes().flatten() {
                                     match attr.key.as_ref() {
-                                        b"validity" => {
-                                            validity_str = Some(
-                                                String::from_utf8_lossy(&attr.value).to_string(),
-                                            );
+                                        "validity" => {
+                                            validity_str = Some(attr.value.to_string());
                                         }
-                                        b"version" => {
-                                            expected_version = Some(
-                                                String::from_utf8_lossy(&attr.value).to_string(),
-                                            );
+                                        "version" => {
+                                            expected_version = Some(attr.value.to_string());
                                         }
                                         _ => {}
                                     }
@@ -561,7 +564,7 @@ impl TestSuiteParser {
                 }
                 Ok(Event::End(ref e)) => {
                     let name_ref = e.local_name();
-                    let local_name = String::from_utf8_lossy(name_ref.as_ref()).to_string();
+                    let local_name = name_ref.as_ref().to_string();
 
                     match local_name.as_str() {
                         "testGroup" => {
@@ -1219,7 +1222,26 @@ impl TestRunner {
                     }
                 };
 
-                match validate_instance(&schema_set, instance_file) {
+                let validated = validate_instance(&schema_set, instance_file);
+                #[cfg(feature = "plan-build")]
+                plan_validate::observe(
+                    &schema_set,
+                    &test.schema_files,
+                    &test.version,
+                    instance_file,
+                    &test.name,
+                );
+                #[cfg(feature = "plan-build")]
+                plan_diff::observe(
+                    &schema_set,
+                    instance_file,
+                    &test.name,
+                    validated
+                        .as_ref()
+                        .ok()
+                        .map(|(outcome, _)| *outcome == InstanceActualOutcome::Valid),
+                );
+                match validated {
                     Ok((actual_outcome, error_msgs)) => match (test.expected, actual_outcome) {
                         (ExpectedOutcome::InstanceValid, InstanceActualOutcome::Valid) => {
                             (TestOutcome::Pass, None)
@@ -1379,15 +1401,36 @@ fn scan_unparsed_entities(xml: &str) -> std::collections::HashSet<String> {
 }
 
 /// Single validation pass. Returns errors and collected schema-location hints.
-#[allow(clippy::type_complexity)]
+///
+/// The instance is read twice: in place (`drive_quick_xml_with_bytes`) and
+/// through a buffer (`drive_quick_xml_with`, what a caller with a `BufRead`
+/// uses). The two must agree to the outcome, every message and every hint; a
+/// difference is a driver error, which fails the test.
 fn validate_instance_pass(
     schema_set: &xsd_schema::SchemaSet,
     instance_path: &Path,
     content: &[u8],
 ) -> ValidationPassResult {
+    let in_place = validate_instance_pass_from(schema_set, instance_path, content, true);
+    let buffered = validate_instance_pass_from(schema_set, instance_path, content, false);
+    if format!("{in_place:?}") != format!("{buffered:?}") {
+        return Err(format!(
+            "the readers differ: in place {in_place:?}, through a buffer {buffered:?}"
+        ));
+    }
+    in_place
+}
+
+/// [`validate_instance_pass`] over one reader: in place or through a buffer.
+fn validate_instance_pass_from(
+    schema_set: &xsd_schema::SchemaSet,
+    instance_path: &Path,
+    content: &[u8],
+    in_place: bool,
+) -> ValidationPassResult {
     use xsd_schema::validation::{
-        drive_quick_xml_with, DriveWithError, EndElementInfo, SchemaValidity,
-        ValidationEventHandler,
+        drive_quick_xml_with, drive_quick_xml_with_bytes, DriveWithError, EndElementInfo,
+        SchemaValidity, ValidationEventHandler,
     };
 
     // Conformance runs the strict-conformance default flags (identity
@@ -1471,7 +1514,12 @@ fn validate_instance_pass(
     let mut handler = DriverHandler {
         root_validity: None,
     };
-    drive_quick_xml_with(content, &mut runtime, schema_set, &mut handler).map_err(|e| match e {
+    let driven = if in_place {
+        drive_quick_xml_with_bytes(content, &mut runtime, schema_set, &mut handler)
+    } else {
+        drive_quick_xml_with(content, &mut runtime, schema_set, &mut handler)
+    };
+    driven.map_err(|e| match e {
         // The content is in memory: no I/O error can come; not a
         // well-formedness verdict either way.
         DriveWithError::Io(e) => format!("I/O error: {}", e),
@@ -1847,6 +1895,29 @@ fn main() {
             "--versionless-1.1" => {
                 versionless_11 = true;
             }
+            "--plan-validate" => {
+                #[cfg(feature = "plan-build")]
+                plan_validate::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(not(feature = "plan-build"))]
+                {
+                    eprintln!("Error: {} needs the `plan-build` feature", args[i]);
+                    std::process::exit(2);
+                }
+            }
+            "--plan-differential" | "--plan-emitted" => {
+                #[cfg(feature = "plan-build")]
+                {
+                    plan_diff::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if args[i] == "--plan-emitted" {
+                        plan_diff::EMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                #[cfg(not(feature = "plan-build"))]
+                {
+                    eprintln!("Error: {} needs the `plan-build` feature", args[i]);
+                    std::process::exit(2);
+                }
+            }
             "--help" | "-h" => {
                 println!("XSD Conformance Test Driver");
                 println!();
@@ -1866,6 +1937,25 @@ fn main() {
                 println!(
                     "                          manifest (run as 1.0 by default) under XSD 1.1"
                 );
+                println!(
+                    "  --plan-differential     Also run the validation plan on every instance"
+                );
+                println!("                          test and compare (feature `plan-build`; T1)");
+                println!(
+                    "  --plan-emitted          The same, with each plan written as a generated"
+                );
+                println!("                          module's tables and read back (they must read");
+                println!("                          back as the same plan)");
+                println!(
+                    "  --plan-validate         Also compare a generated module's `validate` (its"
+                );
+                println!(
+                    "                          plan, then its fallback compiled from the embedded"
+                );
+                println!(
+                    "                          documents) with the dynamic validator on every"
+                );
+                println!("                          instance test (feature `plan-build`)");
                 println!("  -h, --help              Show this help message");
                 return;
             }
@@ -1896,6 +1986,10 @@ fn main() {
     }
 
     // Parse test suite
+    #[cfg(feature = "plan-build")]
+    if let Ok(suite) = test_suite_path.canonicalize() {
+        let _ = plan_validate::SUITE.set(suite);
+    }
     println!("Loading test suite from {:?}...", test_suite_path);
     let parser = TestSuiteParser::new(test_suite_path);
 
@@ -1950,12 +2044,19 @@ fn main() {
 
     // Print summary
     print_summary(&stats_by_group);
+    #[cfg(feature = "plan-build")]
+    let plan_unsound = plan_diff::print_summary() | plan_validate::print_summary();
+    #[cfg(not(feature = "plan-build"))]
+    let plan_unsound = false;
 
     if expect_pass {
         let total_failed: usize = stats_by_group.values().map(|s| s.failed + s.errors).sum();
         if total_failed > 0 {
             std::process::exit(1);
         }
+    }
+    if plan_unsound {
+        std::process::exit(3);
     }
 }
 

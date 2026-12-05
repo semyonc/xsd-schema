@@ -70,7 +70,11 @@ fn validate_facets_against_resolved_base(
         base_facets.enumeration = None;
         type_def
             .facets
-            .merge_with_base(&base_facets, crate::types::XmlTypeCode::AnySimpleType)
+            .merge_with_base_in(
+                &base_facets,
+                crate::types::XmlTypeCode::AnySimpleType,
+                schema_set.is_xsd10(),
+            )
             .map_err(|e| {
                 let (location, type_name) = type_error_context(schema_set, type_def);
                 SchemaError::structural(
@@ -228,7 +232,7 @@ fn validate_applicable_facets(
 
 /// Walk a simple type's base chain to the closest built-in with an `XmlTypeCode`.
 ///
-/// Depth is capped at 64 — the XSD primitive hierarchy is shallow and the
+/// The chain is read to its end (`SchemaSet::type_chain_bound`); the
 /// dependency graph already rejects cycles before this runs, so the bound is
 /// purely a defence against a malformed arena state.
 fn primitive_type_code(
@@ -237,7 +241,7 @@ fn primitive_type_code(
 ) -> Option<crate::types::XmlTypeCode> {
     let builtin = schema_set.builtin_types();
     let mut current_base = type_def.resolved_base_type;
-    for _ in 0..64 {
+    for _ in 0..schema_set.type_chain_bound() {
         let Some(TypeKey::Simple(k)) = current_base else {
             return None;
         };
@@ -438,7 +442,7 @@ fn validate_simple_restriction(
             .unwrap_or(crate::types::XmlTypeCode::AnySimpleType);
         type_def
             .facets
-            .merge_with_base(base_facets, datatype)
+            .merge_with_base_in(base_facets, datatype, schema_set.is_xsd10())
             .map_err(|e| {
                 let (location, type_name) = type_error_context(schema_set, type_def);
                 SchemaError::structural(
@@ -482,22 +486,27 @@ fn validate_simple_list(
         }
     }
 
-    // Also check the base type's final for restriction (list types restrict xs:anySimpleType)
-    if let Some(TypeKey::Simple(base_simple_key)) = type_def.resolved_base_type {
-        if let Some(base_type) = schema_set.arenas.simple_types.get(base_simple_key) {
-            if base_type.final_derivation.contains_list() {
-                let (location, type_name) = type_error_context(schema_set, type_def);
-                let base_name =
-                    format_type_name(schema_set, base_type.name, base_type.target_namespace);
-                return Err(SchemaError::structural(
-                    "cos-st-restricts",
-                    format!(
-                        "List type '{}' cannot derive from '{}' because it is final for list",
-                        type_name, base_name
-                    ),
-                    location,
-                ));
-            }
+    // A restriction of a list type: Structures §3.16.6.2 Derivation Valid
+    // (Restriction, Simple) clause 2.2.2.2, "B.{final} does not contain
+    // restriction". (A list constructed from an item type has
+    // xs:anySimpleType as its base, whose {final} is empty.)
+    check_restricted_base_not_final(schema_set, type_def, "List")?;
+
+    // Datatypes §4.3.6: "For all datatypes ·constructed· by ·list· the value
+    // of whiteSpace is collapse and cannot be changed by a schema author"
+    // (whiteSpace valid restriction, §4.3.6.4: preserve or replace under a
+    // collapse is an error).
+    if let Some(ws) = type_def.facets.whitespace.as_ref() {
+        if ws.value != crate::types::facets::WhitespaceMode::Collapse {
+            let (location, type_name) = type_error_context(schema_set, type_def);
+            return Err(SchemaError::structural(
+                "cos-st-restricts",
+                format!(
+                    "List type '{}' cannot change whiteSpace from collapse (whiteSpace valid restriction)",
+                    type_name
+                ),
+                location,
+            ));
         }
     }
 
@@ -520,6 +529,19 @@ fn validate_simple_list(
                 "cos-list-of-atomic",
                 "use as list item type",
             )?;
+            // XSD 1.1 §3.16.6.2 clause 2.1: "D.{item type definition} is not a
+            // special type definition" — xs:anySimpleType included.
+            if !schema_set.is_xsd10() && simple_key == schema_set.builtin_types().any_simple_type {
+                let (location, type_name) = type_error_context(schema_set, type_def);
+                return Err(SchemaError::structural(
+                    "cos-list-of-atomic",
+                    format!(
+                        "List type '{}' cannot use xs:anySimpleType, a special type definition, as its item type",
+                        type_name
+                    ),
+                    location,
+                ));
+            }
             if let Some(item_type) = schema_set.arenas.simple_types.get(simple_key) {
                 match item_type.variety {
                     SimpleTypeVariety::Atomic => {
@@ -594,6 +616,37 @@ fn union_contains_list(
     false
 }
 
+/// Structures §3.16.6.2 Derivation Valid (Restriction, Simple) clauses
+/// 2.2.2.2 (list) and 3.2.2.2 (union): a list or union type that restricts
+/// another, `B`, needs "B.{final} does not contain restriction".
+fn check_restricted_base_not_final(
+    schema_set: &SchemaSet,
+    type_def: &crate::arenas::SimpleTypeDefData,
+    variety: &str,
+) -> SchemaResult<()> {
+    let Some(TypeKey::Simple(base_simple_key)) = type_def.resolved_base_type else {
+        return Ok(());
+    };
+    if base_simple_key == schema_set.builtin_types().any_simple_type {
+        return Ok(());
+    }
+    let Some(base_type) = schema_set.arenas.simple_types.get(base_simple_key) else {
+        return Ok(());
+    };
+    if !base_type.final_derivation.contains_restriction() {
+        return Ok(());
+    }
+    let (location, type_name) = type_error_context(schema_set, type_def);
+    let base_name = format_type_name(schema_set, base_type.name, base_type.target_namespace);
+    Err(SchemaError::structural(
+        "cos-st-restricts",
+        format!(
+            "{variety} type '{type_name}' cannot restrict '{base_name}' because base type is final for restriction"
+        ),
+        location,
+    ))
+}
+
 /// Validate simple type union derivation
 ///
 /// Constraint: cos-union-memberTypes (Union member types must be simple types)
@@ -601,6 +654,9 @@ fn validate_simple_union(
     schema_set: &SchemaSet,
     type_def: &crate::arenas::SimpleTypeDefData,
 ) -> SchemaResult<()> {
+    // A restriction of a union type: clause 3.2.2.2.
+    check_restricted_base_not_final(schema_set, type_def, "Union")?;
+
     // Check that member types are not final for union derivation
     for member_key in &type_def.resolved_member_types {
         if let TypeKey::Simple(simple_key) = member_key {
@@ -636,6 +692,22 @@ fn validate_simple_union(
                     "cos-union-memberTypes",
                     "use as union member type",
                 )?;
+                // XSD 1.1 §3.16.6.2 clause 3.1: "D.{member type definitions}
+                // does not contain a special type definition" — nor
+                // xs:anySimpleType.
+                if !schema_set.is_xsd10()
+                    && *simple_key == schema_set.builtin_types().any_simple_type
+                {
+                    let (location, type_name) = type_error_context(schema_set, type_def);
+                    return Err(SchemaError::structural(
+                        "cos-union-memberTypes",
+                        format!(
+                            "Union type '{}' cannot use xs:anySimpleType, a special type definition, as a member type",
+                            type_name
+                        ),
+                        location,
+                    ));
+                }
             }
             TypeKey::Complex(_) => {
                 // Invalid - complex types cannot be union members
@@ -653,6 +725,47 @@ fn validate_simple_union(
     }
 
     Ok(())
+}
+
+/// Whether the enumeration literal `literal` of `enumeration`, on a type whose
+/// values hold QNames (a list of them, a union with such a member, simple
+/// content of one), is in the value space of `base`: validated there with the
+/// bindings of each element it was written on (`qname_contexts`; Datatypes
+/// §3.3.18), and no QName in its value left with a prefix bound nowhere.
+fn qname_literal_in_base(
+    schema_set: &SchemaSet,
+    enumeration: &crate::types::facets::EnumerationFacet,
+    literal: &str,
+    base: TypeKey,
+) -> bool {
+    use crate::validation::simple::{
+        holds_lexical_qname, snapshot_prefixes, validate_schema_literal,
+    };
+    let mut contexts = enumeration
+        .qname_contexts
+        .iter()
+        .filter(|(value, _)| value == literal)
+        .peekable();
+    if contexts.peek().is_none() {
+        return validate_schema_literal(literal, base, schema_set, None).is_ok();
+    }
+    contexts.all(|(_, snapshot)| {
+        let resolve = snapshot_prefixes(snapshot, &schema_set.name_table);
+        matches!(
+            validate_schema_literal(literal, base, schema_set, Some(&resolve)),
+            Ok(result) if !holds_lexical_qname(&result.typed_value)
+        )
+    })
+}
+
+/// Whether `s` is a lexical QName: `(NCName ':')? NCName` (Namespaces in XML
+/// 1.0 §4, Datatypes §3.3.18).
+fn is_lexical_qname(s: &str) -> bool {
+    use crate::namespace::qname::is_ncname;
+    match s.split_once(':') {
+        Some((prefix, local)) => is_ncname(prefix) && is_ncname(local),
+        None => is_ncname(s),
+    }
 }
 
 /// Check if a type derives from NOTATION or QName.
@@ -692,19 +805,53 @@ fn validate_facet_values_against_base_type(
 ) -> SchemaResult<()> {
     let (location, type_name) = type_error_context(schema_set, type_def);
 
-    // QName/NOTATION need a runtime namespace context for full value-space
-    // validation, so most lexical checks are deferred. We *can* still reject
-    // the always-invalid empty literal in enumeration / bound facets — an
-    // empty string is not a valid QName or NOTATION lexically (xsd:QName ≡
-    // Prefix? ':'? LocalPart, where LocalPart is an NCName, never empty).
+    // Datatypes §4.3.5.5 (enumeration valid restriction): "It is an ·error·
+    // if any member of {value} is not in the ·value space· of {base type
+    // definition}." A QName or NOTATION literal is in it when it is a lexical
+    // QName — `(NCName ':')? NCName` after collapsing XML white space
+    // (§3.3.18, §4.3.6) — whose prefix is bound where the literal was written:
+    // "The mapping from lexical space to value space for a particular QName
+    // ·literal· depends on the namespace bindings in scope where the literal
+    // occurs" (§3.3.18). A NOTATION literal must moreover name a declared
+    // notation, with its prefix bound (`validate_notation_enumerations`).
     if is_notation_or_qname_base(schema_set, base_key) {
         if let Some(ref enum_facet) = type_def.facets.enumeration {
-            for value in &enum_facet.values {
-                if value.trim().is_empty() {
+            for value in sorted_values(enum_facet) {
+                let lexical = crate::types::facets::trim_xml_whitespace(value);
+                if !is_lexical_qname(lexical) {
                     return Err(SchemaError::structural(
                         "enumeration-valid-restriction",
                         format!(
-                            "Enumeration value '' in type '{}' is not in the value space of the base type",
+                            "Enumeration value '{}' in type '{}' is not in the value space of the base type",
+                            lexical, type_name
+                        ),
+                        location.clone(),
+                    ));
+                }
+            }
+            let notation = matches!(base_key, TypeKey::Simple(base_sk)
+                if schema_set.derives_from(base_sk, schema_set.builtin_types().notation));
+            if !notation {
+                let bound = |literal: &str, snapshot| {
+                    let lexical = crate::types::facets::trim_xml_whitespace(literal);
+                    lexical.split_once(':').is_none_or(|(prefix, _)| {
+                        crate::validation::simple::snapshot_prefixes(
+                            snapshot,
+                            &schema_set.name_table,
+                        )(Some(prefix))
+                        .is_some()
+                    })
+                };
+                if let Some((literal, _)) = enum_facet
+                    .qname_contexts
+                    .iter()
+                    .find(|(literal, snapshot)| !bound(literal, snapshot))
+                {
+                    return Err(SchemaError::structural(
+                        "enumeration-valid-restriction",
+                        format!(
+                            "Enumeration value '{}' in type '{}' uses an unbound namespace prefix",
+                            crate::types::facets::trim_xml_whitespace(literal),
                             type_name
                         ),
                         location.clone(),
@@ -779,9 +926,17 @@ fn validate_facet_values_against_base_type(
     // {base type definition}" — the base's facets, its enumeration included
     // (compared by value, also for a list or a union base).
     if let Some(ref enum_facet) = type_def.facets.enumeration {
+        let qnames = crate::validation::simple::type_has_qname_values(base_key, schema_set);
         for value in sorted_values(enum_facet) {
-            if crate::validation::simple::validate_simple_type(value, base_key, schema_set).is_err()
-            {
+            let in_base = if qnames {
+                qname_literal_in_base(schema_set, enum_facet, value, base_key)
+            } else {
+                crate::validation::simple::validate_schema_literal(
+                    value, base_key, schema_set, None,
+                )
+                .is_ok()
+            };
+            if !in_base {
                 return Err(SchemaError::structural(
                     "enumeration-valid-restriction",
                     format!(
@@ -799,7 +954,9 @@ fn validate_facet_values_against_base_type(
     // equality), even though that value is not in the base's value space.
     let check_bound =
         |value: &str, constraint: &'static str, kind: FacetKind| -> SchemaResult<()> {
-            match crate::validation::simple::validate_simple_type(value, base_key, schema_set) {
+            match crate::validation::simple::validate_schema_literal(
+                value, base_key, schema_set, None,
+            ) {
                 Ok(_) => Ok(()),
                 Err(_) if is_bound_self_violation(kind, schema_set, base_key, value) => Ok(()),
                 Err(_) => Err(SchemaError::structural(
@@ -931,9 +1088,11 @@ fn compare_bound_literals(
 ) -> Option<std::cmp::Ordering> {
     let parse_base = bound_comparison_base(schema_set, base_key);
     let lower_value =
-        crate::validation::simple::validate_simple_type(lower, parse_base, schema_set).ok()?;
+        crate::validation::simple::validate_schema_literal(lower, parse_base, schema_set, None)
+            .ok()?;
     let upper_value =
-        crate::validation::simple::validate_simple_type(upper, parse_base, schema_set).ok()?;
+        crate::validation::simple::validate_schema_literal(upper, parse_base, schema_set, None)
+            .ok()?;
     compare_xml_values(
         schema_set.is_xsd10(),
         (&lower_value.typed_value, lower),
@@ -1052,7 +1211,12 @@ fn is_bound_self_violation(
         _ => return false,
     };
     base_bound.is_some_and(|bound| {
-        crate::types::facets::literal_values_equal(content.datatype, value, bound)
+        crate::types::facets::literal_values_equal_in(
+            schema_set.is_xsd10(),
+            content.datatype,
+            value,
+            bound,
+        )
     })
 }
 
@@ -1113,9 +1277,47 @@ pub(super) fn validate_simple_content_restriction_facets(
             location,
         ));
     }
-    // QName / NOTATION values need the schema's namespace bindings; they keep
+    // A list content's whiteSpace is collapse and cannot be changed
+    // (Datatypes §4.3.6), as for a list simple type.
+    if variety == SimpleTypeVariety::List
+        && sc
+            .facets
+            .whitespace
+            .as_ref()
+            .is_some_and(|ws| ws.value != crate::types::facets::WhitespaceMode::Collapse)
+    {
+        let (location, type_name) = type_error_context(schema_set, type_def);
+        return Err(SchemaError::structural(
+            "cos-st-restricts",
+            format!(
+                "Complex type '{}' cannot change the whiteSpace of its list content from collapse \
+                 (whiteSpace valid restriction)",
+                type_name
+            ),
+            location,
+        ));
+    }
+    // QName / NOTATION values need the schema's namespace bindings: each
+    // enumeration literal is read with those of the element it was written on
+    // (§3.3.18) in the base's value space (§4.3.5.5); the other facets keep
     // the check they had (the instance comparison).
     if crate::validation::simple::type_has_qname_values(facet_base, schema_set) {
+        if let Some(enumeration) = &sc.facets.enumeration {
+            if let Some(value) = sorted_values(enumeration)
+                .into_iter()
+                .find(|value| !qname_literal_in_base(schema_set, enumeration, value, facet_base))
+            {
+                let (location, type_name) = type_error_context(schema_set, type_def);
+                return Err(SchemaError::structural(
+                    "enumeration-valid-restriction",
+                    format!(
+                        "Enumeration value '{}' in type '{}' is not in the value space of the base content type",
+                        value, type_name
+                    ),
+                    location,
+                ));
+            }
+        }
         return Ok(());
     }
     let (location, type_name) = type_error_context(schema_set, type_def);
@@ -1136,7 +1338,7 @@ pub(super) fn validate_simple_content_restriction_facets(
     })?;
 
     let in_base = |value: &str| {
-        crate::validation::simple::validate_simple_type(value, facet_base, schema_set)
+        crate::validation::simple::validate_schema_literal(value, facet_base, schema_set, None)
     };
     if let Some(enumeration) = &sc.facets.enumeration {
         if let Some(value) = sorted_values(enumeration)
@@ -1184,7 +1386,12 @@ pub(super) fn validate_simple_content_restriction_facets(
         // whatever else the base's facets say (§4.3.8.1, §4.3.9.1: "or be
         // equal to {value} in {base type definition}").
         let at_base_bound = base_bound.is_some_and(|bound| {
-            crate::types::facets::literal_values_equal(datatype, value, bound)
+            crate::types::facets::literal_values_equal_in(
+                schema_set.is_xsd10(),
+                datatype,
+                value,
+                bound,
+            )
         });
         if !at_base_bound {
             return Err(SchemaError::structural(
@@ -1272,9 +1479,10 @@ struct ContentFacets {
 /// `key`: a complex type's simple-content restriction contributes its own
 /// facets on top of those of its inline `<simpleType>`, or of its base's
 /// content type (the order `validate_simple_type` validates in).
-fn content_facets(schema_set: &SchemaSet, key: TypeKey, depth: u32) -> Option<ContentFacets> {
+fn content_facets(schema_set: &SchemaSet, key: TypeKey, depth: usize) -> Option<ContentFacets> {
     use crate::parser::frames::{ComplexContentResult, DerivationMethod};
-    if depth > 64 {
+    // Every chain is read to its end (`SchemaSet::type_chain_bound`).
+    if depth > schema_set.type_chain_bound() {
         return None;
     }
     match key {
@@ -1283,7 +1491,7 @@ fn content_facets(schema_set: &SchemaSet, key: TypeKey, depth: u32) -> Option<Co
             let builtin = schema_set.builtin_types();
             let mut datatype = None;
             let mut current = Some(TypeKey::Simple(sk));
-            for _ in 0..64 {
+            for _ in 0..schema_set.type_chain_bound() {
                 let Some(TypeKey::Simple(k)) = current else {
                     break;
                 };

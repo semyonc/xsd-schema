@@ -9,7 +9,10 @@
 //! is returned, so nothing of a refused tag reaches a caller that interns
 //! names. What quick-xml itself detects (mismatched end tags, unclosed
 //! markup) is reported the same way, as [`NotWellFormed`]; only an I/O error
-//! of the source stays quick-xml's.
+//! of the source stays quick-xml's. quick-xml also refuses an event whose
+//! bytes are not UTF-8 before the layer sees it; the layer then runs its
+//! checks on those bytes, so such input is reported with the rule, message
+//! and position the checks give it (`not_utf8`).
 //!
 //! The rules are those of the version the XML declaration names: XML 1.1
 //! (Second Edition) and Namespaces in XML 1.1 for exactly `version="1.1"`,
@@ -23,10 +26,18 @@
 //! Positions are byte offsets into the input, a leading byte-order mark
 //! included ([`buffer_position`](WfReader::buffer_position) too).
 //!
+//! There are two sources. A [`WfReader`] over any `BufRead` reads each event
+//! into the caller's buffer ([`read_event_into`](WfReader::read_event_into));
+//! a [`SliceWfReader`], over input that is in memory as a whole, hands out
+//! events that borrow the input ([`read_event`](SliceWfReader::read_event)),
+//! without the copy. Both run the same checks on the same bytes, so what they
+//! accept, the events and every diagnostic are the same. A caller's read loop
+//! takes its events through [`NextEvent`], which both implement.
+//!
 //! The case of the `<!DOCTYPE` keyword is not visible in quick-xml's event:
-//! it is checked on the markup still in the buffer, by
-//! [`confirm_doctype`](WfReader::confirm_doctype) (a caller that reports the
-//! declaration calls it first) or else at the next read.
+//! it is checked on the markup (still in the buffer, or in the input), by
+//! [`NextEvent::confirm_doctype`] (a caller that reports the declaration
+//! calls it first) or else at the next read.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -35,7 +46,7 @@ use std::io::BufRead;
 
 use ahash::AHasher;
 use quick_xml::errors::{IllFormedError, SyntaxError};
-use quick_xml::events::Event;
+use quick_xml::events::{BytesCData, Event};
 use quick_xml::Reader;
 
 use super::chars::{
@@ -212,27 +223,70 @@ impl Max {
     }
 }
 
-/// One namespace binding in scope: the namespace name and its hash, computed
-/// once per declaration, so that attributes compare expanded names by hash
-/// first. An empty name is a prefix undeclared (Namespaces in XML 1.1).
-#[derive(Debug)]
+/// One namespace declaration in force: its prefix and its namespace name
+/// (bytes of [`Scope::bytes`]) and the hash of each. An empty name is a prefix
+/// undeclared (Namespaces in XML 1.1).
+#[derive(Debug, Clone, Copy)]
 struct Binding {
+    /// The hash of the namespace name, computed once per declaration, so
+    /// that attributes compare expanded names by hash first.
     hash: u64,
-    uri: Box<[u8]>,
+    /// The key of the prefix in [`Scope::heads`].
+    key: u64,
+    /// The prefix is `bytes[start..mid]`, the namespace name `bytes[mid..end]`.
+    start: usize,
+    mid: usize,
+    end: usize,
+    /// The next declaration in force with the same key (an index into
+    /// [`Scope::bindings`]): the one of the same prefix that this one hides
+    /// or, where two prefixes share a key, one of the other prefix.
+    older: Option<usize>,
+}
+
+/// The hasher of [`Scope::heads`], whose keys are hashes already.
+#[derive(Debug, Default, Clone, Copy)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // Not reached: the keys are `u64`.
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
 }
 
 /// The layer's own namespace scope: what each prefix is bound to, for NSC:
 /// Prefix Declared, NSC: Attributes Unique and the namespaces-in-scope limit.
 /// Changed only by elements that declare namespaces.
+///
+/// Everything is kept in three flat buffers that a declaration appends to
+/// and the end of its element truncates, so a declaration allocates nothing
+/// once they have grown, and the memory held is that of the declarations in
+/// force.
 #[derive(Debug, Default)]
 struct Scope {
-    /// Per prefix (the empty one for the default namespace), its bindings
-    /// from the outermost declaration in force to the innermost: the
-    /// restoration stack. An empty name is an undeclaration.
-    bindings: FastMap<Box<[u8]>, Vec<Binding>>,
-    /// The prefixes declared by the open elements, in order.
-    declared: Vec<Box<[u8]>>,
-    /// Per open element with declarations: its depth and `declared.len()`
+    /// The declarations of the open elements, in document order: the
+    /// restoration stack.
+    bindings: Vec<Binding>,
+    /// Their prefixes and namespace names, one after the other.
+    bytes: Vec<u8>,
+    /// Per prefix key (the keyed hash of the prefix, the empty one for the
+    /// default namespace), the innermost declaration in force with that key;
+    /// the older ones follow through [`Binding::older`].
+    heads: HashMap<u64, usize, BuildHasherDefault<KeyHasher>>,
+    /// The hash key of the prefixes: random per scope, so that no input
+    /// chooses its collisions.
+    keys: ahash::RandomState,
+    /// Per open element with declarations: its depth and `bindings.len()`
     /// before them.
     marks: Vec<(usize, usize)>,
     /// How many prefixes (the default namespace included, the `xml` prefix
@@ -247,33 +301,59 @@ impl Scope {
         self.active
     }
 
-    /// Whether `prefix` counts towards `active` with this innermost binding.
-    fn counts(prefix: &[u8], top: Option<&Binding>) -> bool {
-        prefix != b"xml" && top.is_some_and(|b| !b.uri.is_empty())
+    /// Forgets every declaration and keeps the buffers: the scope of the
+    /// next document.
+    #[cfg(feature = "plan")]
+    fn clear(&mut self) {
+        self.bindings.clear();
+        self.bytes.clear();
+        self.heads.clear();
+        self.marks.clear();
+        self.active = 0;
+    }
+
+    /// The key of a prefix in `heads`.
+    #[inline]
+    fn key(&self, prefix: &[u8]) -> u64 {
+        self.keys.hash_one(prefix)
+    }
+
+    /// The innermost declaration of `prefix` in force, in the chain that
+    /// starts at `at`.
+    fn find(&self, mut at: Option<usize>, prefix: &[u8]) -> Option<&Binding> {
+        while let Some(i) = at {
+            let b = &self.bindings[i];
+            if &self.bytes[b.start..b.mid] == prefix {
+                return Some(b);
+            }
+            at = b.older;
+        }
+        None
     }
 
     fn push(&mut self, depth: usize, prefix: &[u8], uri: &[u8]) {
         if self.marks.last().map(|m| m.0) != Some(depth) {
-            self.marks.push((depth, self.declared.len()));
+            self.marks.push((depth, self.bindings.len()));
         }
-        let binding = Binding {
-            hash: fnv1a(uri),
-            uri: uri.into(),
-        };
-        let was = match self.bindings.get_mut(prefix) {
-            Some(stack) => {
-                let was = Self::counts(prefix, stack.last());
-                stack.push(binding);
-                was
-            }
-            None => {
-                self.bindings.insert(prefix.into(), vec![binding]);
-                false
-            }
-        };
-        let now = prefix != b"xml" && !uri.is_empty();
+        let key = self.key(prefix);
+        let older = self.heads.insert(key, self.bindings.len());
+        // Whether the prefix counts towards `active` before and after.
+        let counted = prefix != b"xml";
+        let was = counted && self.find(older, prefix).is_some_and(|b| b.mid != b.end);
+        let now = counted && !uri.is_empty();
         self.active = self.active + usize::from(now) - usize::from(was);
-        self.declared.push(prefix.into());
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(prefix);
+        let mid = self.bytes.len();
+        self.bytes.extend_from_slice(uri);
+        self.bindings.push(Binding {
+            hash: fnv1a(uri),
+            key,
+            start,
+            mid,
+            end: self.bytes.len(),
+            older,
+        });
     }
 
     /// Closes the element at `depth`.
@@ -289,17 +369,20 @@ impl Scope {
     #[inline(never)]
     fn pop_declarations(&mut self) {
         let (_, mark) = self.marks.pop().expect("checked above");
-        while self.declared.len() > mark {
-            let prefix = self.declared.pop().expect("above the mark");
-            if let Some(stack) = self.bindings.get_mut(&prefix) {
-                let was = Self::counts(&prefix, stack.last());
-                stack.pop();
-                let now = Self::counts(&prefix, stack.last());
-                self.active = self.active + usize::from(now) - usize::from(was);
-                if stack.is_empty() {
-                    self.bindings.remove(&prefix);
-                }
-            }
+        while self.bindings.len() > mark {
+            // The last declaration is the head of its chain: every later
+            // one is gone and has put its `older` back.
+            let b = self.bindings.pop().expect("above the mark");
+            match b.older {
+                Some(older) => self.heads.insert(b.key, older),
+                None => self.heads.remove(&b.key),
+            };
+            let prefix = &self.bytes[b.start..b.mid];
+            let counted = prefix != b"xml";
+            let was = counted && b.mid != b.end;
+            let now = counted && self.find(b.older, prefix).is_some_and(|o| o.mid != o.end);
+            self.active = self.active + usize::from(now) - usize::from(was);
+            self.bytes.truncate(b.start);
         }
     }
 
@@ -309,11 +392,10 @@ impl Scope {
         if prefix == b"xml" {
             return Some((fnv1a(XML_NAMESPACE.as_bytes()), XML_NAMESPACE.as_bytes()));
         }
-        self.bindings
-            .get(prefix)
-            .and_then(|s| s.last())
-            .filter(|b| !b.uri.is_empty())
-            .map(|b| (b.hash, &*b.uri))
+        let head = self.heads.get(&self.key(prefix)).copied();
+        self.find(head, prefix)
+            .filter(|b| b.mid != b.end)
+            .map(|b| (b.hash, &self.bytes[b.mid..b.end]))
     }
 }
 
@@ -381,6 +463,24 @@ impl AttrSpan {
         &tag[self.value.0..self.value.1]
     }
 
+    /// [`value`](Self::value) of a tag that is text already (quick-xml hands
+    /// a start tag out as `str`): a value that needs no normalization is cut
+    /// out of it, with no second look at its bytes.
+    #[cfg(feature = "plan")]
+    #[inline]
+    pub(crate) fn value_in<'t>(
+        &self,
+        tag: &'t str,
+        version: quick_xml::XmlVersion,
+    ) -> Result<Cow<'t, str>, quick_xml::Error> {
+        match tag.get(self.value.0..self.value.1) {
+            Some(raw) if !self.needs_normalization => Ok(Cow::Borrowed(raw)),
+            // Normalization; or offsets that are no character boundaries
+            // (not reached: a value lies between two quotes).
+            _ => self.value(tag.as_bytes(), version),
+        }
+    }
+
     /// The normalized value (XML 1.0 / 1.1 §3.3.3), as quick-xml's
     /// `Attribute::normalized_value` gives it for `version` (the reader's
     /// [`quick_xml_version`](WfReader::quick_xml_version)). The value was
@@ -390,19 +490,61 @@ impl AttrSpan {
         tag: &'t [u8],
         version: quick_xml::XmlVersion,
     ) -> Result<Cow<'t, str>, quick_xml::Error> {
-        let raw = self.raw_value(tag);
+        let text = |b: &'t [u8]| std::str::from_utf8(b).map_err(quick_xml::Error::from);
+        let raw = text(self.raw_value(tag))?;
         if self.needs_normalization {
             quick_xml::events::attributes::Attribute {
-                key: quick_xml::name::QName(self.key(tag)),
+                key: quick_xml::name::QName(text(self.key(tag))?),
                 value: Cow::Borrowed(raw),
             }
             .normalized_value(version)
         } else {
-            std::str::from_utf8(raw)
-                .map(Cow::Borrowed)
-                .map_err(|e| quick_xml::Error::Encoding(e.into()))
+            Ok(Cow::Borrowed(raw))
         }
     }
+}
+
+/// An event as the checks see it: the bytes quick-xml hands out for it,
+/// between the markup delimiters (an end tag's are not looked at).
+#[derive(Debug, Clone, Copy)]
+enum Raw<'a> {
+    Text(&'a [u8]),
+    /// Between `&` and `;`.
+    Ref(&'a [u8]),
+    Start(&'a [u8]),
+    Empty(&'a [u8]),
+    End,
+    CData(&'a [u8]),
+    Comment(&'a [u8]),
+    Pi(&'a [u8]),
+    Decl(&'a [u8]),
+    /// After `<!DOCTYPE` and white space, up to `>`.
+    DocType(&'a [u8]),
+    Eof,
+}
+
+impl<'a> Raw<'a> {
+    #[inline]
+    fn of(event: &'a Event<'_>) -> Self {
+        match event {
+            Event::Text(t) => Raw::Text(t.as_bytes()),
+            Event::GeneralRef(r) => Raw::Ref(r.as_bytes()),
+            Event::Start(e) => Raw::Start(e.as_bytes()),
+            Event::Empty(e) => Raw::Empty(e.as_bytes()),
+            Event::End(_) => Raw::End,
+            Event::CData(c) => Raw::CData(c.as_bytes()),
+            Event::Comment(c) => Raw::Comment(c.as_bytes()),
+            Event::PI(p) => Raw::Pi(p.as_bytes()),
+            Event::Decl(d) => Raw::Decl(d.as_bytes()),
+            Event::DocType(t) => Raw::DocType(t.as_bytes()),
+            Event::Eof => Raw::Eof,
+        }
+    }
+}
+
+/// White space as quick-xml reads it around names and in declarations.
+fn is_quick_xml_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\r' | b'\n' | b'\t')
 }
 
 /// The document type declaration returned last, whose keyword is still to be
@@ -410,14 +552,33 @@ impl AttrSpan {
 /// (so that an unrelated buffer is not mistaken for it).
 #[derive(Debug, Clone, Copy)]
 struct PendingDoctype {
+    /// Where the read that returned it started, in quick-xml offsets (white
+    /// space the read skipped included).
+    before: u64,
     after: u64,
     len: usize,
     hash: u64,
 }
 
 /// The well-formedness layer over a `quick_xml::Reader`.
-pub(crate) struct WfReader<B> {
+///
+/// `W` is what the reader keeps of the input itself: nothing (`()`) for a
+/// buffered source, the whole input for a [`SliceWfReader`].
+pub(crate) struct WfReader<B, W = ()> {
     inner: Reader<B>,
+    /// The whole input, a leading BOM included (`()` for a buffered source).
+    whole: W,
+    /// Everything the checks keep, shared by both sources.
+    st: WfState,
+}
+
+/// The well-formedness layer's state and its checks, independent of the
+/// source: one copy of the check code serves the buffered and the slice
+/// reader (so neither changes how the other is compiled).
+struct WfState {
+    /// quick-xml's `trim_text_start`: white space before character data and
+    /// markup is skipped.
+    trim: bool,
     /// Length of a leading UTF-8 byte-order mark that quick-xml removed (it
     /// counts offsets after it); added to every reported position.
     bom: u64,
@@ -442,15 +603,93 @@ pub(crate) struct WfReader<B> {
     scope: Scope,
     /// The attributes of the last start tag.
     attrs: Vec<AttrSpan>,
+    /// Of the last start tag: the offset of the colon in its name, if it is
+    /// prefixed, and how many namespace declarations it has.
+    #[cfg(feature = "plan")]
+    name_colon: Option<usize>,
+    #[cfg(feature = "plan")]
+    declarations: usize,
     version: XmlVersion,
-    declaration: Option<XmlDeclaration>,
+    /// The XML declaration, once read: what it says, with its `version` and
+    /// its `encoding` kept one after the other in `decl_text`.
+    declaration: Option<DeclSeen>,
+    decl_text: String,
     /// Where the last event's markup starts, in quick-xml offsets.
     last_start: u64,
     /// The qualified names of the open elements, as written, one after the
     /// other (`open_at` has where each starts): for naming the innermost one
     /// when the input ends inside it.
+    ///
+    /// A source that has the whole input (`names_in_input`) does not copy
+    /// them: `open_at` then has where each name starts in the input, and
+    /// `open` holds the innermost name only, brought in before an error
+    /// that names it is built ([`SliceWfReader::name_innermost`]).
     open: Vec<u8>,
     open_at: Vec<usize>,
+    names_in_input: bool,
+}
+
+/// The growable buffers of a reader. A caller that reads one document after
+/// another takes them from the reader that is done (`WfReader::into_buffers`)
+/// and gives them to the next ([`SliceWfReader::from_slice_reusing`]): this
+/// layer then allocates nothing for a document like the ones read before it.
+/// Empty by default.
+#[derive(Debug, Default)]
+pub(crate) struct WfBuffers {
+    scope: Scope,
+    attrs: Vec<AttrSpan>,
+    open: Vec<u8>,
+    open_at: Vec<usize>,
+    decl_text: String,
+}
+
+/// What the reader keeps of the XML declaration (the text is in
+/// [`WfState::decl_text`]).
+#[derive(Debug, Clone, Copy)]
+struct DeclSeen {
+    /// The length of `version` in the text; `encoding` is the rest.
+    version_len: usize,
+    has_encoding: bool,
+    standalone: Option<bool>,
+}
+
+/// The XML declaration of the document being read, borrowed from the reader:
+/// an [`XmlDeclaration`] without its strings.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct XmlDeclRef<'r> {
+    /// The `version` pseudo-attribute, e.g. `"1.0"`.
+    pub(crate) version: &'r str,
+    /// The `encoding` pseudo-attribute, if any, as written.
+    pub(crate) encoding: Option<&'r str>,
+    /// The `standalone` pseudo-attribute, if any.
+    pub(crate) standalone: Option<bool>,
+}
+
+impl XmlDeclRef<'_> {
+    /// The declaration as the public type.
+    pub(crate) fn to_declaration(self) -> XmlDeclaration {
+        XmlDeclaration {
+            version: self.version.to_string(),
+            encoding: self.encoding.map(str::to_string),
+            standalone: self.standalone,
+        }
+    }
+}
+
+/// A [`WfReader`] over input that is in memory as a whole: its events borrow
+/// the input ([`read_event`](Self::read_event)).
+pub(crate) type SliceWfReader<'a> = WfReader<&'a [u8], &'a [u8]>;
+
+/// The UTF-8 byte-order mark.
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+/// A quick-xml reader configured the way the layer reads.
+fn configured<B>(mut inner: Reader<B>, trim_text_start: bool) -> Reader<B> {
+    let config = inner.config_mut();
+    config.trim_text_start = trim_text_start;
+    config.trim_text_end = false;
+    config.check_end_names = true;
+    inner
 }
 
 impl<B: BufRead> WfReader<B> {
@@ -458,86 +697,13 @@ impl<B: BufRead> WfReader<B> {
     /// option (white space before character data and markup is skipped); the
     /// instance readers keep it off, the schema-document reader on.
     pub(crate) fn new(reader: B, limits: &ParseLimits, trim_text_start: bool) -> Self {
-        let mut inner = Reader::from_reader(reader);
-        let config = inner.config_mut();
-        config.trim_text_start = trim_text_start;
-        config.trim_text_end = false;
-        config.check_end_names = true;
-        WfReader {
-            inner,
-            bom: 0,
-            started: false,
-            decl_at: 0,
-            max: Max::of(limits),
-            phase: Phase::Prolog,
-            depth: 0,
-            events: 0,
-            count_event: true,
-            seen_doctype: false,
-            doctype_pending: None,
-            nodes: 0,
-            run: None,
-            scope: Scope::default(),
-            attrs: Vec::new(),
-            version: XmlVersion::V1_0,
-            declaration: None,
-            last_start: 0,
-            open: Vec::new(),
-            open_at: Vec::new(),
-        }
-    }
-
-    /// The attributes of the start tag returned last (offsets into its
-    /// bytes), in document order.
-    pub(crate) fn attributes(&self) -> &[AttrSpan] {
-        &self.attrs
-    }
-
-    /// The underlying quick-xml reader.
-    pub(crate) fn inner(&self) -> &Reader<B> {
-        &self.inner
-    }
-
-    /// The byte offset into the input (a leading BOM included) up to which
-    /// the input has been read.
-    pub(crate) fn buffer_position(&self) -> u64 {
-        self.inner.buffer_position() + self.bom
-    }
-
-    /// The byte offset into the input (a leading BOM included) where the
-    /// markup of the event returned last starts: the `<` of a tag or a
-    /// declaration.
-    pub(crate) fn event_start(&self) -> u64 {
-        self.last_start + self.bom
-    }
-
-    /// The version whose rules apply (known once the XML declaration, if
-    /// any, has been read).
-    pub(crate) fn xml_version(&self) -> XmlVersion {
-        self.version
-    }
-
-    /// The same, as quick-xml's normalization functions take it.
-    pub(crate) fn quick_xml_version(&self) -> quick_xml::XmlVersion {
-        match self.version {
-            XmlVersion::V1_1 => quick_xml::XmlVersion::Explicit1_1,
-            _ => quick_xml::XmlVersion::Implicit1_0,
-        }
-    }
-
-    /// The XML declaration, once it has been read.
-    pub(crate) fn declaration(&self) -> Option<&XmlDeclaration> {
-        self.declaration.as_ref()
-    }
-
-    /// Checks the keyword of the document type declaration just returned,
-    /// on its markup in `buf` (the buffer it was read into, before the next
-    /// read). A caller that reports the declaration calls this first.
-    pub(crate) fn confirm_doctype(&mut self, buf: &[u8]) -> Result<(), WfError> {
-        match self.doctype_pending.take() {
-            Some(p) => self.check_doctype_markup(buf, p),
-            None => Ok(()),
-        }
+        WfReader::with_parts(
+            configured(Reader::from_reader(reader), trim_text_start),
+            (),
+            limits,
+            WfBuffers::default(),
+            false,
+        )
     }
 
     /// The next event, checked. Clears `buf` first.
@@ -545,34 +711,387 @@ impl<B: BufRead> WfReader<B> {
         &mut self,
         buf: &'b mut Vec<u8>,
     ) -> Result<Event<'b>, WfError> {
-        if !self.started {
-            self.started = true;
+        if !self.st.started {
+            self.st.started = true;
             // quick-xml removes a UTF-8 BOM it sees in the first fill of its
             // source and counts offsets after it; look the same way (a BOM
             // split across fills is taken care of in `check_text`).
             match self.inner.get_mut().fill_buf() {
-                Ok([0xEF, 0xBB, 0xBF, ..]) => self.bom = 3,
+                Ok([0xEF, 0xBB, 0xBF, ..]) => self.st.bom = 3,
                 Ok(_) => {}
                 Err(e) => return Err(WfError::Io(e)),
             }
         }
-        if let Some(p) = self.doctype_pending.take() {
-            self.check_doctype_markup(buf, p)?;
+        if let Some(p) = self.st.doctype_pending.take() {
+            self.st.check_doctype_markup(buf, p)?;
         }
         buf.clear();
         let before = self.inner.buffer_position();
-        let event = match self.inner.read_event_into(buf) {
+        // quick-xml refuses an event whose bytes are not UTF-8 after it has
+        // read them into `buf`; they are what the checks below explain that
+        // refusal with. The borrow checker cannot see that a failed read
+        // leaves no borrow of `buf` behind (the returned event is the only
+        // thing that borrows it), so the buffer is reached through a raw
+        // pointer on that path (doc/UNSAFE.md, item 3). The slice source
+        // (`SliceWfReader::read_event`) takes the refused bytes from the
+        // input instead and needs neither block.
+        let buf: *mut Vec<u8> = buf;
+        // SAFETY: `buf` comes from the `&'b mut Vec<u8>` this function holds,
+        // so it is valid and unaliased for `'b`; this is its only use on the
+        // path that returns the event.
+        let event = match self.inner.read_event_into(unsafe { &mut *buf }) {
             Ok(event) => event,
+            Err(quick_xml::Error::Encoding(e)) => {
+                // SAFETY: the read failed, so nothing borrows `*buf` any
+                // more: the error owns its data and the mutable reborrow
+                // above ended with the call. This shared reborrow is the last
+                // use of the pointer.
+                let raw = unsafe { &*buf };
+                return Err(self.refused(raw, before, quick_xml::Error::Encoding(e)));
+            }
             Err(e) => return Err(self.quick_xml_error(e)),
         };
-        let after = self.inner.buffer_position();
-        self.check(&event, before, after)?;
-        if self.count_event {
-            self.events += 1;
-        } else {
-            self.count_event = true;
-        }
+        self.accept(&event, before)?;
         Ok(event)
+    }
+}
+
+impl<'a> SliceWfReader<'a> {
+    /// A reader over the whole input `input`, otherwise as
+    /// [`WfReader::new`].
+    pub(crate) fn from_slice(input: &'a [u8], limits: &ParseLimits, trim_text_start: bool) -> Self {
+        Self::from_slice_reusing(input, limits, trim_text_start, WfBuffers::default())
+    }
+
+    /// [`from_slice`](Self::from_slice) with the buffers of a reader that is
+    /// done (`WfReader::into_buffers`).
+    pub(crate) fn from_slice_reusing(
+        input: &'a [u8],
+        limits: &ParseLimits,
+        trim_text_start: bool,
+        buffers: WfBuffers,
+    ) -> Self {
+        WfReader::with_parts(
+            configured(Reader::from_reader(input), trim_text_start),
+            input,
+            limits,
+            buffers,
+            true,
+        )
+    }
+
+    /// Brings the name of the innermost open element, which this source
+    /// leaves in the input, into the state: called before an error that may
+    /// name it is built.
+    #[cold]
+    #[inline(never)]
+    fn name_innermost(&mut self) {
+        self.st.open.clear();
+        if let Some(&at) = self.st.open_at.last() {
+            let rest = self.whole.get(at..).unwrap_or_default();
+            let end = scan_name(rest, 0).map_or(0, |name| name.end);
+            self.st.open.extend_from_slice(&rest[..end]);
+        }
+    }
+
+    /// The next event, checked; it borrows the input.
+    pub(crate) fn read_event(&mut self) -> Result<Event<'a>, WfError> {
+        if !self.st.started {
+            self.st.started = true;
+            // quick-xml's slice reader removes a leading UTF-8 BOM before its
+            // first event and counts offsets after it, as the buffered one
+            // does with a BOM in its first fill (here the whole input).
+            if self.whole.starts_with(UTF8_BOM) {
+                self.st.bom = 3;
+            }
+        }
+        if let Some(p) = self.st.doctype_pending.take() {
+            self.st
+                .check_doctype_markup(self.markup(p.before, p.after), p)?;
+        }
+        let before = self.inner.buffer_position();
+        let event = match self.inner.read_event() {
+            Ok(event) => event,
+            Err(quick_xml::Error::Encoding(e)) => {
+                // quick-xml has moved past the refused bytes (its offset
+                // counts them, as the buffered reader's does), so they are
+                // the input between the two offsets.
+                let raw = self.markup(before, self.inner.buffer_position());
+                self.name_innermost();
+                return Err(self.refused(raw, before, quick_xml::Error::Encoding(e)));
+            }
+            Err(e) => {
+                self.name_innermost();
+                return Err(self.quick_xml_error(e));
+            }
+        };
+        if matches!(event, Event::Eof) {
+            // Input that ends inside an element is refused with its name.
+            self.name_innermost();
+        }
+        self.accept(&event, before)?;
+        Ok(event)
+    }
+
+    /// The bytes of the event read from the quick-xml offset `before` to
+    /// `after`: what the buffered reader holds in its buffer for it. That is
+    /// the input between the two, less the white space the read skipped
+    /// before it (with `trim_text_start`; the event itself never starts with
+    /// white space then).
+    fn markup(&self, before: u64, after: u64) -> &'a [u8] {
+        let whole: &'a [u8] = self.whole;
+        let at = |q: u64| usize::try_from(q + self.st.bom).unwrap_or(usize::MAX);
+        let bytes = whole.get(at(before)..at(after)).unwrap_or_default();
+        if self.st.trim {
+            let skipped = bytes
+                .iter()
+                .position(|&b| !is_quick_xml_space(b))
+                .unwrap_or(bytes.len());
+            &bytes[skipped..]
+        } else {
+            bytes
+        }
+    }
+}
+
+/// Where a caller's read loop takes its checked events from: a buffered
+/// [`WfReader`] or a [`SliceWfReader`]. Implemented by both, so a loop body
+/// is written once and monomorphized per source.
+///
+/// `'i` is the input's lifetime for a slice source (any lifetime for a
+/// buffered one). Events borrow `buf` (or, from a slice, the input), and the
+/// same buffer is passed to every call.
+pub(crate) trait NextEvent<'i> {
+    /// The next event, checked.
+    fn next_event<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>, WfError>
+    where
+        'i: 'b;
+
+    /// Checks the keyword of the document type declaration just returned,
+    /// on its markup (in `buf`, the buffer it was read into, before the next
+    /// read; a slice source looks at the input). A caller that reports the
+    /// declaration calls this first.
+    fn confirm_doctype(&mut self, buf: &[u8]) -> Result<(), WfError>;
+}
+
+impl<'i, B: BufRead> NextEvent<'i> for WfReader<B> {
+    #[inline(always)]
+    fn next_event<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>, WfError>
+    where
+        'i: 'b,
+    {
+        self.read_event_into(buf)
+    }
+
+    fn confirm_doctype(&mut self, buf: &[u8]) -> Result<(), WfError> {
+        match self.st.doctype_pending.take() {
+            Some(p) => self.st.check_doctype_markup(buf, p),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<'i> NextEvent<'i> for SliceWfReader<'i> {
+    #[inline(always)]
+    fn next_event<'b>(&mut self, _buf: &'b mut Vec<u8>) -> Result<Event<'b>, WfError>
+    where
+        'i: 'b,
+    {
+        self.read_event()
+    }
+
+    fn confirm_doctype(&mut self, _buf: &[u8]) -> Result<(), WfError> {
+        match self.st.doctype_pending.take() {
+            Some(p) => self
+                .st
+                .check_doctype_markup(self.markup(p.before, p.after), p),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<B: BufRead, W> WfReader<B, W> {
+    /// A reader over the configured quick-xml reader `inner`, with the
+    /// (empty) buffers `buffers`. `names_in_input`: the source keeps the
+    /// whole input, so the names of the open elements are left in it.
+    fn with_parts(
+        inner: Reader<B>,
+        whole: W,
+        limits: &ParseLimits,
+        buffers: WfBuffers,
+        names_in_input: bool,
+    ) -> Self {
+        let trim = inner.config().trim_text_start;
+        let WfBuffers {
+            scope,
+            attrs,
+            open,
+            open_at,
+            decl_text,
+        } = buffers;
+        WfReader {
+            inner,
+            whole,
+            st: WfState {
+                trim,
+                bom: 0,
+                started: false,
+                decl_at: 0,
+                max: Max::of(limits),
+                phase: Phase::Prolog,
+                depth: 0,
+                events: 0,
+                count_event: true,
+                seen_doctype: false,
+                doctype_pending: None,
+                nodes: 0,
+                run: None,
+                scope,
+                attrs,
+                #[cfg(feature = "plan")]
+                name_colon: None,
+                #[cfg(feature = "plan")]
+                declarations: 0,
+                version: XmlVersion::V1_0,
+                declaration: None,
+                decl_text,
+                last_start: 0,
+                open,
+                open_at,
+                names_in_input,
+            },
+        }
+    }
+
+    /// The reader's buffers, emptied, for the reader of the next document
+    /// ([`SliceWfReader::from_slice_reusing`]).
+    #[cfg(feature = "plan")]
+    pub(crate) fn into_buffers(self) -> WfBuffers {
+        let WfState {
+            mut scope,
+            mut attrs,
+            mut open,
+            mut open_at,
+            mut decl_text,
+            ..
+        } = self.st;
+        scope.clear();
+        attrs.clear();
+        open.clear();
+        open_at.clear();
+        decl_text.clear();
+        WfBuffers {
+            scope,
+            attrs,
+            open,
+            open_at,
+            decl_text,
+        }
+    }
+
+    /// Checks the event just read from the quick-xml offset `before` and
+    /// counts it.
+    #[inline(always)]
+    fn accept(&mut self, event: &Event<'_>, before: u64) -> Result<(), WfError> {
+        let after = self.inner.buffer_position();
+        let st = &mut self.st;
+        st.check(Raw::of(event), before, after)?;
+        if st.count_event {
+            st.events += 1;
+        } else {
+            st.count_event = true;
+        }
+        Ok(())
+    }
+
+    /// The attributes of the start tag returned last (offsets into its
+    /// bytes), in document order.
+    pub(crate) fn attributes(&self) -> &[AttrSpan] {
+        &self.st.attrs
+    }
+
+    /// The offset of the colon in the name of the start tag returned last
+    /// (into its bytes), when the name has a prefix: the name was scanned
+    /// and is a qualified name.
+    #[cfg(feature = "plan")]
+    pub(crate) fn name_colon(&self) -> Option<usize> {
+        self.st.name_colon
+    }
+
+    /// How many of [`attributes`](Self::attributes) are namespace
+    /// declarations.
+    #[cfg(feature = "plan")]
+    pub(crate) fn namespace_declarations(&self) -> usize {
+        self.st.declarations
+    }
+
+    /// The byte offset into the input (a leading BOM included) up to which
+    /// the input has been read.
+    pub(crate) fn buffer_position(&self) -> u64 {
+        self.inner.buffer_position() + self.st.bom
+    }
+
+    /// The byte offset into the input (a leading BOM included) where the
+    /// markup of the event returned last starts: the `<` of a tag or a
+    /// declaration.
+    pub(crate) fn event_start(&self) -> u64 {
+        self.st.last_start + self.st.bom
+    }
+
+    /// The version whose rules apply (known once the XML declaration, if
+    /// any, has been read).
+    pub(crate) fn xml_version(&self) -> XmlVersion {
+        self.st.version
+    }
+
+    /// The same, as quick-xml's normalization functions take it.
+    pub(crate) fn quick_xml_version(&self) -> quick_xml::XmlVersion {
+        self.st.quick_xml_version()
+    }
+
+    /// The XML declaration, once it has been read.
+    pub(crate) fn declaration(&self) -> Option<XmlDeclRef<'_>> {
+        let d = self.st.declaration?;
+        let (version, encoding) = self.st.decl_text.split_at(d.version_len);
+        Some(XmlDeclRef {
+            version,
+            encoding: d.has_encoding.then_some(encoding),
+            standalone: d.standalone,
+        })
+    }
+
+    /// For a caller decoding the event returned last: its start and the
+    /// version, to report as this layer's error what its checks rule out
+    /// ([`Recheck`]).
+    pub(crate) fn recheck(&self) -> Recheck {
+        self.st.recheck()
+    }
+
+    /// What quick-xml detected, as a well-formedness error at quick-xml's
+    /// error position (I/O errors stay quick-xml's).
+    #[cold]
+    #[inline(never)]
+    fn quick_xml_error(&self, e: quick_xml::Error) -> WfError {
+        self.st.quick_xml_error_at(e, self.inner.error_position())
+    }
+
+    /// The bytes `raw` of an event quick-xml refused as not UTF-8, read from
+    /// the quick-xml offset `before`: see [`WfState::not_utf8`].
+    #[cold]
+    #[inline(never)]
+    fn refused(&mut self, raw: &[u8], before: u64, e: quick_xml::Error) -> WfError {
+        let (after, at) = (self.inner.buffer_position(), self.inner.error_position());
+        self.st.not_utf8(raw, before, after, at, e)
+    }
+}
+
+impl WfState {
+    /// See [`WfReader::quick_xml_version`].
+    fn quick_xml_version(&self) -> quick_xml::XmlVersion {
+        match self.version {
+            XmlVersion::V1_1 => quick_xml::XmlVersion::Explicit1_1,
+            _ => quick_xml::XmlVersion::Implicit1_0,
+        }
     }
 
     // ── Errors ───────────────────────────────────────────────────────────
@@ -594,12 +1113,11 @@ impl<B: BufRead> WfReader<B> {
         WfError::Limit(LimitExceeded::new(limit, max, found, pos + self.bom))
     }
 
-    /// What quick-xml detected, as a well-formedness error at quick-xml's
-    /// error position (I/O errors stay quick-xml's).
+    /// What quick-xml detected, as a well-formedness error at the quick-xml
+    /// offset `pos` (I/O errors stay quick-xml's).
     #[cold]
     #[inline(never)]
-    fn quick_xml_error(&self, e: quick_xml::Error) -> WfError {
-        let pos = self.inner.error_position();
+    fn quick_xml_error_at(&self, e: quick_xml::Error, pos: u64) -> WfError {
         match e {
             quick_xml::Error::Syntax(SyntaxError::InvalidBangMarkup) => self.nwf(
                 R::Markup,
@@ -676,6 +1194,116 @@ impl<B: BufRead> WfReader<B> {
         }
     }
 
+    /// An event quick-xml refused because its bytes, `raw` (all of its
+    /// markup, or all of its text), are not UTF-8: reported as the checks
+    /// report it, so the rule, message and position do not depend on which
+    /// layer saw the bytes first. The event is taken apart the way quick-xml
+    /// does before it decodes (`ReaderState::emit_*`), and what quick-xml
+    /// would have refused on the way — an end tag that matches no open
+    /// element, an unclosed reference, a misspelled `<!` keyword — is
+    /// refused as it is then. `before` is where the read started, `after`
+    /// where quick-xml stopped and `error_at` its error position.
+    #[cold]
+    #[inline(never)]
+    fn not_utf8(
+        &mut self,
+        raw: &[u8],
+        before: u64,
+        after: u64,
+        error_at: u64,
+        e: quick_xml::Error,
+    ) -> WfError {
+        let Some(start) = after
+            .checked_sub(raw.len() as u64)
+            .filter(|_| !raw.is_empty())
+        else {
+            // Not an event's bytes (a source that reports an encoding error
+            // as its I/O error): as a caller's decoding reports it.
+            return self.quick_xml_error_at(e, error_at);
+        };
+        let len = raw.len();
+        let refused = |e: quick_xml::Error, pos: u64| Err((e, pos));
+        let event: Result<Raw<'_>, (quick_xml::Error, u64)> = match raw {
+            [b'<', b'!', b'-', ..] if raw.starts_with(b"<!--") && len >= 7 => {
+                Ok(Raw::Comment(&raw[4..len - 3]))
+            }
+            [b'<', b'!', b'-', ..] => refused(SyntaxError::UnclosedComment.into(), start),
+            [b'<', b'!', b'[', ..] if raw.starts_with(b"<![CDATA[") && len >= 12 => {
+                Ok(Raw::CData(&raw[9..len - 3]))
+            }
+            [b'<', b'!', b'[', ..] => refused(SyntaxError::UnclosedCData.into(), start),
+            [b'<', b'!', b'D' | b'd', ..]
+                if len >= 10 && raw[..9].eq_ignore_ascii_case(b"<!DOCTYPE") =>
+            {
+                match raw[9..len - 1].iter().position(|&b| !is_quick_xml_space(b)) {
+                    Some(s) => Ok(Raw::DocType(&raw[9 + s..len - 1])),
+                    None => refused(IllFormedError::MissingDoctypeName.into(), after - 1),
+                }
+            }
+            [b'<', b'!', b'D' | b'd', ..] => refused(SyntaxError::UnclosedDoctype.into(), start),
+            [b'<', b'/', ..] => {
+                // quick-xml compared the name with the open element's and
+                // named the end tag with its decoded name, which bytes that
+                // are not UTF-8 left empty.
+                match self.open_at.last() {
+                    Some(&at) => refused(
+                        IllFormedError::MismatchedEndTag {
+                            expected: String::from_utf8_lossy(self.innermost_name(at)).into_owned(),
+                            found: String::new(),
+                        }
+                        .into(),
+                        start,
+                    ),
+                    None => refused(IllFormedError::UnmatchedEndTag(String::new()).into(), start),
+                }
+            }
+            [b'<', b'?', ..] if len > 3 => {
+                let content = &raw[2..len - 2];
+                if content.starts_with(b"xml")
+                    && (content.len() == 3 || is_quick_xml_space(content[3]))
+                {
+                    Ok(Raw::Decl(content))
+                } else {
+                    Ok(Raw::Pi(content))
+                }
+            }
+            [b'<', ..] if raw.ends_with(b"/>") && len >= 3 => Ok(Raw::Empty(&raw[1..len - 2])),
+            [b'<', ..] if len >= 2 => Ok(Raw::Start(&raw[1..len - 1])),
+            [b'&', ..] if raw.ends_with(b";") && len >= 2 => Ok(Raw::Ref(&raw[1..len - 1])),
+            [b'&', ..] => refused(IllFormedError::UnclosedReference.into(), start),
+            // Markup quick-xml reads to its `>`, so not a lone `<`.
+            [b'<', ..] => return self.bad_bytes(raw, start),
+            _ => Ok(Raw::Text(raw)),
+        };
+        let found = match event {
+            Ok(event) => self.check(event, before, after),
+            Err((e, pos)) => Err(self.quick_xml_error_at(e, pos)),
+        };
+        match found {
+            Err(e) => e,
+            // Every check reads all of its event's bytes, so this is not
+            // reached; were it, the bytes are still refused.
+            Ok(()) => self.bad_bytes(raw, start),
+        }
+    }
+
+    /// The first byte of `raw` (at `start`) that is not UTF-8, refused.
+    #[cold]
+    #[inline(never)]
+    fn bad_bytes(&self, raw: &[u8], start: u64) -> WfError {
+        self.bad_utf8(start + find_bad_utf8(raw).unwrap_or(0) as u64)
+    }
+
+    /// The name of the innermost open element, `at` being the last entry of
+    /// `open_at`.
+    fn innermost_name(&self, at: usize) -> &[u8] {
+        if self.names_in_input {
+            &self.open
+        } else {
+            &self.open[at..]
+        }
+    }
+
     /// The innermost open element and how many are open: "the element 'p:b'
     /// (2 elements not closed)"; empty when none is open.
     fn open_elements_shown(&self) -> String {
@@ -683,7 +1311,7 @@ impl<B: BufRead> WfReader<B> {
             None => String::new(),
             Some(&at) => format!(
                 "the element '{}' ({} element{} not closed)",
-                shown(&self.open[at..]),
+                shown(self.innermost_name(at)),
                 self.open_at.len(),
                 if self.open_at.len() == 1 { "" } else { "s" }
             ),
@@ -693,9 +1321,9 @@ impl<B: BufRead> WfReader<B> {
     /// For a caller decoding the event returned last: its start and the
     /// version, to report as this layer's error what its checks rule out
     /// ([`Recheck`]).
-    pub(crate) fn recheck(&self) -> Recheck {
+    fn recheck(&self) -> Recheck {
         Recheck {
-            pos: self.event_start(),
+            pos: self.last_start + self.bom,
             version: self.version,
         }
     }
@@ -760,34 +1388,36 @@ impl<B: BufRead> WfReader<B> {
     // ── Dispatch ─────────────────────────────────────────────────────────
 
     #[inline]
-    fn check(&mut self, event: &Event<'_>, before: u64, after: u64) -> Result<(), WfError> {
+    fn check(&mut self, event: Raw<'_>, before: u64, after: u64) -> Result<(), WfError> {
         // Offsets of an event's content: quick-xml hands out what is between
         // the markup delimiters, so the start is the end less the length.
         let len = |b: &[u8]| b.len() as u64;
         match event {
-            Event::Text(t) => {
+            Raw::Text(t) => {
                 self.last_start = after - len(t);
                 self.check_text(t, self.last_start)
             }
-            Event::GeneralRef(r) => {
+            Raw::Ref(r) => {
                 self.last_start = after - len(r) - 2;
                 self.check_reference_event(r, self.last_start)
             }
-            Event::Start(e) => {
+            Raw::Start(e) => {
                 self.run = None;
                 self.last_start = after - len(e) - 2;
                 self.check_start(e, self.last_start, false)
             }
-            Event::Empty(e) => {
+            Raw::Empty(e) => {
                 self.run = None;
                 self.last_start = after - len(e) - 3;
                 self.check_start(e, self.last_start, true)
             }
-            Event::End(_) => {
+            Raw::End => {
                 self.run = None;
                 self.last_start = before;
                 if let Some(at) = self.open_at.pop() {
-                    self.open.truncate(at);
+                    if !self.names_in_input {
+                        self.open.truncate(at);
+                    }
                 }
                 self.scope.pop(self.depth);
                 self.depth = self.depth.saturating_sub(1);
@@ -804,31 +1434,30 @@ impl<B: BufRead> WfReader<B> {
     }
 
     /// The events other than text, references and tags.
-    fn check_other(&mut self, event: &Event<'_>, before: u64, after: u64) -> Result<(), WfError> {
+    fn check_other(&mut self, event: Raw<'_>, before: u64, after: u64) -> Result<(), WfError> {
         let len = |b: &[u8]| b.len() as u64;
         match event {
-            Event::CData(c) => {
+            Raw::CData(c) => {
                 self.last_start = after - len(c) - 12;
                 self.check_cdata(c, self.last_start)
             }
-            Event::Comment(c) => {
+            Raw::Comment(c) => {
                 self.last_start = after - len(c) - 7;
                 self.check_comment(c, self.last_start)
             }
-            Event::PI(p) => {
+            Raw::Pi(p) => {
                 self.last_start = after - len(p) - 4;
                 self.check_pi(p, self.last_start)
             }
-            Event::Decl(d) => {
-                let d: &[u8] = d;
+            Raw::Decl(d) => {
                 self.last_start = after - len(d) - 4;
                 self.check_decl(d, self.last_start)
             }
-            Event::DocType(t) => {
+            Raw::DocType(t) => {
                 self.last_start = before;
                 self.check_doctype(t, before, after)
             }
-            Event::Eof => {
+            Raw::Eof => {
                 self.last_start = after;
                 if self.depth > 0 {
                     return Err(self.nwf(
@@ -842,11 +1471,7 @@ impl<B: BufRead> WfReader<B> {
                 }
                 Ok(())
             }
-            Event::Text(_)
-            | Event::GeneralRef(_)
-            | Event::Start(_)
-            | Event::Empty(_)
-            | Event::End(_) => {
+            Raw::Text(_) | Raw::Ref(_) | Raw::Start(_) | Raw::Empty(_) | Raw::End => {
                 unreachable!("handled by `check`")
             }
         }
@@ -1212,22 +1837,31 @@ impl<B: BufRead> WfReader<B> {
                 &format!("unexpected {} in the XML declaration", shown_at(d, s)),
             ));
         }
-        // The grammar is ASCII, so these are UTF-8.
-        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-        let declaration = XmlDeclaration {
-            version: text(version),
-            encoding: encoding.map(text),
-            standalone,
+        // The grammar is ASCII, so these are UTF-8. Kept in one buffer, with
+        // no string per pseudo-attribute.
+        self.decl_text.clear();
+        self.decl_text.push_str(&String::from_utf8_lossy(version));
+        let version_len = self.decl_text.len();
+        if let Some(encoding) = encoding {
+            self.decl_text.push_str(&String::from_utf8_lossy(encoding));
+        }
+        self.version = if &self.decl_text[..version_len] == "1.1" {
+            XmlVersion::V1_1
+        } else {
+            XmlVersion::V1_0
         };
-        self.version = declaration.xml_version();
-        self.declaration = Some(declaration);
+        self.declaration = Some(DeclSeen {
+            version_len,
+            has_encoding: encoding.is_some(),
+            standalone,
+        });
         Ok(())
     }
 
     /// `t` is the declaration after `<!DOCTYPE` and white space, up to `>`.
     fn check_doctype(&mut self, t: &[u8], before: u64, after: u64) -> Result<(), WfError> {
         let name_pos = after - 1 - t.len() as u64;
-        let trimming = self.inner.config().trim_text_start;
+        let trimming = self.trim;
         // With white space skipped before markup, `before` is where that
         // white space starts; the name's offset is exact either way.
         let pos = if trimming { name_pos } else { before };
@@ -1270,6 +1904,7 @@ impl<B: BufRead> WfReader<B> {
         }
         self.check_doctypedecl(t, name_pos)?;
         self.doctype_pending = Some(PendingDoctype {
+            before,
             after,
             len: t.len(),
             hash: fnv1a(t),
@@ -1766,6 +2401,11 @@ impl<B: BufRead> WfReader<B> {
         if self.attrs.len() >= 2 {
             self.check_unique_att_spec(c, base)?;
         }
+        #[cfg(feature = "plan")]
+        {
+            self.name_colon = name.first_colon;
+            self.declarations = declarations;
+        }
         let depth = self.depth + 1;
         if declarations > 0 {
             self.push_declarations(c, depth, start)?;
@@ -1784,8 +2424,13 @@ impl<B: BufRead> WfReader<B> {
         } else {
             self.depth = depth;
             self.phase = Phase::Root;
-            self.open_at.push(self.open.len());
-            self.open.extend_from_slice(&c[..name.end]);
+            if self.names_in_input {
+                // The name starts after the `<`, in input offsets.
+                self.open_at.push((start + 1 + self.bom) as usize);
+            } else {
+                self.open_at.push(self.open.len());
+                self.open.extend_from_slice(&c[..name.end]);
+            }
         }
         Ok(())
     }
@@ -2191,14 +2836,17 @@ impl<B: BufRead> WfReader<B> {
                 ),
             ))
         };
-        let prefixed: Vec<&AttrSpan> = self
-            .attrs
-            .iter()
-            .filter(|a| a.kind == AttrKind::Attribute && a.colon.is_some())
-            .collect();
-        if prefixed.len() <= 8 {
-            for (i, a) in prefixed.iter().enumerate() {
-                for b in &prefixed[i + 1..] {
+        // The prefixed attributes, in document order (no list of them is
+        // built: a tag with a few is the common case).
+        let prefixed = || {
+            self.attrs
+                .iter()
+                .filter(|a| a.kind == AttrKind::Attribute && a.colon.is_some())
+        };
+        let count = prefixed().count();
+        if count <= 8 {
+            for (i, a) in prefixed().enumerate() {
+                for b in prefixed().skip(i + 1) {
                     if a.local(c) != b.local(c) {
                         continue;
                     }
@@ -2214,8 +2862,8 @@ impl<B: BufRead> WfReader<B> {
         // Keyed by the expanded name itself, so the work stays linear
         // whatever the names hash to.
         let mut seen: FastMap<(&[u8], &[u8]), &AttrSpan> = FastMap::default();
-        seen.reserve(prefixed.len());
-        for b in prefixed {
+        seen.reserve(count);
+        for b in prefixed() {
             let Some((_, uri)) = resolve(b) else {
                 continue;
             };
@@ -2452,4 +3100,176 @@ fn non_char_message(b: &[u8], j: usize) -> String {
         _ => decode_at(b, j).map_or(0xFFFF, |(cp, _)| cp),
     };
     format!("{} is not allowed as a character here", code_point(cp))
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    /// The scope as a stack of bindings per prefix: what the flat [`Scope`]
+    /// is compared with.
+    #[derive(Default)]
+    struct Reference {
+        bindings: HashMap<Vec<u8>, Vec<Vec<u8>>>,
+        declared: Vec<Vec<u8>>,
+        marks: Vec<(usize, usize)>,
+    }
+
+    impl Reference {
+        fn push(&mut self, depth: usize, prefix: &[u8], uri: &[u8]) {
+            if self.marks.last().map(|m| m.0) != Some(depth) {
+                self.marks.push((depth, self.declared.len()));
+            }
+            self.bindings
+                .entry(prefix.to_vec())
+                .or_default()
+                .push(uri.to_vec());
+            self.declared.push(prefix.to_vec());
+        }
+
+        fn pop(&mut self, depth: usize) {
+            if self.marks.last().map(|m| m.0) != Some(depth) {
+                return;
+            }
+            let (_, mark) = self.marks.pop().unwrap();
+            while self.declared.len() > mark {
+                let prefix = self.declared.pop().unwrap();
+                let stack = self.bindings.get_mut(&prefix).unwrap();
+                stack.pop();
+                if stack.is_empty() {
+                    self.bindings.remove(&prefix);
+                }
+            }
+        }
+
+        fn resolve(&self, prefix: &[u8]) -> Option<&[u8]> {
+            if prefix == b"xml" {
+                return Some(XML_NAMESPACE.as_bytes());
+            }
+            let top = self.bindings.get(prefix)?.last()?;
+            (!top.is_empty()).then_some(top.as_slice())
+        }
+
+        fn in_scope(&self) -> usize {
+            self.bindings
+                .iter()
+                .filter(|(p, stack)| {
+                    p.as_slice() != b"xml" && stack.last().is_some_and(|u| !u.is_empty())
+                })
+                .count()
+        }
+    }
+
+    #[test]
+    fn the_flat_scope_follows_the_reference() {
+        let prefixes: [&[u8]; 7] = [b"", b"a", b"b", b"xml", b"a-long-prefix", b"p1", b"p2"];
+        let uris: [&[u8]; 5] = [
+            b"",
+            b"urn:a",
+            b"urn:b",
+            XML_NAMESPACE.as_bytes(),
+            b"http://example.org/a/rather/long/namespace/name",
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..200 {
+            let (mut flat, mut reference) = (Scope::default(), Reference::default());
+            let mut depth = 0usize;
+            for _ in 0..400 {
+                if depth == 0 || (depth < 40 && next(3) > 0) {
+                    // A start tag: up to three declarations, of distinct
+                    // prefixes (an empty name undeclares one).
+                    depth += 1;
+                    let (n, first) = (next(4), next(prefixes.len()));
+                    for k in 0..n {
+                        let prefix = prefixes[(first + k) % prefixes.len()];
+                        let uri = uris[next(uris.len())];
+                        flat.push(depth, prefix, uri);
+                        reference.push(depth, prefix, uri);
+                    }
+                } else {
+                    flat.pop(depth);
+                    reference.pop(depth);
+                    depth -= 1;
+                }
+                assert_eq!(flat.in_scope(), reference.in_scope());
+                for prefix in prefixes {
+                    let found = flat.resolve(prefix);
+                    assert_eq!(found.map(|f| f.1), reference.resolve(prefix));
+                    assert!(found.is_none_or(|(hash, uri)| hash == fnv1a(uri)));
+                }
+            }
+            while depth > 0 {
+                flat.pop(depth);
+                depth -= 1;
+            }
+            // Nothing is left of the declarations of closed elements.
+            assert!(flat.bindings.is_empty() && flat.bytes.is_empty() && flat.heads.is_empty());
+            assert!(flat.marks.is_empty() && flat.in_scope() == 0);
+        }
+    }
+}
+
+/// The text of a CDATA section with its line ends normalized as text's are
+/// (XML 1.0 and XML 1.1 §2.11, by the document's version): CR LF and a lone
+/// CR become LF, and in an XML 1.1 document so do U+0085 (also after a CR)
+/// and U+2028. A section that holds none of these is returned as it is,
+/// borrowed: it costs no copy.
+pub(crate) fn cdata_content<'a, 'i: 'a>(
+    section: &'a BytesCData<'i>,
+    version: quick_xml::XmlVersion,
+) -> Cow<'a, str> {
+    let raw: &str = section;
+    let has_line_end = match version {
+        quick_xml::XmlVersion::Explicit1_1 => raw.contains(['\r', '\u{85}', '\u{2028}']),
+        _ => raw.as_bytes().contains(&b'\r'),
+    };
+    if has_line_end {
+        section.xml_content(version)
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+#[cfg(test)]
+mod cdata_tests {
+    use super::*;
+
+    /// A section is copied only when it holds a line end to translate; the
+    /// rest come back borrowed from the reader's buffer, as before.
+    #[test]
+    fn a_section_is_copied_only_when_a_line_end_needs_translating() {
+        use quick_xml::XmlVersion::{Explicit1_1, Implicit1_0};
+        let cases: &[(&str, quick_xml::XmlVersion, &str, bool)] = &[
+            ("a\nb", Implicit1_0, "a\nb", false),
+            ("a\u{85}b\u{2028}", Implicit1_0, "a\u{85}b\u{2028}", false),
+            (
+                "\u{A0}\u{2013}\u{20AC}",
+                Explicit1_1,
+                "\u{A0}\u{2013}\u{20AC}",
+                false,
+            ),
+            ("a\r\nb", Implicit1_0, "a\nb", true),
+            ("a\rb\r", Implicit1_0, "a\nb\n", true),
+            ("a\r\nb", Explicit1_1, "a\nb", true),
+            ("a\u{85}b", Explicit1_1, "a\nb", true),
+            ("a\r\u{85}b", Explicit1_1, "a\nb", true),
+            ("a\u{2028}b", Explicit1_1, "a\nb", true),
+        ];
+        for (text, version, want, copied) in cases {
+            let section = BytesCData::new(*text);
+            let got = cdata_content(&section, *version);
+            assert_eq!(got, *want, "{text:?} {version:?}");
+            assert_eq!(
+                matches!(got, Cow::Owned(_)),
+                *copied,
+                "{text:?} {version:?}"
+            );
+        }
+    }
 }

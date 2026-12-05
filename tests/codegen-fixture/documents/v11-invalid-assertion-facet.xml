@@ -1,0 +1,2 @@
+<!-- The assertion facet of `Even` is false for 7. -->
+<event xmlns="urn:fixture:v11"><at>2026-11-28T10:00:00Z</at><even>7</even></event>

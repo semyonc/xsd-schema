@@ -250,7 +250,11 @@ impl SchemaSet {
                 let maps_to_value = match (&value, &record.value) {
                     (Some(value), Some(declared)) => {
                         declared.type_code == XmlTypeCode::UntypedAtomic
-                            || crate::validation::simple::typed_values_equal(declared, value)
+                            || crate::validation::simple::typed_values_equal(
+                                self.is_xsd10(),
+                                declared,
+                                value,
+                            )
                     }
                     _ => false,
                 };
@@ -284,6 +288,18 @@ impl SchemaSet {
     ) -> Option<(String, XmlValue)> {
         self.value_constraint_record(decl)
             .and_then(|r| r.value.map(|value| (r.lexical_form, value)))
+    }
+
+    /// [`value_constraint_value`](Self::value_constraint_value) of the
+    /// declaration `element`, read once per schema set and kept: every
+    /// element the declaration governs is compared with the same {value}.
+    pub(crate) fn element_value_constraint_value(
+        &self,
+        element: ElementKey,
+    ) -> Option<std::sync::Arc<crate::arenas::ValueConstraint>> {
+        self.arenas.element_value_constraint(element, || {
+            self.value_constraint_value(self.arenas.elements.get(element)?)
+        })
     }
 
     /// The declaration `element` names: itself, or the one a reference entry
@@ -323,18 +339,19 @@ impl SchemaSet {
     /// Whether the particle of the complex type `ck` is ·emptiable· (§3.9.6.3)
     /// — whether its content model accepts no element at all.
     fn emptiable(&self, ck: crate::ids::ComplexTypeKey) -> bool {
-        let Some(ct) = self.arenas.complex_types.get(ck) else {
-            return false;
-        };
-        crate::compiler::compile_content_model_matcher(self, ct)
-            .ok()
-            .and_then(|matcher| {
-                crate::validation::content::CompiledContentModel::try_from_matcher(matcher).ok()
-            })
-            .is_some_and(|model| {
-                crate::validation::content::ContentValidatorState::from_compiled(&model)
-                    .is_complete()
-            })
+        self.particle_emptiable(ck).unwrap_or(false)
+    }
+
+    /// Whether the particle of the complex type `ck` is ·emptiable·, read from
+    /// its content model; `None` when the content model cannot be prepared (a
+    /// compile error, or a limit of the matcher, which the runtime reports as
+    /// an operational failure), so that nothing is decided on it.
+    pub(crate) fn particle_emptiable(&self, ck: crate::ids::ComplexTypeKey) -> Option<bool> {
+        let ct = self.arenas.complex_types.get(ck)?;
+        let matcher = crate::compiler::compile_content_model_matcher(self, ct).ok()?;
+        let model =
+            crate::validation::content::CompiledContentModel::try_from_matcher(matcher).ok()?;
+        Some(crate::validation::content::ContentValidatorState::from_compiled(&model).is_complete())
     }
 
     /// The ·effective simple type definition· of `type_key` (§3.3.2.1): the
@@ -432,7 +449,9 @@ impl SchemaSet {
         let bindings = self.value_constraint_namespaces(source);
         let resolver =
             bindings.map(|ns| crate::validation::simple::snapshot_prefixes(ns, &self.name_table));
-        crate::validation::simple::validate_simple_type_in(
+        // A value constraint's literal is a schema property: read at the set's
+        // instant (`validate_schema_literal`).
+        crate::validation::simple::validate_schema_literal(
             literal,
             type_key,
             self,

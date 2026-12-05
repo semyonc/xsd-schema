@@ -211,7 +211,9 @@ pub enum SchemaError {
         location: Option<SourceLocation>,
     },
 
-    /// Feature gate error (XSD 1.1 feature used in 1.0 mode)
+    /// Feature gate error: an XSD 1.1 construct used in 1.0 mode, or a
+    /// construct this build does not compile (one that needs the `xsd11`
+    /// cargo feature)
     #[error("Feature not supported{}: {message}", location_str(.location))]
     FeatureError {
         message: String,
@@ -449,16 +451,6 @@ impl SchemaError {
                 | SchemaError::FeatureError { .. }
                 | SchemaError::LimitExceeded { .. }
         )
-    }
-}
-
-/// Conversion from quick-xml errors
-impl From<quick_xml::Error> for SchemaError {
-    fn from(err: quick_xml::Error) -> Self {
-        SchemaError::XmlError {
-            message: err.to_string(),
-            location: None,
-        }
     }
 }
 

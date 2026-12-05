@@ -261,6 +261,7 @@ impl ContentValidatorState {
         subst_groups: Option<&SubstitutionGroupMap>,
     ) -> Result<Option<ElementMatchInfo>, ContentModelLimitExceeded> {
         let mut limit: Option<ContentModelLimitExceeded> = None;
+        let mut open = false;
         let matched = self.advance_element_impl(
             name,
             namespace,
@@ -268,6 +269,7 @@ impl ContentValidatorState {
             xsd_version,
             subst_groups,
             &mut limit,
+            &mut open,
         );
         match limit {
             Some(e) => Err(e),
@@ -275,8 +277,41 @@ impl ContentValidatorState {
         }
     }
 
-    /// Shared body of the two entry points above. A limit error is written to
+    /// As [`try_advance_element`](Self::try_advance_element), with what the
+    /// accepted element is ·attributed· to: `true` when the {open content}
+    /// took it (Structures §3.4.4.4: "Other members of S1 are attributed to
+    /// the {open content} of CT"), `false` when a particle did — an element
+    /// particle or a ·wildcard particle·.
+    pub(crate) fn try_advance_element_attributed(
+        &mut self,
+        name: NameId,
+        namespace: Option<NameId>,
+        target_ns: Option<NameId>,
+        xsd_version: XsdVersion,
+        subst_groups: Option<&SubstitutionGroupMap>,
+    ) -> Result<Option<(ElementMatchInfo, bool)>, ContentModelLimitExceeded> {
+        let mut limit: Option<ContentModelLimitExceeded> = None;
+        let mut open = false;
+        let matched = self.advance_element_impl(
+            name,
+            namespace,
+            target_ns,
+            xsd_version,
+            subst_groups,
+            &mut limit,
+            &mut open,
+        );
+        match limit {
+            Some(e) => Err(e),
+            None => Ok(matched.map(|info| (info, open))),
+        }
+    }
+
+    /// Shared body of the entry points above. A limit error is written to
     /// `limit_out` and the function returns `None` without touching `self`.
+    /// `open_out` is set when the {open content} took the element (only
+    /// there, so that the common path writes nothing more).
+    #[allow(clippy::too_many_arguments)]
     fn advance_element_impl(
         &mut self,
         name: NameId,
@@ -285,6 +320,7 @@ impl ContentValidatorState {
         xsd_version: XsdVersion,
         subst_groups: Option<&SubstitutionGroupMap>,
         limit_out: &mut Option<ContentModelLimitExceeded>,
+        open_out: &mut bool,
     ) -> Option<ElementMatchInfo> {
         match self {
             ContentValidatorState::Nfa {
@@ -348,6 +384,7 @@ impl ContentValidatorState {
                                 };
                                 *active_states = ActiveStates::Simple(accept_only);
                             }
+                            *open_out = true;
                             return Some(ElementMatchInfo {
                                 element_key: None,
                                 resolved_type: None,
@@ -467,6 +504,7 @@ impl ContentValidatorState {
                         if matches!(oc.mode, AllGroupOpenContentMode::Suffix) {
                             *suffix_locked = true;
                         }
+                        *open_out = true;
                         return Some(ElementMatchInfo {
                             element_key: None,
                             resolved_type: None,

@@ -123,6 +123,84 @@ pub struct ComplexTypeDefData {
     pub redefine_original: Option<ComplexTypeKey>,
 }
 
+impl ComplexTypeDefData {
+    /// Whether the type's ·explicit content type· has {variety} empty
+    /// (Structures 1.1 §3.4.2.3.3 clause 4.1.1), as the `<defaultOpenContent
+    /// appliesToEmpty="false">` gate of clause 5.2 reads it: its explicit
+    /// content is empty and its ·effective mixed· is false. With `mixed`
+    /// true, an empty explicit content becomes the effective content of
+    /// clause 3.1.1, an empty sequence, and the explicit content type is
+    /// mixed (clause 4.1.2): `<complexType mixed="true"/>` gets the default
+    /// open content (clause 5.2.1). [`ComplexContentResult::Empty`] carries
+    /// no `mixed` of its own; the type's is the `<complexType>`'s (or its
+    /// `<complexContent>`'s, which the assembler copies here).
+    ///
+    /// An extension whose effective content is empty takes its complex
+    /// base's {content type} when that is element-only or mixed: "4.2.2 If
+    /// the {base type definition} is a complex type definition whose
+    /// {content type}.{variety} = element-only or mixed and the ·effective
+    /// content· is empty, then {base type definition}.{content type}".
+    pub(crate) fn explicit_content_type_is_empty(
+        &self,
+        schema_set: &crate::schema::SchemaSet,
+    ) -> bool {
+        self.explicit_content_type_is_empty_at(schema_set, 0)
+    }
+
+    fn explicit_content_type_is_empty_at(
+        &self,
+        schema_set: &crate::schema::SchemaSet,
+        depth: usize,
+    ) -> bool {
+        if self.mixed || !self.content.explicit_content_type_is_empty() {
+            return false;
+        }
+        if self.derivation_method == Some(DerivationMethod::Extension)
+            && depth < schema_set.type_chain_bound()
+        {
+            if let Some(TypeKey::Complex(base_key)) = self.resolved_base_type {
+                if let Some(base) = schema_set.arenas.complex_types.get(base_key) {
+                    return base.content_type_is_empty_or_simple(schema_set, depth + 1);
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether the type's {content type} has {variety} empty or simple
+    /// (clause 4.2.1 reads both alike). An empty explicit content type
+    /// becomes element-only when the type has a wildcard element whose mode
+    /// is not `none` (clause 6.2): its own `<openContent>` (5.1), or its
+    /// document's `<defaultOpenContent appliesToEmpty="true">` (5.2.2).
+    fn content_type_is_empty_or_simple(
+        &self,
+        schema_set: &crate::schema::SchemaSet,
+        depth: usize,
+    ) -> bool {
+        if matches!(self.content, ComplexContentResult::Simple(_)) {
+            return true;
+        }
+        if !self.explicit_content_type_is_empty_at(schema_set, depth) {
+            return false;
+        }
+        let own = self.open_content.as_ref().or(match &self.content {
+            ComplexContentResult::Complex(def) => def.open_content.as_ref(),
+            _ => None,
+        });
+        if let Some(oc) = own {
+            return oc.mode == crate::parser::frames::OpenContentMode::None;
+        }
+        let default = self
+            .source
+            .as_ref()
+            .and_then(|s| schema_set.documents.get(s.defaults_doc() as usize))
+            .and_then(|d| d.default_open_content.as_ref());
+        !default.is_some_and(|d| {
+            d.applies_to_empty && d.mode != crate::schema::model::OpenContentMode::None
+        })
+    }
+}
+
 /// Placeholder for ElementDecl (defined in schema/decl.rs)
 #[derive(Debug)]
 pub struct ElementDeclData {
@@ -437,6 +515,10 @@ impl SchemaArenas {
     }
 }
 
+/// The {lexical form} and the {value} of a value constraint (Structures
+/// §3.3.2.1), as the schema set reads them from the declaration.
+pub(crate) type ValueConstraint = (String, crate::types::value::XmlValue);
+
 /// Read-transparent, mutation-gated wrapper around [`SchemaArenas`].
 ///
 /// `SchemaSet` stores its arenas behind this guard so the lazily-computed
@@ -477,6 +559,23 @@ pub struct ArenasGuard {
     /// (QName / NOTATION types), built on first use from the effective facets
     /// and invalidated with them by [`entries_mut`](Self::entries_mut).
     enumeration_index_cache: RwLock<SecondaryMap<SimpleTypeKey, Arc<EnumerationIndex>>>,
+    /// The same index for the `enumeration` of a complex type's simple
+    /// content restriction whose base content is a union, keyed by the
+    /// complex type: its facets are no simple type's.
+    simple_content_enumeration_index_cache:
+        RwLock<SecondaryMap<ComplexTypeKey, Arc<EnumerationIndex>>>,
+    /// Per element declaration, the {lexical form} and {value} of its value
+    /// constraint (`None`: it has none, or its {value} is not known), read on
+    /// first use — a schema property, the same for every element the
+    /// declaration governs — and invalidated with the caches above by
+    /// [`entries_mut`](Self::entries_mut).
+    element_value_constraint_cache: RwLock<SecondaryMap<ElementKey, Option<Arc<ValueConstraint>>>>,
+    /// XSD 1.1: per type, whether validating a value against it can read the
+    /// current dateTime ([`reads_clock`](Self::reads_clock)), decided on
+    /// first use and invalidated with the caches above by
+    /// [`entries_mut`](Self::entries_mut).
+    #[cfg(feature = "xsd11")]
+    reads_clock_cache: RwLock<ClockReadingTypes>,
     /// XSD 1.1: the `xs:assert`, `assertion` facet and `xs:alternative` tests
     /// (Structures §3.13.4.1, §3.12.4), each compiled on first use and kept,
     /// so evaluation per element or value no longer parses and binds the
@@ -501,6 +600,20 @@ impl ArenasGuard {
         // `&mut self` already guarantees exclusivity, so `get_mut` needs no lock.
         self.effective_facets_cache.get_mut().unwrap().clear();
         self.enumeration_index_cache.get_mut().unwrap().clear();
+        self.simple_content_enumeration_index_cache
+            .get_mut()
+            .unwrap()
+            .clear();
+        self.element_value_constraint_cache
+            .get_mut()
+            .unwrap()
+            .clear();
+        #[cfg(feature = "xsd11")]
+        {
+            let reads_clock = self.reads_clock_cache.get_mut().unwrap();
+            reads_clock.simple.clear();
+            reads_clock.complex.clear();
+        }
         #[cfg(feature = "xsd11")]
         self.compiled_xpath.clear();
         &mut self.inner
@@ -585,6 +698,114 @@ impl ArenasGuard {
         built
     }
 
+    /// The {lexical form} and {value} of the value constraint of the element
+    /// declaration `key`, read by `read` the first time and kept: what a
+    /// fixed value constraint compares each element's ·actual value· with.
+    pub(crate) fn element_value_constraint(
+        &self,
+        key: ElementKey,
+        read: impl FnOnce() -> Option<ValueConstraint>,
+    ) -> Option<Arc<ValueConstraint>> {
+        if let Some(known) = self.element_value_constraint_cache.read().unwrap().get(key) {
+            return known.clone();
+        }
+        let constraint = read().map(Arc::new);
+        self.element_value_constraint_cache
+            .write()
+            .unwrap()
+            .insert(key, constraint.clone());
+        constraint
+    }
+
+    /// [`enumeration_index`](Self::enumeration_index) for the simple content
+    /// restriction of the complex type `ck`.
+    pub(crate) fn simple_content_enumeration_index(
+        &self,
+        ck: ComplexTypeKey,
+        build: impl FnOnce() -> EnumerationIndex,
+    ) -> Arc<EnumerationIndex> {
+        if let Some(index) = self
+            .simple_content_enumeration_index_cache
+            .read()
+            .unwrap()
+            .get(ck)
+        {
+            return Arc::clone(index);
+        }
+        let built = Arc::new(build());
+        self.simple_content_enumeration_index_cache
+            .write()
+            .unwrap()
+            .insert(ck, Arc::clone(&built));
+        built
+    }
+
+    /// XSD 1.1: whether validating a value against `type_key` can read the
+    /// current dateTime — whether an `xs:assertion` facet that names one of
+    /// `fn:current-dateTime`, `fn:current-date`, `fn:current-time`
+    /// ([`assertion_reads_clock`]) is among the facets the validation
+    /// evaluates: the type's own, those of its base types, of a list's item
+    /// type, of a union's member types, and for a complex type with simple
+    /// content those of its simple content restriction and of its content
+    /// type. Only such a type can give one literal two values at two
+    /// instants, so only for it does the runtime read a `fixed` or `default`
+    /// literal otherwise than for every other type. Decided once per type.
+    #[cfg(feature = "xsd11")]
+    pub(crate) fn reads_clock(&self, type_key: TypeKey) -> bool {
+        {
+            let cache = self.reads_clock_cache.read().unwrap();
+            let known = match type_key {
+                TypeKey::Simple(sk) => cache.simple.get(sk),
+                TypeKey::Complex(ck) => cache.complex.get(ck),
+            };
+            if let Some(&known) = known {
+                return known;
+            }
+        }
+        let reads = self.compute_reads_clock(type_key, 0);
+        let mut cache = self.reads_clock_cache.write().unwrap();
+        match type_key {
+            TypeKey::Simple(sk) => cache.simple.insert(sk, reads),
+            TypeKey::Complex(ck) => cache.complex.insert(ck, reads),
+        };
+        reads
+    }
+
+    /// The walk behind [`reads_clock`](Self::reads_clock), over exactly the
+    /// types whose assertion facets `validation::simple` evaluates for a
+    /// value of `type_key`. A chain deeper than any valid schema's (a cycle
+    /// of an invalid one) ends the walk.
+    #[cfg(feature = "xsd11")]
+    fn compute_reads_clock(&self, type_key: TypeKey, depth: u32) -> bool {
+        if depth > 100 {
+            return false;
+        }
+        let reads = |facets: &FacetSet| facets.assertions.iter().any(assertion_reads_clock);
+        let next = |key: TypeKey| key != type_key && self.compute_reads_clock(key, depth + 1);
+        match type_key {
+            TypeKey::Simple(sk) => {
+                let Some(st) = self.inner.simple_types.get(sk) else {
+                    return false;
+                };
+                reads(&st.facets)
+                    || matches!(st.resolved_base_type, Some(base @ TypeKey::Simple(_)) if next(base))
+                    || st.resolved_item_type.is_some_and(next)
+                    || st.resolved_member_types.iter().any(|&member| next(member))
+            }
+            TypeKey::Complex(ck) => {
+                let Some(ct) = self.inner.complex_types.get(ck) else {
+                    return false;
+                };
+                let ComplexContentResult::Simple(sc) = &ct.content else {
+                    return false;
+                };
+                reads(&sc.facets)
+                    || ct.resolved_simple_content_type.is_some_and(next)
+                    || ct.resolved_base_type.is_some_and(next)
+            }
+        }
+    }
+
     /// XSD 1.1: the compiled XPath tests of the schema set's assertions and
     /// type alternatives, filled on demand and wiped by
     /// [`entries_mut`](Self::entries_mut).
@@ -593,17 +814,25 @@ impl ArenasGuard {
         &self.compiled_xpath
     }
 
+    /// An upper bound on the length of any chain of types: one more than
+    /// the number of simple and complex types (see
+    /// `SchemaSet::type_chain_bound`).
+    pub(crate) fn type_chain_bound(&self) -> usize {
+        self.inner.simple_types.len() + self.inner.complex_types.len() + 1
+    }
+
     /// Compute the effective (base-chain-merged) facet set for one simple type.
     /// Start from the most-derived facets, then `inherit_from` each base (fills
-    /// only missing values, so derived facets take priority). Cycle-guarded at
-    /// depth 100.
+    /// only missing values, so derived facets take priority), to the end of
+    /// the chain: a facet of any ancestor restricts the type. The step count
+    /// only keeps a broken arena from looping.
     fn compute_effective_facets(&self, sk: SimpleTypeKey) -> FacetSet {
         let Some(st) = self.inner.simple_types.get(sk) else {
             return FacetSet::new();
         };
         let mut facets = st.facets.clone();
         let mut current_base = st.resolved_base_type;
-        for _ in 0..100 {
+        for _ in 0..self.type_chain_bound() {
             match current_base {
                 Some(TypeKey::Simple(base_sk)) => match self.inner.simple_types.get(base_sk) {
                     Some(base_data) => {
@@ -617,6 +846,27 @@ impl ArenasGuard {
         }
         facets
     }
+}
+
+/// The cache behind [`ArenasGuard::reads_clock`], one dense map per kind of
+/// type.
+#[cfg(feature = "xsd11")]
+#[derive(Debug, Default)]
+struct ClockReadingTypes {
+    simple: SecondaryMap<SimpleTypeKey, bool>,
+    complex: SecondaryMap<ComplexTypeKey, bool>,
+}
+
+/// Whether the test of an `xs:assertion` facet can read the current dateTime:
+/// whether its text names `fn:current-dateTime`, `fn:current-date` or
+/// `fn:current-time`, the only functions of XPath 2.0 that read a clock
+/// (F&O 1.0 §16.3 to §16.5). XPath 2.0 calls a function by the name written
+/// in the expression, so a test without the text `current-` calls none of
+/// them; a test that only mentions it (in a string literal, a comment) is
+/// taken to read the clock, which is the safe side.
+#[cfg(feature = "xsd11")]
+pub(crate) fn assertion_reads_clock(assertion: &crate::types::facets::AssertionFacet) -> bool {
+    assertion.test.contains("current-")
 }
 
 impl Deref for ArenasGuard {

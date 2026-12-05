@@ -56,7 +56,7 @@ The module is behind one feature flag, which implies `xsd11`:
 
 ```toml
 [dependencies]
-xsd-schema = { version = "0.3", features = ["compose"] }
+xsd-schema = { version = "0.4", features = ["compose"] }
 bumpalo = "3"
 ```
 

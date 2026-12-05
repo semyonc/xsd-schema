@@ -16,7 +16,7 @@ use super::{format_type_name, is_type_derived_from, type_error_context, Derivati
 use crate::error::{SchemaError, SchemaResult};
 use crate::ids::{ComplexTypeKey, TypeKey};
 use crate::parser::frames::{
-    ComplexContentResult, Compositor, DerivationMethod, ModelGroupDefResult, ParticleTerm,
+    ComplexContentResult, Compositor, DerivationMethod, ParticleResult, ParticleTerm,
 };
 use crate::schema::SchemaSet;
 
@@ -118,6 +118,15 @@ fn validate_complex_extension(
                     ));
                 }
 
+                // XSD 1.1 clause 1.6 for attributes: a name a restriction
+                // further up prohibited keeps its type there.
+                super::attributes::validate_attribute_locally_declared_types(
+                    schema_set,
+                    type_def,
+                    base_complex_key,
+                    "cos-ct-extends",
+                )?;
+
                 // src-ct.2 (§3.4.6.2): when the derived type uses <xs:simpleContent>
                 // and the <xs:extension> alternative, the base's {content type}
                 // must be either a simple type (clause 2.1.3 requires a simple-type
@@ -188,98 +197,32 @@ fn validate_complex_extension(
                 // Exception: XSD 1.1 allows all-over-all extensions (clause 3 of
                 // cos-particle-extend). If both base and extension are all groups,
                 // skip this check.
-                if let ComplexContentResult::Complex(ref base_complex) = base_type.content {
-                    if let Some(ref base_particle) = base_complex.particle {
-                        if let ComplexContentResult::Complex(ref derived_complex) = type_def.content
-                        {
-                            if let Some(ref ext_particle) = derived_complex.particle {
-                                let ext_compositor = match &ext_particle.term {
-                                    ParticleTerm::Group(mg) => mg.compositor,
-                                    _ => None,
-                                };
-                                let base_is_all = matches!(
-                                    base_particle.term,
-                                    ParticleTerm::Group(ModelGroupDefResult {
-                                        compositor: Some(Compositor::All),
-                                        ..
-                                    })
-                                );
-
-                                // cos-particle-extend §3.9.6.2: over a non-empty base,
-                                // the only valid extension shapes are:
-                                // (1) No extension particle  (handled by outer if-let)
-                                // (2) Extension particle is a sequence
-                                // (3) XSD 1.1: all-over-all
-                                match ext_compositor {
-                                    Some(Compositor::Sequence) => {
-                                        // OK: sequence extension is always valid
-                                    }
-                                    Some(Compositor::All)
-                                        if base_is_all
-                                            && schema_set.xsd_version
-                                                == crate::schema::model::XsdVersion::V1_1 =>
-                                    {
-                                        // OK: XSD 1.1 all-over-all
-                                    }
-                                    Some(Compositor::Choice) if !base_is_all => {
-                                        // OK: the effective content type is
-                                        // sequence(base, extension) per §3.4.2.3.3
-                                        // clause 4.2.3.3, so cos-particle-extend
-                                        // clause 2 is satisfied regardless of the
-                                        // extension particle's compositor — as long
-                                        // as the base particle is not xs:all (which
-                                        // would get nested inside the sequence and
-                                        // violate cos-all-limited.1).
-                                    }
-                                    Some(compositor @ (Compositor::All | Compositor::Choice)) => {
-                                        let location = type_def
-                                            .source
-                                            .as_ref()
-                                            .and_then(|s| schema_set.source_maps.locate(s));
-                                        let type_name = format_type_name(
-                                            schema_set,
-                                            type_def.name,
-                                            type_def.target_namespace,
-                                        );
-                                        let base_name = format_type_name(
-                                            schema_set,
-                                            base_type.name,
-                                            base_type.target_namespace,
-                                        );
-                                        let (comp_name, reason) = match compositor {
-                                            Compositor::All => (
-                                                "all",
-                                                "the resulting content model would \
-                                                 violate cos-all-limited placement \
-                                                 constraints",
-                                            ),
-                                            Compositor::Choice => (
-                                                "choice",
-                                                "the base type's xs:all particle would \
-                                                 be nested inside a sequence, \
-                                                 violating cos-all-limited.1",
-                                            ),
-                                            Compositor::Sequence => unreachable!(),
-                                        };
-                                        return Err(SchemaError::structural(
-                                            "cos-ct-extends",
-                                            format!(
-                                                "Complex type '{}' cannot extend '{}' with \
-                                                 an xs:{} compositor because the base type \
-                                                 has non-empty content; {}",
-                                                type_name, base_name, comp_name, reason,
-                                            ),
-                                            location,
-                                        ));
-                                    }
-                                    None => {
-                                        // Bare element or wildcard term (no model group
-                                        // wrapper).  The effective content type mapping
-                                        // wraps it in a sequence with the base, so this
-                                        // is equivalent to a sequence extension — OK.
-                                    }
-                                }
-                            }
+                // XSD 1.0: the content type of the extension decided by §3.4.2
+                // (`schema::content_type`), and All Group Limited applied to it.
+                // XSD 1.1: a base whose content type is empty (§3.4.2.3.3
+                // clauses 2.1.1–2.1.4, not mixed, no open content) leaves the
+                // extension's own particle as the content type's (clause
+                // 4.2.1), so no placement question arises.
+                if schema_set.is_xsd10() {
+                    validate_xsd10_extension_all_placement(schema_set, type_def, base_type)?;
+                } else if crate::validation::runtime::determine_content_type(schema_set, base_type)
+                    != crate::validation::info::ContentType::Empty
+                {
+                    // The base's particle: none for a base without content
+                    // children (`ComplexContentResult::Empty`, here mixed) or
+                    // without a particle; simple content is not this check's.
+                    // Simple content is not this check's.
+                    if let (false, ComplexContentResult::Complex(ref derived_complex)) = (
+                        matches!(base_type.content, ComplexContentResult::Simple(_)),
+                        &type_def.content,
+                    ) {
+                        if let Some(ref ext_particle) = derived_complex.particle {
+                            validate_xsd11_extension_all_placement(
+                                schema_set,
+                                type_def,
+                                base_type,
+                                ext_particle,
+                            )?;
                         }
                     }
                 }
@@ -363,13 +306,19 @@ fn validate_complex_restriction(
                 // "pointless mixed restriction" tolerated by Saxon/Xerces and
                 // exercised by valid-schema tests particlesL012 / mgA015 /
                 // idK012, so only the asymmetric error is enforced here.
-                // ctF006 (element-only choice + mixed restriction).
+                // ctF006 (element-only choice + mixed restriction). The base
+                // is mixed by its content type, which an extension without
+                // content of its own takes from its base, not by its own
+                // `mixed` flags; the restriction's content type is its own.
                 if let (
-                    ComplexContentResult::Complex(base_complex),
+                    ComplexContentResult::Complex(_),
                     ComplexContentResult::Complex(derived_complex),
                 ) = (&base_type.content, &type_def.content)
                 {
-                    let base_mixed = effective_mixed_of(base_type, base_complex);
+                    let base_mixed = matches!(
+                        crate::validation::runtime::determine_content_type(schema_set, base_type),
+                        crate::validation::info::ContentType::Mixed
+                    );
                     let derived_mixed = effective_mixed_of(type_def, derived_complex);
                     if derived_mixed && !base_mixed {
                         let (location, type_name) = type_error_context(schema_set, type_def);
@@ -493,6 +442,7 @@ fn validate_complex_restriction(
                 // Validate simpleContent inline type restriction
                 // (derivation-ok-restriction clause 2.2.2.1)
                 validate_simple_content_restriction(schema_set, type_def, base_type)?;
+                validate_simple_content_base_not_final(schema_set, type_def, base_type)?;
 
                 // The simpleContent restriction's own facets restrict the
                 // base content type (Datatypes constraints on facets).
@@ -524,52 +474,267 @@ fn effective_mixed_of(
     complex.mixed || type_def.mixed
 }
 
-/// cos-ct-extends clause 1.4.3.2.2.4.1 (§3.4.6.2): when the derived type
-/// supplies its own particle, the effective mixed of the derived {content
-/// type} must match the base's — both element-only, or both mixed. Also
-/// fires when the derived has no own particle but explicitly declares a
-/// `mixed=` value that disagrees with the base (ctF008): per §3.4.2.3
-/// clause 4.1 the {content type} inherits from the base, but Saxon/Xerces
-/// (and the W3C suite) treat the contradictory `mixed="true"` declaration
-/// as a structural error. The "no-particle and no explicit mixed flag"
-/// case is the only scenario that must be skipped, because there is then
-/// no inconsistency.
+/// The particle of the XSD 1.1 {content type} of `base`, the ·base particle·
+/// of an extension of it (§3.4.2.3.3): its explicit content, unless that is
+/// empty (clauses 2.1.1–2.1.4). A type whose explicit content is empty and
+/// that extends a complex type with content has that type's particle (clause
+/// 4.2.2; mixed, clause 4.2.3.1 over an all group, or 4.2.3.3, a sequence
+/// that holds no all group of its own); otherwise its particle is the empty
+/// sequence of clause 3.1.1 or 6.2, or there is none (`None`).
+fn xsd11_base_particle<'a>(
+    schema_set: &'a SchemaSet,
+    base: &'a crate::arenas::ComplexTypeDefData,
+) -> Option<&'a ParticleResult> {
+    let mut current = base;
+    // A derivation chain holds each complex type once at most.
+    for _ in 0..=schema_set.arenas.complex_types.len() {
+        if let ComplexContentResult::Complex(def) = &current.content {
+            if let Some(particle) = def
+                .particle
+                .as_ref()
+                .filter(|p| !crate::parser::frames::particle_is_explicit_empty(p))
+            {
+                return Some(particle);
+            }
+        }
+        if current.derivation_method != Some(DerivationMethod::Extension) {
+            return None;
+        }
+        let Some(TypeKey::Complex(key)) = current.resolved_base_type else {
+            return None;
+        };
+        let next = schema_set.arenas.complex_types.get(key)?;
+        if crate::validation::runtime::determine_content_type(schema_set, next)
+            == crate::validation::info::ContentType::Empty
+        {
+            return None;
+        }
+        current = next;
+    }
+    None
+}
+
+/// XSD 1.1 cos-ct-extends with All Group Limited (§3.8.6.1), for a base whose
+/// {content type} is not empty: §3.4.2.3.3 clause 4.2.3 makes the content
+/// type's particle "4.2.3.2 … a model group whose {compositor} is all" when
+/// the ·base particle· and the ·effective content· are both all groups, and
+/// otherwise "4.2.3.3 … a model group whose {compositor} is sequence and whose
+/// {particles} are the ·base particle· followed by the ·effective content·",
+/// where an all group on either side would be a member of a sequence. The
+/// base particle is the particle of the base's {content type}
+/// ([`xsd11_base_particle`]).
+fn validate_xsd11_extension_all_placement(
+    schema_set: &SchemaSet,
+    type_def: &crate::arenas::ComplexTypeDefData,
+    base_type: &crate::arenas::ComplexTypeDefData,
+    ext: &ParticleResult,
+) -> SchemaResult<()> {
+    let base = xsd11_base_particle(schema_set, base_type);
+    // A group reference stands for its model group (an all group reached
+    // through `<xs:group ref>` is placed as one written inline); a particle
+    // with minOccurs = maxOccurs = 0 is none.
+    let Some(ext_compositor) = resolved_compositor(schema_set, ext) else {
+        return Ok(());
+    };
+    let base_all =
+        base.is_some_and(|b| resolved_compositor(schema_set, b) == Some(Compositor::All));
+    let ext_all = ext_compositor == Compositor::All;
+    let nested = match (base_all, ext_all) {
+        (false, false) => return Ok(()),
+        // 4.2.3.2: the two all groups merge.
+        (true, true) if merge_is_compiled() => return Ok(()),
+        (true, true) => {
+            let type_name = format_type_name(schema_set, type_def.name, type_def.target_namespace);
+            let base_name =
+                format_type_name(schema_set, base_type.name, base_type.target_namespace);
+            return Err(SchemaError::feature(
+                format!(
+                    "Complex type '{}' extends '{}' by merging two xs:all groups (§3.4.2.3.3 \
+                     clause 4.2.3.2); the merge is compiled with the `xsd11` feature of this \
+                     crate only",
+                    type_name, base_name,
+                ),
+                type_def
+                    .source
+                    .as_ref()
+                    .and_then(|s| schema_set.source_maps.locate(s)),
+            ));
+        }
+        (true, false) => "the base type's xs:all particle",
+        (false, true) => "the extension's xs:all group",
+    };
+    let location = type_def
+        .source
+        .as_ref()
+        .and_then(|s| schema_set.source_maps.locate(s));
+    let type_name = format_type_name(schema_set, type_def.name, type_def.target_namespace);
+    let base_name = format_type_name(schema_set, base_type.name, base_type.target_namespace);
+    Err(SchemaError::structural(
+        "cos-ct-extends",
+        format!(
+            "Complex type '{}' cannot extend '{}': its content type is a sequence of the base \
+             type's particle and its own effective content (§3.4.2.3.3 clause 4.2.3.3), and {} \
+             would be nested inside that sequence, violating cos-all-limited.1",
+            type_name, base_name, nested,
+        ),
+        location,
+    ))
+}
+
+/// Whether the merged all group of §3.4.2.3.3 clause 4.2.3.2 is compiled. The
+/// merging matcher belongs to the `xsd11` feature; without it the general
+/// matcher would lose the all groups' constraints (`<doc/>` valid for required
+/// elements), so the merge is refused there, inline or through a group
+/// reference.
+fn merge_is_compiled() -> bool {
+    cfg!(feature = "xsd11")
+}
+
+/// The compositor of `particle`'s model group, a group reference resolved to
+/// its model group definition; `None` for an element, a wildcard, or a
+/// particle with minOccurs = maxOccurs = 0, which is no component (§3.8.2,
+/// §3.4.2.3.3 clause 2.1.4).
+fn resolved_compositor(schema_set: &SchemaSet, particle: &ParticleResult) -> Option<Compositor> {
+    if crate::parser::frames::particle_is_no_component(particle) {
+        return None;
+    }
+    let ParticleTerm::Group(group) = &particle.term else {
+        return None;
+    };
+    match &group.ref_name {
+        Some(name) => schema_set
+            .lookup_model_group(name.namespace, name.local_name)
+            .and_then(|key| schema_set.arenas.get_model_group(key))
+            .and_then(|mg| mg.compositor),
+        None => group.compositor,
+    }
+}
+
+/// XSD 1.0 cos-ct-extends with All Group Limited (§3.8.6: an all group
+/// "appears only as … the {term} property of a particle with {max occurs}=1
+/// which is part of a pair which constitutes the {content type} of a complex
+/// type definition"): when §3.4.2 clause 3.2.3 makes the extension's content
+/// type a sequence of the base's particle and its own effective content, an
+/// all group on either side would be a member of that sequence.
+fn validate_xsd10_extension_all_placement(
+    schema_set: &SchemaSet,
+    type_def: &crate::arenas::ComplexTypeDefData,
+    base_type: &crate::arenas::ComplexTypeDefData,
+) -> SchemaResult<()> {
+    use crate::schema::content_type::{
+        particle_term_is_all, xsd10_content_particle_is_all, xsd10_extension, Xsd10Extension,
+    };
+    if xsd10_extension(schema_set, type_def) != Xsd10Extension::Sequence {
+        return Ok(());
+    }
+    let ComplexContentResult::Complex(ref derived) = type_def.content else {
+        return Ok(());
+    };
+    let own = derived.particle.as_ref();
+    let own_all = own.is_some_and(|p| particle_term_is_all(schema_set, p));
+    let base_all = xsd10_content_particle_is_all(schema_set, base_type);
+    if !own_all && !base_all {
+        return Ok(());
+    }
+    let location = type_def
+        .source
+        .as_ref()
+        .and_then(|s| schema_set.source_maps.locate(s));
+    let type_name = format_type_name(schema_set, type_def.name, type_def.target_namespace);
+    let base_name = format_type_name(schema_set, base_type.name, base_type.target_namespace);
+    // What the extension itself contributes to the sequence of clause 3.2.3.
+    let own_desc = match own {
+        _ if own_all => "an xs:all group",
+        Some(p) if !crate::parser::frames::particle_is_explicit_empty(p) => match &p.term {
+            ParticleTerm::Group(mg) if mg.ref_name.is_some() => "a group reference",
+            ParticleTerm::Group(mg) => match mg.compositor {
+                Some(Compositor::Choice) => "an xs:choice",
+                Some(Compositor::Sequence) => "an xs:sequence",
+                _ => "a model group",
+            },
+            ParticleTerm::Element(_) => "an element",
+            ParticleTerm::Any(_) => "a wildcard",
+        },
+        // A mixed extension without a particle of its own: its effective
+        // content is an empty sequence (clause 2.1.4), not empty.
+        _ => {
+            "no particle, but it is mixed, so its effective content is an empty sequence \
+              (§3.4.2 clause 2.1.4)"
+        }
+    };
+    let nested = match (base_all, own_all) {
+        (true, true) => "both xs:all groups",
+        (true, false) => "the base type's xs:all particle",
+        (false, _) => "the extension's xs:all group",
+    };
+    Err(SchemaError::structural(
+        "cos-ct-extends",
+        format!(
+            "Complex type '{}' cannot extend '{}': the extension has {}, so its content type is \
+             a sequence of the base type's particle and its own effective content (§3.4.2 clause \
+             3.2.3), and {} would be nested inside that sequence, violating cos-all-limited.1",
+            type_name, base_name, own_desc, nested,
+        ),
+        location,
+    ))
+}
+
+/// Derivation Valid (Extension) clause 1.4 (XSD 1.0 cos-ct-extends: "1.4.2
+/// The {content type} of both the {base type definition} and the complex type
+/// definition itself must be empty. 1.4.3 … 1.4.3.2.1 The {content type} of
+/// the {base type definition} must be empty. 1.4.3.2.2 … 1.4.3.2.2.1 Both
+/// {content type}s must be mixed or both must be element-only"; Structures
+/// 1.1 §3.4.6.2 alike): a base whose content type is empty takes any
+/// extension, otherwise both content types are mixed or both are
+/// element-only. The varieties are the content types', read by
+/// `determine_content_type` (the XSD 1.0 reading of `schema::content_type`;
+/// for XSD 1.1 with open content), not the types' own `mixed` flags: an
+/// extension without content of its own has its base's content type, and a
+/// mixed type without a particle is mixed, not empty. Simple content reached
+/// through such an extension (XSD 1.0) takes only the same simple content
+/// (clause 1.4.1); a `<simpleContent>` type on either side is not checked
+/// here.
 fn validate_extension_mixed_parity(
     schema_set: &SchemaSet,
     type_def: &crate::arenas::ComplexTypeDefData,
     base_type: &crate::arenas::ComplexTypeDefData,
 ) -> SchemaResult<()> {
-    let ComplexContentResult::Complex(ref base_complex) = base_type.content else {
-        return Ok(());
-    };
-    let ComplexContentResult::Complex(ref derived_complex) = type_def.content else {
-        return Ok(());
-    };
-    let base_mixed = effective_mixed_of(base_type, base_complex);
-    let derived_mixed = effective_mixed_of(type_def, derived_complex);
-    if derived_mixed == base_mixed {
+    use crate::validation::info::ContentType;
+    use crate::validation::runtime::determine_content_type;
+    if matches!(base_type.content, ComplexContentResult::Simple(_))
+        || matches!(type_def.content, ComplexContentResult::Simple(_))
+    {
         return Ok(());
     }
-    // No own particle and no explicit mixed declaration → parity is
-    // trivially inherited from the base; nothing to check.
-    if derived_complex.particle.is_none() && !derived_complex.mixed && !type_def.mixed {
-        return Ok(());
-    }
+    let base = determine_content_type(schema_set, base_type);
+    let derived = determine_content_type(schema_set, type_def);
+    let clause = match (base, derived) {
+        (ContentType::Empty, _) | (_, ContentType::Empty) => return Ok(()),
+        (b, d) if b == d => return Ok(()),
+        // Simple content reached through an extension without content of its
+        // own (XSD 1.0 §3.4.2 clause 3.2.1): clause 1.4.1 takes the same simple
+        // type only, and clause 1.4.3.2 neither mixed nor element-only content.
+        (ContentType::TextOnly, _) | (_, ContentType::TextOnly) => "1.4",
+        _ => "1.4.3.2.2.1",
+    };
+    let describe = |content| match content {
+        ContentType::Mixed => "mixed",
+        ContentType::ElementOnly => "element-only",
+        ContentType::TextOnly => "simple",
+        ContentType::Empty => "empty",
+    };
     let (location, type_name) = type_error_context(schema_set, type_def);
     let base_name = format_type_name(schema_set, base_type.name, base_type.target_namespace);
     Err(SchemaError::structural(
         "cos-ct-extends",
         format!(
             "Complex type '{}' cannot extend '{}' — derived is {} but base is {} \
-             (cos-ct-extends clause 1.4.3.2.2.4.1)",
+             (cos-ct-extends clause {})",
             type_name,
             base_name,
-            if derived_mixed {
-                "mixed"
-            } else {
-                "element-only"
-            },
-            if base_mixed { "mixed" } else { "element-only" },
+            describe(derived),
+            describe(base),
+            clause,
         ),
         location,
     ))
@@ -614,20 +779,33 @@ fn is_valid_simple_content_restriction_base(
     }
 }
 
-/// Walk the complex type extension chain to find the effective simple content
-/// type key. Returns `None` if there is no simple content type in the chain.
+/// The simple type definition that the {content type} of `type_def` is, or
+/// restricts with the facets of its `<simpleContent>` restrictions: the
+/// nearest simple type along the chain of its content. A `<simpleContent>`
+/// restriction with a `<simpleType>` child starts from that type, every other
+/// step from its base (Structures 1.1 §3.4.2.2, the {simple type definition}
+/// of the content type: "let B be 1.1 the simple type definition
+/// corresponding to the <simpleType> among the [children] of <restriction>
+/// if there is one; 1.2 otherwise (<restriction> has no <simpleType> among
+/// its [children]), the simple type definition which is the {simple type
+/// definition} of the {content type} of the {base type definition}"; XSD 1.0
+/// §3.4.2 alike). `None` when the chain reaches no simple type (complex
+/// content all the way, a mixed base restricted without a `<simpleType>`).
 pub(super) fn effective_simple_content_type_key(
     schema_set: &SchemaSet,
     type_def: &crate::arenas::ComplexTypeDefData,
 ) -> Option<TypeKey> {
-    let mut current_base = type_def.resolved_base_type?;
-    for _ in 0..50 {
-        match current_base {
+    let mut current = type_def;
+    // A derivation chain is finite (circular ones are refused) and holds each
+    // complex type once at most, so it ends within that many steps; the bound
+    // only keeps a broken arena from looping.
+    for _ in 0..=schema_set.arenas.complex_types.len() {
+        match current
+            .resolved_simple_content_type
+            .or(current.resolved_base_type)?
+        {
             TypeKey::Simple(sk) => return Some(TypeKey::Simple(sk)),
-            TypeKey::Complex(ck) => {
-                let ct = schema_set.arenas.complex_types.get(ck)?;
-                current_base = ct.resolved_base_type?;
-            }
+            TypeKey::Complex(ck) => current = schema_set.arenas.complex_types.get(ck)?,
         }
     }
     None
@@ -635,9 +813,20 @@ pub(super) fn effective_simple_content_type_key(
 
 /// Validate simpleContent restriction inline simpleType.
 ///
-/// derivation-ok-restriction clause 2.2.2.1 (§3.4.6.3): let S_B = B's content
-/// type simple type definition and S_T = T's content type simple type definition.
-/// S_T must be validly derived from S_B.
+/// Derivation Valid (Restriction, Complex), Structures 1.1 §3.4.6.3 clause
+/// 2.2.2.1: "Let SB be B.{content type}.{simple type definition}, and ST be
+/// T.{content type}.{simple type definition}. Then ST is validly derived from
+/// SB as defined in Type Derivation OK (Simple) (§3.16.6.3)." XSD 1.0 clause
+/// 5.2.2.1: "The {content type} of the {base type definition} must be a simple
+/// type definition from which the {content type} is validly derived given the
+/// empty set as defined in Type Derivation OK (Simple) (§3.14.6)."
+///
+/// ST restricts the inline `<simpleType>`, and SB is, or restricts, the
+/// simple type [`effective_simple_content_type_key`] gives for the base — the
+/// base's own inline `<simpleType>` when it has one. So the inline type must
+/// be derived from that type: a necessary condition of the clause, and the
+/// whole of it where the base's content type is that type itself (the base
+/// reaches it by extensions only).
 fn validate_simple_content_restriction(
     schema_set: &SchemaSet,
     derived: &crate::arenas::ComplexTypeDefData,
@@ -652,16 +841,14 @@ fn validate_simple_content_restriction(
         return Ok(());
     };
 
-    // Find the base type's effective simple content type
+    // The simple type the base's content type is or restricts
     let Some(base_simple_key) = effective_simple_content_type_key(schema_set, base) else {
         return Ok(());
     };
 
-    // anySimpleType is the ur-type of all simple types — any variety
-    // is a valid restriction.  Per §3.14.6 clause 2, inline list/union
-    // types automatically derive from anySimpleType.  This function
-    // only checks variety compatibility, not facets, so the early
-    // return is safe.
+    // anySimpleType is the ur-type of all simple types: every simple type,
+    // of any variety, is validly derived from it (Type Derivation OK
+    // (Simple) clause 2.2.3 for a list or a union).
     if let TypeKey::Simple(sk) = base_simple_key {
         if sk == schema_set.builtin_types().any_simple_type {
             return Ok(());
@@ -678,46 +865,94 @@ fn validate_simple_content_restriction(
         return Ok(());
     };
 
-    // Check variety compatibility:
-    // A list type cannot restrict an atomic type.
-    // A union type cannot restrict an atomic type (unless it's a restriction of
-    // the base union/atomic via resolved_base_type chain).
-    let derived_variety = inline_st.variety;
-
-    if derived_variety != base_variety {
-        // Different varieties — check if the inline type's base chain leads to
-        // the base simple type (which would mean it's a valid restriction despite
-        // variety difference, e.g. restriction of a union member: Type
-        // Derivation OK (Simple) clause 2.2.4, "B.{variety} = union … D is
-        // validly ·derived· from a type definition M in B's transitive
-        // membership", which `is_type_derived_from` applies).
-        // For the common case (list restricting atomic, union restricting atomic),
-        // this chain walk will NOT find the base type.
-        if let Some(inline_resolved_base) = resolve_inline_simple_type_base(schema_set, inline_st) {
-            if is_type_derived_from(schema_set, inline_resolved_base, base_simple_key) {
-                return Ok(());
-            }
+    // The inline type is derived from the base's simple type: by a chain of
+    // restrictions that leads to it, or from a member of it when it is a
+    // union (Type Derivation OK (Simple) clause 2.2.4, "B.{variety} = union …
+    // D is validly ·derived· from a type definition M in B's transitive
+    // membership", which `is_type_derived_from` applies).
+    let derived_from_base = match derived.resolved_simple_content_type {
+        Some(inline_key) => is_type_derived_from(schema_set, inline_key, base_simple_key),
+        // Not resolved to a type of its own: the base it names.
+        None => {
+            inline_st.variety == base_variety
+                || resolve_inline_simple_type_base(schema_set, inline_st).is_some_and(
+                    |inline_base| is_type_derived_from(schema_set, inline_base, base_simple_key),
+                )
         }
-
-        let location = derived
-            .source
-            .as_ref()
-            .and_then(|s| schema_set.source_maps.locate(s));
-        let type_name = format_type_name(schema_set, derived.name, derived.target_namespace);
-        let base_name = format_type_name(schema_set, base.name, base.target_namespace);
-        return Err(SchemaError::structural(
-            "derivation-ok-restriction",
-            format!(
-                "Complex type '{}' restricting '{}': simpleContent inline type \
-                 has variety {:?} which is not a valid restriction of the base \
-                 type's simple content (variety {:?})",
-                type_name, base_name, derived_variety, base_variety,
-            ),
-            location,
-        ));
+    };
+    if derived_from_base {
+        return Ok(());
     }
 
-    Ok(())
+    let location = derived
+        .source
+        .as_ref()
+        .and_then(|s| schema_set.source_maps.locate(s));
+    let type_name = format_type_name(schema_set, derived.name, derived.target_namespace);
+    let base_name = format_type_name(schema_set, base.name, base.target_namespace);
+    let derived_variety = inline_st.variety;
+    let reason = if derived_variety != base_variety {
+        format!(
+            "has variety {:?} which is not a valid restriction of the base type's simple \
+             content (variety {:?})",
+            derived_variety, base_variety,
+        )
+    } else {
+        "is not derived from the simple type of the base type's content (Type Derivation OK \
+         (Simple))"
+            .to_string()
+    };
+    Err(SchemaError::structural(
+        "derivation-ok-restriction",
+        format!(
+            "Complex type '{}' restricting '{}': simpleContent inline type {}",
+            type_name, base_name, reason,
+        ),
+        location,
+    ))
+}
+
+/// A `<simpleContent>` restriction without a `<simpleType>` of its own makes
+/// a new simple type whose {base type definition} B is "the {simple type
+/// definition} of the {content type} of the {base type definition}"
+/// (Structures 1.1 §3.4.2.2, {content type} clause 1.2; XSD 1.0 §3.4.2
+/// alike), so B must allow restriction: Derivation Valid (Restriction,
+/// Simple) §3.16.6.2 clauses 1.2, 2.2.2.2 and 3.2.2.2, "B.{final} does not
+/// contain restriction" (and Type Derivation OK (Simple) §3.16.6.3 clause
+/// 2.1, which derivation-ok-restriction clause 2.2.2.1 applies). The base's
+/// content type is that type when the base reaches it by extensions; a
+/// restriction between them would itself be refused here.
+fn validate_simple_content_base_not_final(
+    schema_set: &SchemaSet,
+    derived: &crate::arenas::ComplexTypeDefData,
+    base: &crate::arenas::ComplexTypeDefData,
+) -> SchemaResult<()> {
+    let ComplexContentResult::Simple(ref sc) = derived.content else {
+        return Ok(());
+    };
+    if sc.content_type.is_some() || !matches!(base.content, ComplexContentResult::Simple(_)) {
+        return Ok(());
+    }
+    let Some(TypeKey::Simple(sk)) = effective_simple_content_type_key(schema_set, base) else {
+        return Ok(());
+    };
+    let Some(content_type) = schema_set.arenas.simple_types.get(sk) else {
+        return Ok(());
+    };
+    if !content_type.final_derivation.contains_restriction() {
+        return Ok(());
+    }
+    let (location, type_name) = type_error_context(schema_set, derived);
+    let content_name =
+        format_type_name(schema_set, content_type.name, content_type.target_namespace);
+    Err(SchemaError::structural(
+        "cos-st-restricts",
+        format!(
+            "Complex type '{type_name}': its simpleContent restriction restricts '{content_name}', \
+             the simple type of the base type's content, which is final for restriction"
+        ),
+        location,
+    ))
 }
 
 /// Try to resolve the base type key of an inline SimpleTypeResult.

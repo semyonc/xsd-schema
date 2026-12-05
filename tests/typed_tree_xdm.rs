@@ -562,14 +562,16 @@ const WS_DOC: &str = "<r xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"
     <eo>\n    <a>1</a>\n    <!-- c -->\n    <b> </b>\n    <?pi d?>\n  </eo>\n  \
     <mx> <a>2</a> </mx>\n  <s> </s>\n  <tk> </tk>\n  \
     <any xsi:type=\"eo\">\n    <a>3</a>\n  </any>\n  \
-    <nl xsi:nil=\"true\">\n  </nl>\n  \
+    <nl xsi:nil=\"true\"/>\n  \
     <w>\n    <x>  <y/>  </x>\n  </w>\n</r>";
 
 /// White space of an element whose content is element-only is no text node,
 /// between elements, comments and processing instructions alike, also when
-/// `xsi:type` gives the element-only type and for a nilled element. Mixed
-/// content, simple content (`xs:string` keeps its white space; `xs:token`
-/// normalizes it away, C66), and an element no declaration governs keep it.
+/// `xsi:type` gives the element-only type. Mixed content, simple content
+/// (`xs:string` keeps its white space; `xs:token` normalizes it away, C66),
+/// and an element no declaration governs keep it. A nilled element takes no
+/// character, white space included (cvc-elt clause 3.2.1): with white space
+/// the document is invalid, and the white space is no text node either.
 #[test]
 fn whitespace_in_element_only_content_is_no_text_node() {
     for version in VERSIONS {
@@ -595,6 +597,15 @@ fn whitespace_in_element_only_content_is_no_text_node() {
                 assert!(r.move_to_first_child());
                 assert_eq!(r.node_type(), DomNodeType::Element, "{label}");
                 assert_eq!(r.local_name(), "eo", "{label}");
+            });
+        }
+        let nilled = "<r xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+            <nl xsi:nil=\"true\">\n  </nl></r>";
+        for psvi in [true, false] {
+            build(&ss, nilled, psvi, |doc, validity| {
+                let label = format!("{version:?} psvi={psvi}: nilled");
+                assert_eq!(validity, Some(SchemaValidity::Invalid), "{label}");
+                assert_eq!(eval1(&ss, doc, "count(/r/nl/node())"), "0", "{label}");
             });
         }
     }

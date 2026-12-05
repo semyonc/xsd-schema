@@ -28,7 +28,9 @@ use crate::parser::frames::{
 use crate::schema::composition::{
     overridden_action, record_provenance, ComponentKey, ComponentKind, CompositionEdgeKind,
 };
-use crate::schema::model::{DerivationSet, OverrideComponent, OverrideDirective};
+use crate::schema::model::{
+    DerivationSet, OverrideComponent, OverrideDirective, OVERRIDE_BLOCK_UNSET, OVERRIDE_FINAL_UNSET,
+};
 use crate::schema::SchemaSet;
 
 /// Extract the `(kind, namespace, name)` identity tuple for an override
@@ -377,7 +379,7 @@ pub fn apply_override(
 }
 
 /// Apply the overridden document's (D2) schema-level defaults to override
-/// children per F.2 transformation semantics.
+/// children, as Structures §F.2 specifies.
 ///
 /// Handles two categories:
 ///
@@ -403,7 +405,7 @@ fn apply_d2_defaults(
         match component {
             OverrideComponent::SimpleType(key) => {
                 if let Some(st) = arenas.get_simple_type_mut(*key) {
-                    if st.final_derivation.is_empty() {
+                    if st.final_derivation == OVERRIDE_FINAL_UNSET {
                         st.final_derivation = d2_final_default;
                     }
                     set_defaults_doc(&mut st.source, d2_doc_id);
@@ -411,10 +413,10 @@ fn apply_d2_defaults(
             }
             OverrideComponent::ComplexType(key) => {
                 if let Some(ct) = arenas.get_complex_type_mut(*key) {
-                    if ct.final_derivation.is_empty() {
+                    if ct.final_derivation == OVERRIDE_FINAL_UNSET {
                         ct.final_derivation = d2_final_default;
                     }
-                    if ct.block.is_empty() {
+                    if ct.block == OVERRIDE_BLOCK_UNSET {
                         ct.block = d2_block_default;
                     }
                     set_defaults_doc(&mut ct.source, d2_doc_id);
@@ -425,10 +427,10 @@ fn apply_d2_defaults(
             OverrideComponent::Element(key) => {
                 if let Some(elem) = arenas.get_element_mut(*key) {
                     if elem.ref_name.is_none() {
-                        if elem.block.is_empty() {
+                        if elem.block == OVERRIDE_BLOCK_UNSET {
                             elem.block = d2_block_default;
                         }
-                        if elem.final_derivation.is_empty() {
+                        if elem.final_derivation == OVERRIDE_FINAL_UNSET {
                             elem.final_derivation = d2_final_default;
                         }
                     }

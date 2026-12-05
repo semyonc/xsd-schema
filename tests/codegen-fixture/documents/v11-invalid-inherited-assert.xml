@@ -1,0 +1,2 @@
+<!-- The assertion `Window` inherits from `Checked` is false. -->
+<event xmlns="urn:fixture:v11"><at>2026-11-28T10:00:00Z</at><window><low>9</low><high>1</high><label>w</label></window></event>

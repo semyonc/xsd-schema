@@ -69,6 +69,22 @@ bitflags! {
     }
 }
 
+/// The `block` the assembler gives a child of `<xs:override>` that has no
+/// `block` attribute: a set no `block` attribute writes (it holds extension,
+/// restriction and substitution, or all five keywords for `#all`). The
+/// overridden document's `blockDefault` replaces it once that document is
+/// known (`override_dir::apply_override`); an explicit `block=""` stays the
+/// empty set (Structures §3.3.2.1, {disallowed substitutions}: "If the EBV is
+/// the empty string, then the empty set"). Were it left in place it would mean
+/// no blocking: `element_block_mask` and the `contains_*` tests see neither
+/// keyword.
+pub(crate) const OVERRIDE_BLOCK_UNSET: DerivationSet =
+    DerivationSet::LIST.union(DerivationSet::UNION);
+/// The `final` of a child of `<xs:override>` that has no `final` attribute: a
+/// set no `final` attribute writes (none holds substitution, `#all` all five
+/// keywords), replaced by the overridden document's `finalDefault`.
+pub(crate) const OVERRIDE_FINAL_UNSET: DerivationSet = DerivationSet::SUBSTITUTION;
+
 impl DerivationSet {
     /// Create a DerivationSet with only EXTENSION
     pub fn extension() -> Self {
@@ -191,9 +207,34 @@ pub struct SchemaSet {
     /// The nesting limit of the passes over the set's components (see
     /// [`SchemaSet::max_depth`]).
     max_depth: usize,
+
+    /// The instant at which the set reads its own literals: the values of an
+    /// enumeration, the {value} of a value constraint, the literals its
+    /// schema-time checks compare — schema properties, which XSD 1.1
+    /// assertions on their types can make depend on the current dateTime.
+    /// Read from the system clock the first time one of them needs it, then
+    /// kept, so that within the set a literal reads the same on every path and
+    /// in every validation run; a set none of whose literals calls
+    /// `fn:current-dateTime` reads no clock.
+    schema_clock: crate::clock::SharedClock,
 }
 
 impl SchemaSet {
+    /// The clock at which the set reads its own literals (see the
+    /// `schema_clock` field): what an XSD 1.1 assertion of a literal's type
+    /// reports as the current dateTime.
+    pub(crate) fn schema_clock(&self) -> &crate::clock::SharedClock {
+        &self.schema_clock
+    }
+
+    /// Fix the instant at which the set reads its own literals — before it
+    /// reads any (`false` once one was read). For tests.
+    #[cfg(all(test, feature = "xsd11"))]
+    pub(crate) fn fix_schema_instant(&self, now: std::time::SystemTime) -> bool {
+        self.schema_clock
+            .fix(crate::clock::HostClock::from_system_time(now))
+    }
+
     /// Create a new empty schema set
     pub fn new() -> Self {
         Self::with_version(XsdVersion::V1_0)
@@ -228,6 +269,7 @@ impl SchemaSet {
             value_constraint_namespaces: HashMap::new(),
             directive_failures: Vec::new(),
             max_depth: crate::parser::parse::DEFAULT_MAX_DEPTH,
+            schema_clock: crate::clock::SharedClock::new(),
         };
 
         // Initialize built-in types
@@ -470,6 +512,31 @@ impl SchemaSet {
         }
     }
 
+    /// An upper bound on the length of any chain of types in the set: one
+    /// more than the number of simple and complex types its arenas hold.
+    ///
+    /// A walk from a type along base, item, member or content types meets
+    /// each type once at most (a derivation is finite: circular definitions
+    /// are refused when the set is compiled), so it ends within this many
+    /// steps whatever the nesting limit is. Such walks count their steps
+    /// against it, and so read every chain to its end; the bound only keeps
+    /// a broken arena from looping them. It is a number read from the
+    /// arenas, with no cost per step.
+    pub(crate) fn type_chain_bound(&self) -> usize {
+        self.arenas.type_chain_bound()
+    }
+
+    /// Whether a walk that has taken `steps` steps along a chain of types is
+    /// past every chain the arenas can hold
+    /// ([`type_chain_bound`](Self::type_chain_bound)). The first steps are
+    /// counted against a constant, so a walk over a chain of ordinary length
+    /// reads nothing from the arenas: the walks that run for each validated
+    /// value use this form.
+    #[inline]
+    pub(crate) fn past_type_chain(&self, steps: usize) -> bool {
+        steps > 64 && steps > self.type_chain_bound()
+    }
+
     /// Returns `true` if any parsing errors were collected during error-recovery parsing.
     pub fn has_parsing_errors(&self) -> bool {
         !self.parsing_errors.is_empty()
@@ -521,6 +588,33 @@ impl SchemaSet {
     /// Look up a model group by namespace and name
     pub fn lookup_model_group(&self, ns: Option<NameId>, name: NameId) -> Option<ModelGroupKey> {
         self.namespaces.get(&ns)?.model_groups.get(&name).copied()
+    }
+
+    /// The model group a `<xs:group ref>` refers to when it is written among
+    /// the particles of the named group `within` (`None`: of no named group):
+    /// inside a group that `xs:redefine` redefines, a reference to the
+    /// group's own name is the original group. Structures §4.2.4, Individual
+    /// Component Redefinition clause 2: "except that if and when a
+    /// self-reference based on a ref [attribute] whose ·actual value· is the
+    /// same as the item's name plus target namespace is ·resolved·, a
+    /// component which corresponds to the top-level definition item of that
+    /// name and the appropriate kind in S2 is used". The content-model
+    /// compiler redirects the same way. Any other reference is looked up by
+    /// name.
+    pub(crate) fn model_group_ref_within(
+        &self,
+        within: Option<ModelGroupKey>,
+        ns: Option<NameId>,
+        name: NameId,
+    ) -> Option<ModelGroupKey> {
+        if let Some(group) = within.and_then(|k| self.arenas.model_groups.get(k)) {
+            if let (Some(original), Some(own)) = (group.redefine_original, group.name) {
+                if own == name && group.target_namespace == ns {
+                    return Some(original);
+                }
+            }
+        }
+        self.lookup_model_group(ns, name)
     }
 
     /// Look up an attribute group by namespace and name
@@ -805,17 +899,18 @@ impl SchemaSet {
         // Everything derives from anyType. With no method exclusions we can
         // short-circuit, but with a non-empty exclusion mask we must walk the
         // chain to verify no step uses a blocked method (§3.4.6.5 / §3.16.6).
-        // For Simple→AnyType the chain *always* terminates with the
-        // anySimpleType→anyType restriction step, so an exclusion containing
-        // RESTRICTION (or matching the simple's variety method) blocks it
+        // A simple type is validly derived from anyType unless restriction is
+        // excluded: §3.16.6.3 clause 2.1, "restriction is not in S" (of the
+        // blocking keywords "only restriction is actually relevant"), blocks
+        // every derivation of a simple type, whatever its variety
         // (cvc-elt.4.3 with `block="restriction"` / `block="#all"` and
         // declared anyType: elemT026/27/28/29, elemT054/55/56/57).
         if self.is_any_type(base) {
             if exclude_methods.is_empty() {
                 return true;
             }
-            if let TypeKey::Simple(d) = derived {
-                return self.is_simple_chain_to_any_type_ok(d, exclude_methods);
+            if let TypeKey::Simple(_) = derived {
+                return !exclude_methods.contains(DerivationSet::RESTRICTION);
             }
             // Complex→AnyType falls through to is_complex_type_derived_from below.
         }
@@ -843,43 +938,6 @@ impl SchemaSet {
         }
     }
 
-    /// Whether the simple→anyType derivation chain rooted at `derived` avoids
-    /// every method in `exclude_methods`. Used by `is_type_derived_from` when
-    /// `base = anyType` and `exclude_methods` is non-empty (§3.16.6 + the
-    /// implicit anySimpleType→anyType restriction step).
-    fn is_simple_chain_to_any_type_ok(
-        &self,
-        derived: SimpleTypeKey,
-        exclude_methods: DerivationSet,
-    ) -> bool {
-        use crate::parser::frames::SimpleTypeVariety;
-
-        let mut current = derived;
-        let mut visited = std::collections::HashSet::new();
-
-        while visited.insert(current) {
-            if let Some(type_def) = self.arenas.simple_types.get(current) {
-                let method_flag = match type_def.variety {
-                    SimpleTypeVariety::Atomic => DerivationSet::RESTRICTION,
-                    SimpleTypeVariety::List => DerivationSet::LIST,
-                    SimpleTypeVariety::Union => DerivationSet::UNION,
-                };
-                if exclude_methods.contains(method_flag) {
-                    return false;
-                }
-                if let Some(TypeKey::Simple(simple_base)) = type_def.resolved_base_type {
-                    current = simple_base;
-                    continue;
-                }
-            }
-            // Fell off the user-defined simple chain — the next step is the
-            // anySimpleType→anyType restriction in the built-in hierarchy.
-            return !exclude_methods.contains(DerivationSet::RESTRICTION);
-        }
-        // Cycle detected (shouldn't happen for resolved schemas).
-        false
-    }
-
     /// Check if simple type `derived` is derived from simple type `base` with method filtering.
     ///
     /// Implements XSD spec §3.16.6.3 "Type Derivation OK (Simple)":
@@ -900,6 +958,17 @@ impl SchemaSet {
             return true;
         }
 
+        // Clause 2.1: "restriction is not in S" — of the blocking keywords
+        // "only restriction is actually relevant", and every other clause is
+        // under clause 2: with restriction in S no simple type is validly
+        // derived from another, whatever its variety (a list or union type's
+        // step counts as restriction too) and through a union's membership
+        // (clause 2.2.4) as well. `list`, `union` and `extension` in S block
+        // nothing here.
+        if exclude_methods.contains(DerivationSet::RESTRICTION) {
+            return false;
+        }
+
         // Clause 2.2.1/2.2.2: Walk the base type chain
         let builtin = self.builtin_types();
 
@@ -911,8 +980,7 @@ impl SchemaSet {
         // restriction steps only (a list or union type does not, nor does
         // `xs:anySimpleType`).
         if builtin.is_detached_any_atomic_type(base) {
-            return !exclude_methods.contains(DerivationSet::RESTRICTION)
-                && self.is_atomic_simple_type(derived);
+            return self.is_atomic_simple_type(derived);
         }
 
         let mut current = derived;
@@ -921,18 +989,6 @@ impl SchemaSet {
         while visited.insert(current) {
             // Get type definition
             if let Some(type_def) = self.arenas.simple_types.get(current) {
-                // Determine derivation method based on variety
-                let method_flag = match type_def.variety {
-                    SimpleTypeVariety::Atomic => DerivationSet::RESTRICTION,
-                    SimpleTypeVariety::List => DerivationSet::LIST,
-                    SimpleTypeVariety::Union => DerivationSet::UNION,
-                };
-
-                // If this derivation method is excluded, stop traversal
-                if exclude_methods.contains(method_flag) {
-                    break;
-                }
-
                 // Check resolved base type
                 if let Some(TypeKey::Simple(simple_base)) = type_def.resolved_base_type {
                     if simple_base == base {
@@ -945,10 +1001,6 @@ impl SchemaSet {
 
             // Fallback to built-in derivation
             if builtin.is_builtin(current) {
-                // For built-in types, derivation is always by restriction
-                if exclude_methods.contains(DerivationSet::RESTRICTION) {
-                    break;
-                }
                 if let Some(parent) = builtin.get_base_type(current) {
                     if parent == base {
                         return true;
@@ -967,7 +1019,13 @@ impl SchemaSet {
             return false;
         }
         if let Some(base_def) = self.arenas.simple_types.get(base) {
-            if base_def.variety == SimpleTypeVariety::Union && base_def.facets.is_empty() {
+            // Clause 2.2.4.3: "The {facets} property of B and of any
+            // intervening union datatypes is empty" — the {facets} property,
+            // which overlays the base type's (§3.16.2), not only the facets
+            // written on the type itself.
+            if base_def.variety == SimpleTypeVariety::Union
+                && self.effective_facets(base).is_empty()
+            {
                 for &member_type_key in &base_def.resolved_member_types {
                     if let TypeKey::Simple(member_key) = member_type_key {
                         if self.is_simple_type_derived_from(
@@ -1039,8 +1097,13 @@ impl SchemaSet {
 
                 // resolved_base_type is None (shorthand complex type) or
                 // Some(TypeKey::Simple(_)) (simpleContent). Both ultimately
-                // derive from xs:anyType — check if that is the target.
-                return base == self.any_type_key();
+                // derive from xs:anyType — check if that is the target. A
+                // simple base must itself be validly derived from it given the
+                // same set (§3.4.6.5 clause 2.3.2.2), which restriction blocks
+                // (§3.16.6.3 clause 2.1).
+                return base == self.any_type_key()
+                    && !(matches!(type_def.resolved_base_type, Some(TypeKey::Simple(_)))
+                        && exclude_methods.contains(DerivationSet::RESTRICTION));
             }
 
             break;
@@ -1800,12 +1863,25 @@ mod tests {
             DerivationSet::empty()
         ));
 
-        // With LIST excluded, xs:NMTOKENS should not derive from xs:anySimpleType
-        assert!(!set.is_type_derived_from(
+        // Structures §3.16.6.3 clause 2.1: of the blocking keywords "only
+        // restriction is actually relevant". `list` blocks nothing ...
+        assert!(set.is_type_derived_from(
             TypeKey::Simple(builtin.nmtokens),
             TypeKey::Simple(builtin.any_simple_type),
-            DerivationSet::LIST
+            DerivationSet::LIST | DerivationSet::UNION | DerivationSet::EXTENSION
         ));
+        // ... and `restriction` blocks a list type's derivation too, also
+        // from `xs:anyType`.
+        for base in [
+            TypeKey::Simple(builtin.any_simple_type),
+            TypeKey::Complex(set.any_type_key()),
+        ] {
+            assert!(!set.is_type_derived_from(
+                TypeKey::Simple(builtin.nmtokens),
+                base,
+                DerivationSet::RESTRICTION
+            ));
+        }
     }
 
     /// Clause 2.2.4: D is derived from union B if D is derived from a

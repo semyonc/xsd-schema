@@ -1,0 +1,2 @@
+<order xmlns="urn:fixture:order" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    kind="&lt;&amp;&gt;" xml:lang="pt"><id>AB123</id><person>Zé</person><line sku="a"><qty>1</qty><price>1</price></line><note xsi:nil="true"/><total>1</total><issued>2001-01-01T00:00:00Z</issued></order>

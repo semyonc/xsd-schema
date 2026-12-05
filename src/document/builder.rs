@@ -22,7 +22,7 @@ use crate::schema::SchemaSet;
 use crate::types::value::{XmlAtomicValue, XmlValue, XmlValueKind};
 use crate::types::XmlTypeCode;
 use crate::validation::info::ContentType;
-use crate::xml::reader::{AttrKind, WfError, WfReader};
+use crate::xml::reader::{AttrKind, NextEvent, SliceWfReader, WfError, WfReader};
 use crate::xml_entity::resolve_general_ref;
 
 use super::buffer::{
@@ -460,6 +460,62 @@ impl<'a> BufferDocumentBuilder<'a> {
         self.note_child_appended();
     }
 
+    /// Adds a text node whose value is the zero-length string.
+    ///
+    /// [`text`](Self::text) never makes such a node: text is collected until
+    /// the next structural event, and collected text that is empty becomes no
+    /// node, as the content of an element or a document requires (XDM §6.7.1:
+    /// "If the resulting Text Node is empty, it must never be placed among
+    /// the children of its parent, it is simply discarded"). A text node
+    /// without a parent may be empty ("If the parent of a text node is not
+    /// empty, the Text Node must not contain the zero-length string as its
+    /// content"), and a language's constructors can make one as an item of a
+    /// sequence. This method is for a host that keeps such an item: it builds
+    /// the node under a holder element of a document of its own and hands the
+    /// node out with
+    /// [`BufferDocNavigator::new_orphan`](super::BufferDocNavigator::new_orphan),
+    /// which hides the holder.
+    ///
+    /// Text collected before the call becomes a node of its own first, and
+    /// the new node is merged with no text before or after it. It is a text
+    /// node as any other to the navigator and to XPath: one item, matched by
+    /// `text()`, with the zero-length string as its string value and its
+    /// typed value. The serializer writes nothing for it, and a copy of it
+    /// into content ([`copy`](super::copy)) is no node, as for `text("")`.
+    ///
+    /// ```
+    /// use bumpalo::Bump;
+    /// use xsd_schema::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    /// use xsd_schema::namespace::NameTable;
+    /// use xsd_schema::navigator::{DomNavigator, DomNodeType};
+    ///
+    /// let (arena, names) = (Bump::new(), NameTable::new());
+    /// let mut builder =
+    ///     BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::fragment())?;
+    /// builder.start_element("holder", "", "", &[])?;
+    /// builder.end_of_attributes();
+    /// builder.empty_text()?;
+    /// builder.end_element()?;
+    /// let doc = builder.finalize()?;
+    ///
+    /// let mut holder = doc.create_navigator();
+    /// assert!(holder.move_to_first_child());
+    /// let mut text = holder.clone();
+    /// assert!(text.move_to_first_child());
+    /// // The node on its own, without the holder.
+    /// let mut text = BufferDocNavigator::new_orphan(&doc, text.current_ref());
+    /// assert_eq!(text.node_type(), DomNodeType::Text);
+    /// assert_eq!(text.value(), "");
+    /// assert!(!text.move_to_parent());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn empty_text(&mut self) -> Result<(), BufferDocumentError> {
+        self.flush_text()?;
+        self.note_child_appended();
+        self.add_content_node(NodeType::Text, "")?;
+        Ok(())
+    }
+
     /// Whether the open element has no content node yet, so that all its
     /// content so far is the text still pending (not yet a node).
     pub(crate) fn has_only_pending_text(&self) -> bool {
@@ -634,10 +690,27 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// host marked with [`register_idrefs`](Self::register_idrefs) while it
     /// was open is filed in the idrefs index.
     pub fn end_element(&mut self) -> Result<(), BufferDocumentError> {
+        self.end_element_from(TypedSource::Compute)
+    }
+
+    /// [`end_element`](Self::end_element) for an element a validation run has
+    /// just validated: `typed` is the typed value the run gave it (`None` when
+    /// it found none — an invalid value, a nilled element), and the element
+    /// is filed in the id and idrefs indexes from it rather than from a
+    /// second validation of its content, which could disagree with the run's
+    /// verdict (an XSD 1.1 assertion facet reading another clock).
+    pub(crate) fn end_element_validated(
+        &mut self,
+        typed: Option<&XmlValue>,
+    ) -> Result<(), BufferDocumentError> {
+        self.end_element_from(TypedSource::Validated(typed))
+    }
+
+    fn end_element_from(&mut self, source: TypedSource<'_>) -> Result<(), BufferDocumentError> {
         self.flush_text()?;
         if let Some(state) = self.element_stack.last() {
             let elem = state.node_ref;
-            self.file_element(elem);
+            self.file_element(elem, source);
         }
 
         let _state = self
@@ -727,6 +800,30 @@ impl<'a> BufferDocumentBuilder<'a> {
         node_ref: u32,
         binding: NodeSchemaBinding,
     ) -> Result<bool, BufferDocumentError> {
+        self.set_node_binding_from(node_ref, binding, TypedSource::Compute)
+    }
+
+    /// [`set_node_binding`](Self::set_node_binding) for an attribute a
+    /// validation run has just validated: `typed` is the typed value the run
+    /// gave it (`None` when the value was not valid), and the attribute is
+    /// filed in the id and idrefs indexes from it rather than from a second
+    /// validation, which could disagree with the run's verdict (an XSD 1.1
+    /// assertion facet reading another clock).
+    pub(crate) fn set_node_binding_validated(
+        &mut self,
+        node_ref: u32,
+        binding: NodeSchemaBinding,
+        typed: Option<&XmlValue>,
+    ) -> Result<bool, BufferDocumentError> {
+        self.set_node_binding_from(node_ref, binding, TypedSource::Validated(typed))
+    }
+
+    fn set_node_binding_from(
+        &mut self,
+        node_ref: u32,
+        binding: NodeSchemaBinding,
+        source: TypedSource<'_>,
+    ) -> Result<bool, BufferDocumentError> {
         let idx = self.doc.binding_remap.register(binding)?;
         let is_complex = matches!(binding.type_key, crate::ids::TypeKey::Complex(_));
         let node = self.doc.nodes.get(node_ref);
@@ -753,11 +850,11 @@ impl<'a> BufferDocumentBuilder<'a> {
             }
         });
         if kind == NodeType::Attribute {
-            self.file_typed_id(node_ref, idx);
-            self.file_typed_idrefs(node_ref, idx);
+            self.file_typed_id(node_ref, idx, source);
+            self.file_typed_idrefs(node_ref, idx, source);
         }
         if closed_element {
-            self.file_element(node_ref);
+            self.file_element(node_ref, source);
         }
         Ok(is_complex)
     }
@@ -1154,10 +1251,10 @@ impl<'a> BufferDocumentBuilder<'a> {
                 file_id_claim(&mut self.doc.id_elements, &key, claim);
             }
         } else if binding != 0 {
-            self.file_typed_id(attr_ref, binding);
+            self.file_typed_id(attr_ref, binding, TypedSource::Compute);
         }
         if binding != 0 {
-            self.file_typed_idrefs(attr_ref, binding);
+            self.file_typed_idrefs(attr_ref, binding, TypedSource::Compute);
         } else if was_idrefs {
             self.mark_and_file_idrefs(attr_ref);
         }
@@ -1244,7 +1341,7 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// it an id. A duplicate is kept but not selected (see [`IdSlot`]), and is
     /// not reported: ID uniqueness in a validated document is `cvc-id`'s
     /// business, which the validator reports on its own channel.
-    fn file_typed_id(&mut self, attr_ref: u32, binding_idx: u32) {
+    fn file_typed_id(&mut self, attr_ref: u32, binding_idx: u32, source: TypedSource<'_>) {
         let Some((class, type_key, schema_set, claim)) =
             self.typed_id_candidate(attr_ref, binding_idx)
         else {
@@ -1253,7 +1350,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         let doc = &mut self.doc;
         let value = doc.strings.get(doc.nodes.get(attr_ref + 1).value);
         let scope = InScope::at(doc, attr_ref);
-        let key = typed_id_key(class, value, type_key, schema_set, &scope);
+        let key = typed_id_key(class, value, type_key, schema_set, &scope, source);
         if let Some(key) = key {
             file_id_claim(&mut doc.id_elements, &key, claim);
         }
@@ -1264,14 +1361,12 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// or the binding changes, so the key recomputes to the one it was filed
     /// under.
     fn withdraw_typed_id(&mut self, attr_ref: u32, binding_idx: u32) {
-        let Some((class, type_key, schema_set, _)) = self.typed_id_candidate(attr_ref, binding_idx)
-        else {
+        let Some((class, _, _, _)) = self.typed_id_candidate(attr_ref, binding_idx) else {
             return;
         };
         let doc = &mut self.doc;
         let value = doc.strings.get(doc.nodes.get(attr_ref + 1).value);
-        let scope = InScope::at(doc, attr_ref);
-        let key = typed_id_key(class, value, type_key, schema_set, &scope);
+        let key = filed_id_key(class, value);
         if let Some(key) = key {
             withdraw_id_claim(&mut doc.id_elements, &key, attr_ref);
         }
@@ -1334,14 +1429,32 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// typed-value of the element consists of exactly one atomic value and
     /// that value is of type xs:ID, or a type derived from xs:ID, the is-id
     /// property is true".
-    fn element_id_key(&mut self, elem: u32, binding_idx: u32) -> Option<String> {
+    fn element_id_key(
+        &mut self,
+        elem: u32,
+        binding_idx: u32,
+        source: TypedSource<'_>,
+    ) -> Option<String> {
         let class = self.id_class(binding_idx);
         if class == IdClass::Never {
             return None;
         }
         let (value, binding, schema_set) = self.element_typed_lexical(elem, binding_idx)?;
         let scope = InScope::at(&self.doc, elem);
-        typed_id_key(class, &value, binding.type_key, schema_set, &scope).map(Cow::into_owned)
+        typed_id_key(class, &value, binding.type_key, schema_set, &scope, source)
+            .map(Cow::into_owned)
+    }
+
+    /// The key [`element_id_key`](Self::element_id_key) filed the element
+    /// `elem`, bound at `binding_idx`, under — if it filed it at all
+    /// ([`filed_id_key`]).
+    fn element_filed_key(&mut self, elem: u32, binding_idx: u32) -> Option<String> {
+        let class = self.id_class(binding_idx);
+        if class == IdClass::Never {
+            return None;
+        }
+        let (value, _, _) = self.element_typed_lexical(elem, binding_idx)?;
+        filed_id_key(class, &value).map(Cow::into_owned)
     }
 
     /// Files the element `elem` as it stands: in the id index when its typed
@@ -1349,7 +1462,7 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// is-idrefs property — by its annotation, or because a host marked it.
     /// Called when the element ends, and when a closed element is bound
     /// again.
-    fn file_element(&mut self, elem: u32) {
+    fn file_element(&mut self, elem: u32, source: TypedSource<'_>) {
         let node = self.doc.nodes.get(elem);
         let binding_idx = node.binding_index();
         let marked = node.has_flag(Node::IS_IDREFS);
@@ -1357,7 +1470,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             return;
         }
         if binding_idx != 0 {
-            if let Some(key) = self.element_id_key(elem, binding_idx) {
+            if let Some(key) = self.element_id_key(elem, binding_idx, source) {
                 let claim = IdClaim {
                     tree: self.tree_of(elem),
                     elem,
@@ -1371,7 +1484,7 @@ impl<'a> BufferDocumentBuilder<'a> {
                 && self.element_typed_lexical(elem, binding_idx).is_some_and(
                     |(value, binding, schema_set)| {
                         let scope = InScope::at(&self.doc, elem);
-                        typed_is_idrefs(&value, binding.type_key, schema_set, &scope)
+                        typed_is_idrefs(&value, binding.type_key, schema_set, &scope, source)
                     },
                 ));
         if idrefs {
@@ -1390,7 +1503,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         if binding_idx == 0 {
             return;
         }
-        if let Some(key) = self.element_id_key(elem, binding_idx) {
+        if let Some(key) = self.element_filed_key(elem, binding_idx) {
             withdraw_id_claim(&mut self.doc.id_elements, &key, elem);
         }
         self.withdraw_idrefs(elem);
@@ -1425,7 +1538,7 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// xs:IDREF or xs:IDREFS, or a type derived from one of those types, the
     /// is-idrefs property is true". The typed value is the one
     /// `BufferDocNavigator::typed_value` computes.
-    fn file_typed_idrefs(&mut self, attr_ref: u32, binding_idx: u32) {
+    fn file_typed_idrefs(&mut self, attr_ref: u32, binding_idx: u32, source: TypedSource<'_>) {
         if self.idrefs_class(binding_idx) == IdrefsClass::Never || self.id_owner(attr_ref).is_none()
         {
             return;
@@ -1438,7 +1551,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         };
         let value = self.attribute_value(attr_ref);
         let scope = InScope::at(&self.doc, attr_ref);
-        if typed_is_idrefs(value, binding.type_key, schema_set, &scope) {
+        if typed_is_idrefs(value, binding.type_key, schema_set, &scope, source) {
             self.mark_and_file_idrefs(attr_ref);
         }
     }
@@ -1560,12 +1673,56 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// ([`BufferDocumentError::LimitExceeded`]). The XML declaration is kept
     /// ([`BufferDocument::xml_declaration`]); a document type declaration in
     /// the prolog is checked and not kept.
-    pub fn build<R: BufRead>(
-        mut self,
-        reader: R,
-    ) -> Result<BufferDocument<'a>, BufferDocumentError> {
-        let mut xml_reader = WfReader::new(reader, &self.parse_limits, false);
+    ///
+    /// For a document that is already in memory as a whole, prefer
+    /// [`build_bytes`](Self::build_bytes): the same document, reading the
+    /// bytes in place instead of through a buffer.
+    pub fn build<R: BufRead>(self, reader: R) -> Result<BufferDocument<'a>, BufferDocumentError> {
+        let xml_reader = WfReader::new(reader, &self.parse_limits, false);
+        self.build_from(xml_reader, Vec::with_capacity(1024))
+    }
 
+    /// Builds the document from XML text that is in memory as a whole: the
+    /// bytes are read in place, each event borrowing `input` instead of being
+    /// copied into a buffer first.
+    ///
+    /// Otherwise the same as [`build`](Self::build) over the same bytes: the
+    /// same checks and limits, the same document (source spans included), the
+    /// same errors with the same byte positions. The document does not borrow
+    /// `input`.
+    ///
+    /// ```
+    /// use xsd_schema::document::{BufferDocumentBuilder, BufferDocumentOptions};
+    /// use xsd_schema::namespace::NameTable;
+    /// use xsd_schema::navigator::DomNavigator;
+    ///
+    /// let arena = bumpalo::Bump::new();
+    /// let names = NameTable::new();
+    /// let input: Vec<u8> = b"<order id=\"7\"><qty>2</qty></order>".to_vec();
+    /// let doc = BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())?
+    ///     .build_bytes(&input)?;
+    /// drop(input); // the document keeps its own copy of what it needs
+    ///
+    /// let mut nav = doc.create_navigator();
+    /// assert!(nav.move_to_first_child()); // order
+    /// assert_eq!(nav.local_name(), "order");
+    /// # Ok::<(), xsd_schema::document::BufferDocumentError>(())
+    /// ```
+    pub fn build_bytes(self, input: &[u8]) -> Result<BufferDocument<'a>, BufferDocumentError> {
+        let xml_reader = SliceWfReader::from_slice(input, &self.parse_limits, false);
+        // Not written to: the events borrow `input`.
+        self.build_from(xml_reader, Vec::new())
+    }
+
+    /// The builders' loop, over either source of the well-formedness layer.
+    fn build_from<'i, B: BufRead, W>(
+        mut self,
+        mut xml_reader: WfReader<B, W>,
+        mut buf: Vec<u8>,
+    ) -> Result<BufferDocument<'a>, BufferDocumentError>
+    where
+        WfReader<B, W>: NextEvent<'i>,
+    {
         // Transient prefix → URI mapping for namespace resolution
         let mut prefix_map: HashMap<Box<[u8]>, Vec<String>> = HashMap::new();
         prefix_map
@@ -1581,10 +1738,9 @@ impl<'a> BufferDocumentBuilder<'a> {
         let mut scope_decls: Vec<Vec<Box<[u8]>>> = Vec::new();
 
         let track = self.options.track_source_locations;
-        let mut buf = Vec::with_capacity(1024);
 
         loop {
-            let event = xml_reader.read_event_into(&mut buf);
+            let event = xml_reader.next_event(&mut buf);
             let event_start = if track {
                 xml_reader.event_start() as usize
             } else {
@@ -1643,9 +1799,7 @@ impl<'a> BufferDocumentBuilder<'a> {
                 Ok(Event::Text(ref e)) => {
                     if !self.element_stack.is_empty() {
                         // XML 1.0 / 1.1 line-end normalization (§2.11).
-                        let text = e
-                            .xml_content(xml_reader.quick_xml_version())
-                            .map_err(|_| document_error(xml_reader.recheck().utf8()))?;
+                        let text = e.xml_content(xml_reader.quick_xml_version());
                         self.text(&text);
                     }
                 }
@@ -1656,25 +1810,21 @@ impl<'a> BufferDocumentBuilder<'a> {
                         .map_err(|e| document_error(xml_reader.recheck().decoding(e)))?;
                     self.text(&text);
                 }
+                // XML 1.0 / 1.1 line-end normalization (§2.11), as for text.
                 Ok(Event::CData(ref e)) => {
-                    let text = std::str::from_utf8(e)
-                        .map_err(|_| document_error(xml_reader.recheck().utf8()))?;
-                    self.text(text);
+                    let text = crate::xml::reader::cdata_content(e, xml_reader.quick_xml_version());
+                    self.text(&text);
                 }
                 Ok(Event::Comment(ref e)) => {
-                    let text = std::str::from_utf8(e)
-                        .map_err(|_| document_error(xml_reader.recheck().utf8()))?;
-                    self.comment(text)?;
+                    self.comment(e)?;
                 }
                 Ok(Event::PI(ref e)) => {
-                    let raw = std::str::from_utf8(e)
-                        .map_err(|_| document_error(xml_reader.recheck().utf8()))?;
-                    let (target, data) = parse_pi_content(raw);
+                    let (target, data) = parse_pi_content(e);
                     self.processing_instruction(target, data)?;
                 }
                 Ok(Event::Decl(_)) => {
                     if let Some(declaration) = xml_reader.declaration() {
-                        self.set_xml_declaration(declaration.clone());
+                        self.set_xml_declaration(declaration.to_declaration());
                     }
                 }
                 // Not kept; its keyword is checked at the next read.
@@ -1694,10 +1844,10 @@ impl<'a> BufferDocumentBuilder<'a> {
 
     /// Handles `Event::Start` and `Event::Empty` elements; `spans` are the
     /// tag's attributes, as the reader found them while checking it.
-    fn handle_start_or_empty<R: BufRead>(
+    fn handle_start_or_empty<R: BufRead, W>(
         &mut self,
         e: &quick_xml::events::BytesStart<'_>,
-        xml_reader: &WfReader<R>,
+        xml_reader: &WfReader<R, W>,
         is_empty: bool,
         prefix_map: &mut HashMap<Box<[u8]>, Vec<String>>,
         scope_decls: &mut Vec<Vec<Box<[u8]>>>,
@@ -1709,7 +1859,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         // `at` reports what still fails as the refusal it is (see `Recheck`).
         let at = xml_reader.recheck();
         let utf8 = |_| document_error(at.utf8());
-        let tag: &[u8] = e;
+        let tag = e.as_bytes();
         let mut local_decls: Vec<Box<[u8]>> = Vec::new();
         let mut ns_decls_str: Vec<(String, String)> = Vec::new();
 
@@ -1743,7 +1893,7 @@ impl<'a> BufferDocumentBuilder<'a> {
 
         // Resolve element name
         let full_name = e.name();
-        let full_name_bytes = full_name.as_ref();
+        let full_name_bytes = full_name.as_ref().as_bytes();
         let (elem_prefix_bytes, elem_local_bytes) = split_prefix_local(full_name_bytes);
 
         let elem_local = std::str::from_utf8(elem_local_bytes).map_err(utf8)?;
@@ -1904,7 +2054,9 @@ impl IdClass {
 /// when it is an id — the `xs:ID` value itself, whitespace-collapsed as
 /// `xs:ID` is.
 ///
-/// [`IdClass::ByValue`] computes the typed value exactly as
+/// [`IdClass::ByValue`] needs the typed value. A node a validation run has
+/// just validated has it from the run ([`TypedSource::Validated`]), so that
+/// the index agrees with the run's verdict; any other is computed exactly as
 /// `BufferDocNavigator::typed_value` does for an annotated attribute — the
 /// same `validate_simple_type` call — so that the index and `fn:data` never
 /// disagree, and a copy that keeps the annotation is indexed as its source.
@@ -1914,24 +2066,59 @@ fn typed_id_key<'v>(
     type_key: TypeKey,
     schema_set: &SchemaSet,
     scope: &InScope<'_, '_>,
+    source: TypedSource<'_>,
 ) -> Option<Cow<'v, str>> {
     match class {
         IdClass::Never | IdClass::Unknown => None,
         IdClass::PlainId => id_index_key(value),
         IdClass::ByValue => {
-            let resolver = |prefix: Option<&str>| scope.binding(prefix);
-            let typed = crate::validation::simple::validate_simple_type_in(
-                value,
-                type_key,
-                schema_set,
-                Some(&resolver),
-            )
-            .ok()?
-            .typed_value;
-            let id = single_id(&typed)?;
+            let computed;
+            let typed = match source {
+                TypedSource::Validated(typed) => typed?,
+                TypedSource::Compute => {
+                    let resolver = |prefix: Option<&str>| scope.binding(prefix);
+                    computed = crate::validation::simple::validate_simple_type_in(
+                        value,
+                        type_key,
+                        schema_set,
+                        Some(&resolver),
+                    )
+                    .ok()?
+                    .typed_value;
+                    &computed
+                }
+            };
+            let id = single_id(typed)?;
             id_index_key(id).map(|key| Cow::Owned(key.into_owned()))
         }
     }
+}
+
+/// The key a node of class `class` with the string value `value` was filed
+/// under in the id index, if [`typed_id_key`] filed it: its whitespace-collapsed
+/// value. An `xs:ID` typed value is the collapsed lexical form (`xs:ID` keeps
+/// `collapse`; a one-item list's item and a union's `xs:ID` member value are
+/// that form too), so the key needs no second validation — and withdrawing
+/// under it is exact whether the node was filed or not, since only this
+/// node's own claim is withdrawn.
+fn filed_id_key(class: IdClass, value: &str) -> Option<Cow<'_, str>> {
+    match class {
+        IdClass::Never | IdClass::Unknown => None,
+        IdClass::PlainId | IdClass::ByValue => id_index_key(value),
+    }
+}
+
+/// Where the typed value of a node comes from when the id and idrefs indexes
+/// need it.
+#[derive(Debug, Clone, Copy)]
+enum TypedSource<'v> {
+    /// Validate the node's string value against its annotation, as
+    /// `BufferDocNavigator::typed_value` does.
+    Compute,
+    /// The typed value a validation run gave the node — `None` when the run
+    /// found none (a value that is not valid, a nilled element) — used as it
+    /// is.
+    Validated(Option<&'v XmlValue>),
 }
 
 /// The `xs:ID` value a typed value consists of, when it is exactly one atomic
@@ -2029,6 +2216,7 @@ fn typed_is_idrefs(
     type_key: TypeKey,
     schema_set: &SchemaSet,
     scope: &InScope<'_, '_>,
+    source: TypedSource<'_>,
 ) -> bool {
     fn holds(value: &XmlValue) -> bool {
         match &value.value {
@@ -2037,6 +2225,9 @@ fn typed_is_idrefs(
             XmlValueKind::List { items, .. } => items.iter().any(holds),
             XmlValueKind::UntypedAtomic(_) => false,
         }
+    }
+    if let TypedSource::Validated(typed) = source {
+        return typed.is_some_and(holds);
     }
     let resolver = |prefix: Option<&str>| scope.binding(prefix);
     crate::validation::simple::validate_simple_type_in(value, type_key, schema_set, Some(&resolver))

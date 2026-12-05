@@ -13,8 +13,10 @@
 //!
 //! The guides in `doc/` of the repository walk through the API: the
 //! Introduction for the entry points, the Architecture Overview, the
-//! Extensibility guide, Implementation Limits, and — coming from 0.2.x —
-//! What's New in 0.3 and Upgrading to 0.3.
+//! Extensibility guide, Generated Validation (validation tables written by a
+//! build script, for schemas known when a project is built), Implementation
+//! Limits, and — coming from 0.3.x — What's New in 0.4 and Upgrading to 0.4
+//! (from 0.2.x: What's New in 0.3 and Upgrading to 0.3).
 //!
 //! # Entry Points
 //!
@@ -41,6 +43,9 @@
 //! | `compose` | no | XQuery-style composition of XML from Rust (`compose`, the `form!` and `xpath!` macros); implies `xsd11` |
 //! | `async` | no | asynchronous schema loading: `AsyncSchemaLoader`, `SchemaSetBuilder::with_async_loader`, `add_async` and `compile_async`, `load_and_process_schema_async`, `load_schema_async` |
 //! | `unicode-normalization` | yes | the normalization forms of `fn:normalize-unicode` (without it, a call that asks for one, the one-argument form included, raises an error) |
+//! | `plan` | no | validation modules written by a build script, in the crate that includes them: `include_validator!` and the `plan` module (`check`, `validate`, what they answer); for the dependency of a crate whose build dependency has `codegen` |
+//! | `plan-build` | no | the generator's plan builder and emitter without the generator, with or without `xsd11`: support for this crate's tests, not a public API in this release; implies `plan` |
+//! | `codegen` | no | the generator of validation modules, for a build script (`codegen::Configuration`); implies `plan-build` and `xsd11` |
 //!
 //! ## Single Schema
 //!
@@ -152,6 +157,8 @@
 
 // Core type definitions
 pub mod arenas;
+/// The system clock and the instant a validation run's expressions share.
+pub(crate) mod clock;
 pub mod error;
 pub mod ids;
 
@@ -205,6 +212,65 @@ pub mod compiler;
 
 // Instance validation
 pub mod validation;
+
+// Validation modules generated at build time: what they answer, and the
+// interpreter they run on.
+#[cfg(feature = "plan")]
+pub mod plan;
+
+// Generated validation modules: the generator (`codegen`, in a build
+// script; the builder and emitter it uses are `plan-build`) and the support a
+// generated module reads (`plan`).
+#[cfg(feature = "codegen")]
+pub mod codegen;
+
+/// What a generated validation module refers to. Not a public API: its
+/// contents follow the crate version, and a generated module checks that it
+/// was written by the same build ([`plan::abi::abi_check`]).
+#[cfg(feature = "plan")]
+#[doc(hidden)]
+pub mod __plan {
+    pub use crate::plan::abi::abi_check;
+    pub use crate::plan::fallback::{
+        assert_sync, validate, with_schema_set, Fallback, Module, SchemaUnavailable, ValidateError,
+    };
+    pub use crate::plan::model::{
+        Alphabet, AttrUse, AttrWild, Bound, Bounds, CheckKind, CheckPlan, ChildPlan, Content,
+        GlobalAttr, Lex, NameEntry, PatternStep, PatternTable, PlanRef, Root, Span, StatePlan,
+        Transition, TypePlan, UniquePlan, Wild, Ws, XsiSet, XsiType,
+    };
+    pub use crate::plan::{check, Scratch, Verdict};
+    pub use crate::schema::SchemaSet;
+}
+
+/// Declares the validation module a build script generated for a schema:
+/// `include_validator!(pub invoice)` is `pub mod invoice`, its contents read
+/// from `$OUT_DIR/invoice.rs`, which `codegen::Configuration` with
+/// `.module("invoice")` wrote (feature `codegen` of the build dependency).
+/// Attributes and doc comments before the visibility go to the module.
+///
+/// The module has three functions: `check(&[u8], &mut Scratch) -> Verdict`
+/// (the tables alone), `validate(&[u8]) -> Result<(), ValidateError>` (the
+/// tables, then the dynamic validator) and `with_schema_set(|set| …)` (the
+/// set `validate` falls back to). The [`plan`](crate::plan) module says what
+/// they answer.
+///
+/// The build dependency and the dependency must be the same version of this
+/// crate: a module written by another version does not compile, with a
+/// message that says so. The dependency needs `plan`, and `xsd11` only for an
+/// XSD 1.1 module; an XSD 1.0 module compiles with or without it.
+#[cfg(feature = "plan")]
+#[macro_export]
+macro_rules! include_validator {
+    ($(#[$attr:meta])* $vis:vis $name:ident) => {
+        $(#[$attr])*
+        $vis mod $name {
+            #[allow(unused_imports)]
+            use $crate::__plan as __xsd_plan;
+            include!(concat!(env!("OUT_DIR"), "/", stringify!($name), ".rs"));
+        }
+    };
+}
 
 // Re-export primary types
 pub use error::{FacetError, FacetResult, SchemaError, SchemaLimit, SchemaResult};
@@ -315,6 +381,8 @@ mod doc_guides {
     struct BufferDocumentOverview;
     #[doc = include_str!("../doc/EXTENSIBILITY.md")]
     struct Extensibility;
+    #[doc = include_str!("../doc/GENERATED_VALIDATION.md")]
+    struct GeneratedValidation;
     #[doc = include_str!("../doc/IMPLEMENTATION_LIMITS.md")]
     struct ImplementationLimits;
     #[cfg_attr(feature = "compose", doc = include_str!("../doc/COMPOSE.md"))]
@@ -323,6 +391,10 @@ mod doc_guides {
     struct Unsafe;
     #[doc = include_str!("../doc/UPGRADING_0_3.md")]
     struct Upgrading03;
+    #[doc = include_str!("../doc/UPGRADING_0_4.md")]
+    struct Upgrading04;
     #[doc = include_str!("../doc/WHATS_NEW.md")]
     struct WhatsNew;
+    #[doc = include_str!("../doc/WHATS_NEW_0_3.md")]
+    struct WhatsNew03;
 }
