@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-This will be 0.4.0. It raises the minimum supported Rust version, moves to
+## [0.4.0] - 2026-12-05
+
+This release raises the minimum supported Rust version, moves to
 quick-xml 0.42, lalrpop 0.23 and regexml-fork 0.4, and takes quick-xml's types
 out of the public API, so that a later quick-xml release no longer changes this
 crate's API. The XPath engine (`xsd11`) takes UTC as the implicit timezone when
@@ -200,6 +202,10 @@ with the same failures by name as 0.3.2, the XSD 1.1 suite 2,314 of 2,319
   on Apple targets, `windows-core` and four more `windows-*` crates on Windows,
   `android_system_properties` on Android, `js-sys` and `wasm-bindgen` on
   `wasm32-unknown-unknown`, `iana-time-zone-haiku` (and `cc`) on Haiku.
+- The `bumpalo` requirement (`xsd11`) is 3.11.1 (was 3). Earlier 3.x versions
+  have a soundness advisory for `bumpalo::collections::Vec::into_iter`
+  (RUSTSEC-2022-0078). This crate does not call that function, and a build
+  that does not pin `bumpalo` already resolved to a later version.
 
 ### Deprecated
 
@@ -4384,7 +4390,8 @@ Performance-focused release. No breaking changes to the public API.
 Initial release: XML Schema (XSD 1.0/1.1) validator with PSVI and a built-in
 XPath 2.0 engine.
 
-[Unreleased]: https://github.com/semyonc/xsd-schema/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/semyonc/xsd-schema/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/semyonc/xsd-schema/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/semyonc/xsd-schema/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/semyonc/xsd-schema/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/semyonc/xsd-schema/compare/v0.2.3...v0.3.0
