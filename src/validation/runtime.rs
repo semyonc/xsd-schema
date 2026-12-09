@@ -579,6 +579,14 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     /// attribute, invalid by XSD 1.1 §3.2.4.1 clause 5, is not reported a
     /// second time.
     xsi_type_unresolved_reported: Option<u64>,
+    /// Set when an attribute is handed to identity-constraint field matching
+    /// ([`post_process_attribute`](Self::post_process_attribute) or
+    /// [`count_skipped_attribute_ic_matches`](Self::count_skipped_attribute_ic_matches)).
+    /// [`validate_xsi_attribute_on_element`](Self::validate_xsi_attribute_on_element)
+    /// clears it before it validates an `xsi:` attribute, so that it feeds
+    /// one the validation has not fed already: an attribute is one node to a
+    /// field (Structures §3.11.4, Identity-constraint Satisfied clause 3).
+    attribute_fed_to_fields: bool,
     /// `!Send + !Sync` marker
     _not_thread_safe: PhantomData<*const ()>,
 }
@@ -1195,6 +1203,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             has_clock_reading_facets: facts.has_clock_reading_facets,
             run_clock: crate::clock::SharedClock::new(),
             xsi_type_unresolved_reported: None,
+            attribute_fed_to_fields: false,
             _not_thread_safe: PhantomData,
         }
     }
@@ -3756,8 +3765,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// fold the result into the owning element: record it in `seen_attributes`
     /// (so a user-declared `use="required"` attribute use targeting `xsi:type` /
     /// `xsi:nil` / `xsi:schemaLocation` / `xsi:noNamespaceSchemaLocation` is
-    /// satisfied by the instance attribute), slice off its error codes, and
-    /// track attribute `[validation attempted]` on the parent (§3.3.5.1).
+    /// satisfied by the instance attribute), slice off its error codes,
+    /// track attribute `[validation attempted]` on the parent (§3.3.5.1), and
+    /// hand it to identity-constraint field matching unless the validation
+    /// did so already.
     fn validate_xsi_attribute_on_element(
         &mut self,
         local_name: NameId,
@@ -3770,6 +3781,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             .last()
             .map(|ev| ev.error_codes.len())
             .unwrap_or(0);
+        self.attribute_fed_to_fields = false;
         let mut result = self.validate_xsi_attribute(local_name, value);
         if let Some(ev) = self.validation_stack.last_mut() {
             // Record xsi:* attributes in seen_attributes so user-declared
@@ -3802,7 +3814,17 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // Feed xsi: attributes to IC field matching so that a field selecting
         // @* on an element with both schema and xsi: attributes correctly
         // detects the multi-node condition (cvc-identity-constraint.4.2.1).
-        self.post_process_attribute(local_name, namespace, value, &result);
+        // Once: an `xsi:` name other than the four built-in ones is assessed
+        // as any other attribute is, and the attribute wildcard or declaration
+        // that takes it has fed it already. Structures §3.11.4,
+        // Identity-constraint Satisfied clause 3: F "evaluates … to a sequence
+        // of nodes S. S contains zero or more ·skipped· nodes, at most one
+        // node whose ·governing· type definition is either a simple type
+        // definition or a complex type definition with {variety} simple, and
+        // no other nodes."
+        if !self.attribute_fed_to_fields {
+            self.post_process_attribute(local_name, namespace, value, &result);
+        }
         result
     }
 
@@ -8015,6 +8037,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         namespace: Option<NameId>,
     ) {
         let ns = namespace.unwrap_or(NameId(0));
+        self.attribute_fed_to_fields = true;
         let mut multi_node_ic: Vec<(NameId, usize, usize)> = Vec::new();
         for cs in &mut self.active_constraints {
             let matches = cs.matching_fields(local_name, ns);
@@ -8175,6 +8198,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         result: &SchemaInfo,
     ) {
         let ns = namespace.unwrap_or(NameId(0));
+        self.attribute_fed_to_fields = true;
 
         // Identity constraint: check field attribute matches. The whole block
         // — including the QName re-resolution and the typed-value clone it
