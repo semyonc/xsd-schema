@@ -171,7 +171,22 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   either a simple type definition or a complex type definition with {variety}
   simple, and no other nodes." Such an attribute is one node now, under XSD
   1.0 and 1.1, and such documents are valid; beside another attribute, `@*`
-  still selects two nodes.
+  still selects two nodes, unless, under XSD 1.1, one of them is skipped (next
+  entry).
+- Under XSD 1.1, an attribute taken by a `skip` attribute wildcard counted
+  toward "field matches more than one node" (`cvc-identity-constraint.4.2.1`):
+  with `<xs:anyAttribute namespace="##other" processContents="skip"/>` on
+  `a`'s type and an `xs:unique` with the field `@*`, `<a k="v" o:x="1"/>` and
+  `<a o:x="1" o:y="2"/>` (`o` bound to another namespace) were refused.
+  Structures 1.1 §3.11.4, Identity-constraint Satisfied clause 3: S "contains
+  zero or more ·skipped· nodes, at most one node whose ·governing· type
+  definition is either a simple type definition or a complex type definition
+  with {variety} simple, and no other nodes"; §3.10.4.1: "An element or
+  attribute information item is skipped if it is ·attributed· to a skip
+  wildcard or if one of its ancestor elements is." Such an attribute is no
+  longer counted under XSD 1.1, and such documents are valid; the field's
+  value is that of the one other attribute, or absent, which an `xs:key`
+  still refuses. Under XSD 1.0 such an attribute counts as before.
 - Under XSD 1.1, an abstract member of a substitution group whose head a
   complex type's content model declares, taken by the type's open content
   (`<xs:openContent>` or `<xs:defaultOpenContent>`), was governed by its

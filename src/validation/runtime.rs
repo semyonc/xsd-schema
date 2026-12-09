@@ -8074,19 +8074,28 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     }
 
     /// Count a skip-processed attribute toward identity-constraint field
-    /// multi-node detection (cvc-identity-constraint.4.2.1).
+    /// multi-node detection (cvc-identity-constraint.4.2.1), under XSD 1.0.
     ///
     /// Skip-processed attributes cannot contribute a typed value to an IC field
     /// (§3.11.4), so the field slot stays absent — `xs:key` will report a
-    /// missing-field violation. However, the attribute IS still selected by the
-    /// field XPath, so it must count toward multi-node detection.
+    /// missing-field violation. Under XSD 1.0 the attribute is still a node the
+    /// field selects, so it counts toward multi-node detection. Under XSD 1.1
+    /// it does not: Identity-constraint Satisfied clause 3, F "evaluates … to
+    /// a sequence of nodes S. S contains zero or more ·skipped· nodes, at most
+    /// one node whose ·governing· type definition is either a simple type
+    /// definition or a complex type definition with {variety} simple, and no
+    /// other nodes" (§3.11.4), and an attribute ·attributed· to a skip
+    /// wildcard is ·skipped· (§3.10.4.1).
     fn count_skipped_attribute_ic_matches(
         &mut self,
         local_name: NameId,
         namespace: Option<NameId>,
     ) {
-        let ns = namespace.unwrap_or(NameId(0));
         self.attribute_fed_to_fields = true;
+        if self.schema_set.is_xsd11() {
+            return;
+        }
+        let ns = namespace.unwrap_or(NameId(0));
         let mut multi_node_ic: Vec<(NameId, usize, usize)> = Vec::new();
         for cs in &mut self.active_constraints {
             let matches = cs.matching_fields(local_name, ns);
