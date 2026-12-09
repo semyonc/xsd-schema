@@ -533,11 +533,13 @@ where a type says to.
 0.4.1 changes the verdicts below against 0.4.0. Three of them refuse schemas
 that 0.4.0 compiled in the cases a schema is likely to have (below, with the
 smallest schema of each); two narrower ones, listed with the newly accepted
-cases, refuse a redefinition and an XSD 1.0 value. None of the schemas of the GAEB DA XML 3.3 and WSDL
-corpora, NF-e 4.00, FatturaPA 1.2 and the UBL 2.1 document schemas is
-refused by them, and the W3C suites give the same results. Each holds under
-XSD 1.0 and 1.1 and in both builds unless it says otherwise; the
-[CHANGELOG](../CHANGELOG.md) has the clause of each.
+cases, refuse a redefinition and an XSD 1.0 value; one, under XSD 1.1, makes
+documents invalid that 0.4.0 accepted (below, with the smallest case). None
+of the schemas of the GAEB DA XML 3.3 and WSDL corpora, NF-e 4.00,
+FatturaPA 1.2 and the UBL 2.1 document schemas is refused by them, and the
+W3C suites give the same results. Each holds under XSD 1.0 and 1.1 and in
+both builds unless it says otherwise; the [CHANGELOG](../CHANGELOG.md) has
+the clause of each.
 
 - **An enumeration on a boolean type is refused.** Datatypes §4.1.5 gives
   `xs:boolean` the facets `pattern`, `whiteSpace` and (XSD 1.1) `assertions`
@@ -626,6 +628,30 @@ XSD 1.0 and 1.1 and in both builds unless it says otherwise; the
   xs:ID-derived types"). What to change: state the attribute in the
   restriction, with the `use`, `fixed` or `default` meant (a restriction may
   make an optional attribute required), and let the extension inherit it.
+- **XSD 1.1 (`xsd11`): a `##definedSibling` wildcard refuses every name of
+  its content model.** Structures 1.1 §3.10.4.1 clause 3 excludes the names
+  of the element declarations "·contained· in the content model of T", the
+  whole model of the wildcard's type; 0.4.0 excluded those of the wildcard's
+  own group and the groups it references. The smallest case now refused:
+
+  ```xml
+  <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    <xs:element name="a" type="xs:string"/>
+    <xs:element name="r"><xs:complexType><xs:sequence>
+      <xs:sequence><xs:element ref="a"/></xs:sequence>
+      <xs:any notQName="##definedSibling" processContents="lax" minOccurs="0"/>
+    </xs:sequence></xs:complexType></xs:element>
+  </xs:schema>
+  ```
+
+  `<r><a/><a/></r>` is invalid with `cvc-complex-type.2.4`: "Element 'a' is
+  not allowed at this position in the content model" (0.4.0 let the wildcard
+  take the second `a`). The same holds for a name declared beside the
+  wildcard's group, in another branch of a choice, in the group that
+  references it, in the original of a redefined group, and between an
+  extension and its base type, in both directions. The schema compiles as
+  before. What to change: if the wildcard is meant to take such a name, name
+  the excluded elements with `notQName="…"` in place of `##definedSibling`.
 - **Newly accepted, and two narrower refusals:**
   - an `xsi:` attribute other than the four built-in ones, taken by a
     `lax` or `skip` attribute wildcard, is one node to an identity-constraint field (`@*`,

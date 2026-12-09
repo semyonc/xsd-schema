@@ -61,8 +61,16 @@ pub struct CompileContext<'a> {
     /// Resolved element keys for local elements in content particles (flat depth-first order)
     resolved_particle_elements: Vec<Option<ElementKey>>,
     /// Current sibling element QNames for ##definedSibling expansion in wildcard compilation.
-    /// Set before compiling particles in a model group (sequence/choice/all).
+    /// Set before compiling particles in a model group (sequence/choice/all);
+    /// read only when no `sibling_scope` is set.
     current_sibling_elements: Vec<(Option<NameId>, NameId)>,
+    /// The complex type whose content model a `##definedSibling` wildcard is
+    /// compiled for, with the names of that model once collected: set by the
+    /// compile of a complex type's content model and shared with the compile
+    /// of its base's, so a wildcard anywhere in the model reads the names of
+    /// all of it. `None` for a particle or a group compiled on its own, whose
+    /// wildcards read the names of their own group.
+    sibling_scope: Option<std::sync::Arc<SiblingScope<'a>>>,
     /// The members of every substitution group by head, built the first time
     /// a `##definedSibling` wildcard asks for the siblings.
     substitution_members: std::sync::OnceLock<SubstitutionMembers>,
@@ -87,6 +95,7 @@ impl<'a> CompileContext<'a> {
             content_flat_idx: None,
             resolved_particle_elements: Vec::new(),
             current_sibling_elements: Vec::new(),
+            sibling_scope: None,
             substitution_members: std::sync::OnceLock::new(),
             redefine_redirect: None,
             upa_mode: false,
@@ -317,9 +326,14 @@ impl<'a> CompileContext<'a> {
                 NotQNameItem::Defined => {
                     result.extend(expand_defined_element_qnames(self.schema_set));
                 }
-                NotQNameItem::DefinedSibling => {
-                    result.extend_from_slice(&self.current_sibling_elements);
-                }
+                NotQNameItem::DefinedSibling => match &self.sibling_scope {
+                    Some(scope) => result.extend_from_slice(
+                        scope
+                            .names
+                            .get_or_init(|| self.content_model_element_qnames(scope.owner)),
+                    ),
+                    None => result.extend_from_slice(&self.current_sibling_elements),
+                },
             }
         }
         result
@@ -894,7 +908,7 @@ impl<'a> CompileContext<'a> {
         &self,
         particles: &[ParticleResult],
     ) -> Vec<(Option<NameId>, NameId)> {
-        if self.wildcard_reads_siblings(particles, 0) {
+        if self.sibling_scope.is_none() && self.wildcard_reads_siblings(particles, 0) {
             self.collect_sibling_element_qnames(particles)
         } else {
             Vec::new()
@@ -1003,6 +1017,178 @@ impl<'a> CompileContext<'a> {
         }
         result.names
     }
+
+    /// The names of the element declarations contained in the content model
+    /// of `owner`, for its `##definedSibling` wildcards: those of its own
+    /// particle, of every group in it, inline or referenced, and for an
+    /// extension those of its base type's content model, with the members of
+    /// the substitution group of each element reference.
+    ///
+    /// Structures §3.10.4.1, Item Valid (Wildcard), clause 3: "the expanded
+    /// name of I does not ·match· any element declaration ·contained· in the
+    /// content model of T, whether ·directly·, ·indirectly·, or ·implicitly·",
+    /// T being the type that "contains W in its ·content model·" (clause 3.6);
+    /// §3.8.1: "A model group indirectly contains the particles, groups,
+    /// wildcards, and element declarations which are ·contained· by the
+    /// particles it ·directly contains·." An extension's content model is a
+    /// sequence of its base's and its own (§3.4.2.3.3), a restriction's is its
+    /// own particle. Each group and each head is walked once.
+    fn content_model_element_qnames(
+        &self,
+        owner: &ComplexTypeDefData,
+    ) -> Vec<(Option<NameId>, NameId)> {
+        let any_type = self.schema_set.any_type_key();
+        let mut walk = ModelNames::default();
+        let mut level = Some(owner);
+        let mut depth = 0;
+        while let Some(def) = level {
+            if depth >= self.schema_set.recursion_bound(MAX_RECURSION_DEPTH) {
+                break;
+            }
+            if let ComplexContentResult::Complex(content) = &def.content {
+                if let Some(particle) = &content.particle {
+                    self.collect_model_names(
+                        std::slice::from_ref(particle),
+                        def.target_namespace,
+                        None,
+                        &mut walk,
+                        0,
+                    );
+                }
+            }
+            level = match (def.derivation_method, def.resolved_base_type) {
+                (Some(DerivationMethod::Extension), Some(TypeKey::Complex(base_key)))
+                    if base_key != any_type =>
+                {
+                    self.schema_set.arenas.complex_types.get(base_key)
+                }
+                _ => None,
+            };
+            depth += 1;
+        }
+        walk.names.names
+    }
+
+    /// [`content_model_element_qnames`](Self::content_model_element_qnames)
+    /// for `particles`, written in a document with `target_namespace`;
+    /// `redirect` is the redefinition a self-reference inside a redefining
+    /// group resolves to, as [`resolve_model_group_key`](Self::resolve_model_group_key)
+    /// resolves it when that group compiles.
+    fn collect_model_names(
+        &self,
+        particles: &[ParticleResult],
+        target_namespace: Option<NameId>,
+        redirect: Option<(NameId, Option<NameId>, ModelGroupKey)>,
+        walk: &mut ModelNames,
+        depth: usize,
+    ) {
+        if depth >= self.schema_set.recursion_bound(MAX_RECURSION_DEPTH) {
+            return;
+        }
+        // A particle with minOccurs=maxOccurs=0 maps to no component.
+        for p in particles.iter().filter(|p| p.max_occurs != Some(0)) {
+            match &p.term {
+                ParticleTerm::Element(elem) => {
+                    if let Some(ref_name) = &elem.ref_name {
+                        walk.names
+                            .push_new((ref_name.namespace, ref_name.local_name));
+                        if let Some(head_key) = self
+                            .schema_set
+                            .lookup_element(ref_name.namespace, ref_name.local_name)
+                        {
+                            if walk.heads.insert(head_key) {
+                                let members = self
+                                    .substitution_members
+                                    .get_or_init(|| SubstitutionMembers::new(self.schema_set));
+                                collect_substitution_members(
+                                    self.schema_set,
+                                    members,
+                                    head_key,
+                                    &mut walk.names,
+                                );
+                            }
+                        }
+                    } else if let Some(name) = elem.name {
+                        let source = p.source.as_ref().or(elem.source.as_ref());
+                        let ns = self.schema_set.effective_local_element_namespace(
+                            elem.target_namespace,
+                            elem.form.as_deref(),
+                            source,
+                            target_namespace,
+                        );
+                        walk.names.push_new((ns, name));
+                    }
+                }
+                ParticleTerm::Group(group) => match &group.ref_name {
+                    Some(ref_name) => {
+                        let key = match redirect {
+                            Some((name, ns, original))
+                                if ref_name.local_name == name && ref_name.namespace == ns =>
+                            {
+                                Some(original)
+                            }
+                            _ => self
+                                .schema_set
+                                .lookup_model_group(ref_name.namespace, ref_name.local_name),
+                        };
+                        let Some(key) = key else { continue };
+                        if !walk.groups.insert(key) {
+                            continue;
+                        }
+                        if let Some(data) = self.schema_set.arenas.get_model_group(key) {
+                            let inner = match (data.redefine_original, data.name) {
+                                (Some(original), Some(name)) => {
+                                    Some((name, data.target_namespace, original))
+                                }
+                                _ => None,
+                            };
+                            self.collect_model_names(
+                                &data.particles,
+                                data.target_namespace,
+                                inner,
+                                walk,
+                                depth + 1,
+                            );
+                        }
+                    }
+                    None => self.collect_model_names(
+                        &group.particles,
+                        target_namespace,
+                        redirect,
+                        walk,
+                        depth + 1,
+                    ),
+                },
+                ParticleTerm::Any(_) => {}
+            }
+        }
+    }
+}
+
+/// The complex type a content model is compiled for, and the names of the
+/// element declarations its model contains, collected the first time a
+/// `##definedSibling` wildcard of the model asks for them.
+struct SiblingScope<'a> {
+    owner: &'a ComplexTypeDefData,
+    names: std::sync::OnceLock<Vec<(Option<NameId>, NameId)>>,
+}
+
+impl<'a> SiblingScope<'a> {
+    fn new(owner: &'a ComplexTypeDefData) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(SiblingScope {
+            owner,
+            names: std::sync::OnceLock::new(),
+        })
+    }
+}
+
+/// The state of one walk of a content model for its element names: the
+/// names, and the groups and substitution group heads already walked.
+#[derive(Default)]
+struct ModelNames {
+    names: SiblingNames,
+    groups: std::collections::HashSet<ModelGroupKey, ahash::RandomState>,
+    heads: std::collections::HashSet<ElementKey, ahash::RandomState>,
 }
 
 /// Element QNames gathered for `##definedSibling`, in the order found, with
@@ -1318,11 +1504,19 @@ struct LazyBase<'a> {
     schema_set: &'a SchemaSet,
     base: Option<&'a ComplexTypeDefData>,
     upa_mode: bool,
+    /// The extension's sibling scope: the base's wildcards are compiled for
+    /// the extension's content model, which contains them.
+    scope: std::sync::Arc<SiblingScope<'a>>,
     compiled: Option<NfaCompileResult<ContentModelMatcher>>,
 }
 
 impl<'a> LazyBase<'a> {
-    fn new(schema_set: &'a SchemaSet, type_def: &ComplexTypeDefData, upa_mode: bool) -> Self {
+    fn new(
+        schema_set: &'a SchemaSet,
+        type_def: &ComplexTypeDefData,
+        upa_mode: bool,
+        scope: std::sync::Arc<SiblingScope<'a>>,
+    ) -> Self {
         let base = match type_def.resolved_base_type {
             Some(TypeKey::Complex(key)) => schema_set.arenas.complex_types.get(key),
             _ => None,
@@ -1331,6 +1525,7 @@ impl<'a> LazyBase<'a> {
             schema_set,
             base,
             upa_mode,
+            scope,
             compiled: None,
         }
     }
@@ -1347,6 +1542,7 @@ impl<'a> LazyBase<'a> {
                 self.schema_set,
                 base,
                 self.upa_mode,
+                Some(self.scope.clone()),
             ));
         }
     }
@@ -1519,7 +1715,7 @@ pub fn compile_content_model_matcher(
     schema_set: &SchemaSet,
     type_def: &ComplexTypeDefData,
 ) -> NfaCompileResult<ContentModelMatcher> {
-    compile_content_model_matcher_impl(schema_set, type_def, false)
+    compile_content_model_matcher_impl(schema_set, type_def, false, None)
 }
 
 /// Compile a content model with capped occurrence bounds for UPA checking.
@@ -1531,7 +1727,7 @@ pub fn compile_content_model_for_upa(
     schema_set: &SchemaSet,
     type_def: &ComplexTypeDefData,
 ) -> NfaCompileResult<ContentModelMatcher> {
-    compile_content_model_matcher_impl(schema_set, type_def, true)
+    compile_content_model_matcher_impl(schema_set, type_def, true, None)
 }
 
 /// Resolve a complex type's own open content (declared or default) and attach
@@ -1729,6 +1925,7 @@ fn compile_all_group_extension_matcher(
                 } else {
                     CompileContext::new(schema_set, type_def.target_namespace)
                 };
+                ctx.sibling_scope = Some(base.scope.clone());
                 match group {
                     // Clause 4.2.3.2 with a referenced group: its particles
                     // are resolved on the group definition.
@@ -1889,10 +2086,13 @@ fn compile_nfa_matcher(
     Ok(attach_open_content(schema_set, base_matcher, open_content))
 }
 
-fn compile_content_model_matcher_impl(
-    schema_set: &SchemaSet,
-    type_def: &ComplexTypeDefData,
+/// `scope` is the sibling scope of the extension whose base `type_def` is;
+/// `None` compiles `type_def`'s content model for itself.
+fn compile_content_model_matcher_impl<'a>(
+    schema_set: &'a SchemaSet,
+    type_def: &'a ComplexTypeDefData,
     upa_mode: bool,
+    scope: Option<std::sync::Arc<SiblingScope<'a>>>,
 ) -> NfaCompileResult<ContentModelMatcher> {
     let target_namespace = type_def.target_namespace;
     let mut ctx = if upa_mode {
@@ -1900,12 +2100,14 @@ fn compile_content_model_matcher_impl(
     } else {
         CompileContext::new(schema_set, target_namespace)
     };
+    let scope = scope.unwrap_or_else(|| SiblingScope::new(type_def));
+    ctx.sibling_scope = Some(scope.clone());
     let is_extension = matches!(
         type_def.derivation_method,
         Some(DerivationMethod::Extension)
     );
 
-    let mut base = LazyBase::new(schema_set, type_def, upa_mode);
+    let mut base = LazyBase::new(schema_set, type_def, upa_mode, scope);
 
     // Try the all-group path for non-extension types with an inline xs:all
     if let Some(matcher) = compile_all_group_matcher(&mut ctx, schema_set, type_def, is_extension)?

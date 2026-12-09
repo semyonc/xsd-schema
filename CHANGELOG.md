@@ -204,6 +204,26 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   substitutable is now taken by such a wildcard, also by an open content's;
   abstract members that are substitutable stay excluded. Such documents are
   now valid. XSD 1.0 has no `##definedSibling`.
+- Under XSD 1.1, a wildcard with `notQName="##definedSibling"` refused only
+  the names of the element declarations of its own model group and of the
+  groups that group references, not those of the whole content model of its
+  type: a name declared beside the wildcard's group, in another branch of a
+  choice, in an inline group, in the group that references the wildcard's
+  group, in the original of a group that `xs:redefine` redefines, or in an
+  extension's base type (or in the extension, for a wildcard in the base) was
+  taken by the wildcard. With `r`'s content a sequence of an inner sequence
+  of `a` and such a wildcard, `<r><a/><a/></r>` was valid. Structures 1.1
+  §3.10.4.1, Item Valid (Wildcard) clause 3: the expanded name "does not
+  ·match· any element declaration ·contained· in the content model of T,
+  whether ·directly·, ·indirectly·, or ·implicitly·", T being the type that
+  "contains W in its ·content model·"; §3.8.1: "A model group indirectly
+  contains the particles, groups, wildcards, and element declarations which
+  are ·contained· by the particles it ·directly contains·." The names are now
+  those of the whole content model, an extension's base type's included,
+  collected once per content model; a restriction's content model is its own
+  particle. Such documents are now invalid (`cvc-complex-type.2.4`), in the
+  validator and in the generated tables. [Upgrading to
+  0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows the smallest case.
 - `xs:redefine` of an attribute group compared a `fixed` value of the
   redefining group with the original's as text, under XSD 1.0 and 1.1. It
   refused redefinitions that keep the value: an `xs:int` `fixed="1"` written
