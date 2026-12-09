@@ -112,6 +112,9 @@ pub mod delegate;
 #[cfg(feature = "plan-build")]
 #[doc(hidden)]
 pub mod emit;
+// A plan built in a running program: `Plan`, re-exported below.
+#[cfg(feature = "plan-build")]
+mod load;
 #[cfg(feature = "plan-build")]
 #[doc(hidden)]
 pub mod pattern;
@@ -122,14 +125,16 @@ mod t8;
 mod tests;
 
 pub use interp::{Scratch, UnknownReason, Verdict};
+#[cfg(feature = "plan-build")]
+pub use load::{Plan, PlanError, PlanReport};
 // The harness's value tiers and pattern checks.
 #[doc(hidden)]
 pub use interp::{check_with, in_alphabet, table_accepts, Shipped, Stop, ValueTier};
 
-// A plan built and run in a program (a load-time plan) is not part of the
-// public API in this release: these are support for the generator, for
-// generated modules and for this crate's tests, and may change. A program
-// limits a module to chosen roots with `codegen::Configuration::root`.
+// The raw tables and the functions over them: support for the generator, for
+// generated modules, for `Plan` and for this crate's tests, and may change. A
+// program builds and runs a plan through `Plan`, and limits a generated
+// module to chosen roots with `codegen::Configuration::root`.
 #[cfg(feature = "plan-build")]
 #[doc(hidden)]
 pub use builder::{build, build_roots, BuildReport};
