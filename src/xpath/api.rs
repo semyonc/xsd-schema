@@ -1151,8 +1151,8 @@ fn item_to_number<N: DomNavigator>(item: &XmlItem<N>) -> f64 {
                     0.0
                 }
             } else if let Some(i) = val.as_integer() {
-                // Convert BigInt to f64 (may lose precision for very large numbers)
-                i.to_string().parse().unwrap_or(f64::NAN)
+                // The nearest double, as casting `xs:integer` to `xs:double` gives it.
+                crate::types::exact_decimal::integer_to_f64(i)
             } else {
                 // Try string conversion
                 parse_xsd_double(&val.to_string_value()).unwrap_or(f64::NAN)

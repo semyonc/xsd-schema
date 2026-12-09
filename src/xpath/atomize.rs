@@ -394,8 +394,8 @@ fn atomic_to_number(atom: &XmlAtomicValue) -> f64 {
     match atom {
         XmlAtomicValue::Double(d) => *d,
         XmlAtomicValue::Float(f) => *f as f64,
-        XmlAtomicValue::Decimal(d) => d.to_string().parse().unwrap_or(f64::NAN),
-        XmlAtomicValue::Integer(i) => i.to_string().parse().unwrap_or(f64::NAN),
+        XmlAtomicValue::Decimal(d) => crate::types::exact_decimal::decimal_to_f64(d),
+        XmlAtomicValue::Integer(i) => crate::types::exact_decimal::integer_to_f64(i),
         XmlAtomicValue::Boolean(b) => {
             if *b {
                 1.0
