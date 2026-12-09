@@ -1453,7 +1453,8 @@ impl<'a> Builder<'a> {
         // `xsd11` applies neither rule, in the tables as in the runtime.)
         #[cfg(feature = "xsd11")]
         if wild && self.version == XsdVersion::V1_1 {
-            let names: LocalTypes = crate::schema::edc::collect_local_bindings(set, subst, ck)
+            let groups = self.binding_groups();
+            let names: LocalTypes = crate::schema::edc::collect_local_bindings(set, groups, ck)
                 .into_iter()
                 .map(|(name, binding)| {
                     let ty = match binding {
@@ -1687,6 +1688,17 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// XSD 1.1: the substitution groups the local bindings of a content
+    /// model read — with their abstract members, as the runtime's bindings
+    /// (`PreparedContentModels::binding_substitution_groups`); content-model
+    /// matching reads the validator's map without them.
+    #[cfg(feature = "xsd11")]
+    fn binding_groups(&self) -> Option<&'a crate::compiler::SubstitutionGroupMap> {
+        self.validator
+            .content_models
+            .binding_substitution_groups(self.set)
+    }
+
     /// The child plan of a child named (`ns`, `local`) that a wildcard of
     /// the type `ck` took with `pc` (`NONE`: the runtime refuses it), as the
     /// runtime decides it: `skip`, not assessed; otherwise its global
@@ -1730,7 +1742,7 @@ impl<'a> Builder<'a> {
                 if self.version == XsdVersion::V1_1 {
                     let outcome = crate::schema::edc::check_dynamic_edc(
                         set,
-                        self.validator.subst_groups.as_ref(),
+                        self.binding_groups(),
                         ck,
                         (ns, local),
                         set.declared_element_type(decl),

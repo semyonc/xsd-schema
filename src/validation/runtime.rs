@@ -953,6 +953,47 @@ enum EndOfAttributesOutcome {
 pub(crate) struct PreparedContentModels {
     pub(crate) models: ContentModelMap,
     pub(crate) failures: HashMap<ComplexTypeKey, String, BuildHasherDefault<AHasher>>,
+    /// XSD 1.1: the substitution groups with their abstract members, which
+    /// the local bindings of a content model read
+    /// ([`collect_local_bindings`](crate::schema::edc::collect_local_bindings))
+    /// and content-model matching does not; built at the first need
+    /// ([`Self::binding_substitution_groups`]).
+    #[cfg(feature = "xsd11")]
+    binding_subst_groups: std::cell::OnceCell<Option<SubstitutionGroupMap>>,
+}
+
+impl PreparedContentModels {
+    /// XSD 1.1: the substitution groups the local bindings of a content
+    /// model read: with their abstract members, which content-model matching
+    /// leaves out (an abstract declaration matches no element). A content
+    /// model contains a member ·implicitly· whether or not it is abstract —
+    /// Structures 1.1 §3.8.6.3: "A list of particles implicitly contains an
+    /// element declaration if and only if a member of the list contains that
+    /// element declaration in its ·substitution group·", and §3.3.6.4: "An
+    /// element declaration is in the substitution group of HEAD if and only
+    /// if it is ·substitutable· for HEAD" (Substitution Group OK
+    /// (Transitive), §3.3.6.3, has no {abstract} condition) — so an abstract
+    /// member has its own declared type as its ·locally declared type·
+    /// (§3.4.4.1 clause 2).
+    ///
+    /// Built once per validator, at the first call; `None` for an XSD 1.0
+    /// set (which has no locally declared type) and where no group has a
+    /// member.
+    #[cfg(feature = "xsd11")]
+    pub(crate) fn binding_substitution_groups(
+        &self,
+        schema_set: &SchemaSet,
+    ) -> Option<&SubstitutionGroupMap> {
+        self.binding_subst_groups
+            .get_or_init(|| {
+                if !schema_set.is_xsd11() {
+                    return None;
+                }
+                let map = crate::compiler::build_substitution_group_map_with_abstract(schema_set);
+                (!map.is_empty()).then_some(map)
+            })
+            .as_ref()
+    }
 }
 
 pub(crate) fn build_content_models(schema_set: &SchemaSet) -> PreparedContentModels {
@@ -979,7 +1020,12 @@ pub(crate) fn build_content_models(schema_set: &SchemaSet) -> PreparedContentMod
             }
         }
     }
-    PreparedContentModels { models, failures }
+    PreparedContentModels {
+        models,
+        failures,
+        #[cfg(feature = "xsd11")]
+        binding_subst_groups: std::cell::OnceCell::new(),
+    }
 }
 
 /// Determine the [`ContentType`] of a complex type from its `ComplexTypeDefData`.
@@ -2663,6 +2709,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// The local bindings of the content model of `ct` (and its base
     /// types), collected once per run and type: both the locally declared
     /// type and the dynamic EDC read them for every element a wildcard takes.
+    /// Substitution groups count with their abstract members
+    /// ([`PreparedContentModels::binding_substitution_groups`]).
     #[cfg(feature = "xsd11")]
     fn local_bindings(&self, ct: ComplexTypeKey) -> std::rc::Rc<crate::schema::edc::LocalBindings> {
         if let Some(b) = self.local_bindings.borrow().get(&ct) {
@@ -2670,7 +2718,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         }
         let b = std::rc::Rc::new(crate::schema::edc::collect_local_bindings(
             self.schema_set,
-            self.subst_groups.as_ref(),
+            self.content_models
+                .binding_substitution_groups(self.schema_set),
             ct,
         ));
         self.local_bindings
