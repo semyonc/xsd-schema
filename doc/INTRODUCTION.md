@@ -21,7 +21,7 @@ The public surface changes mainly through the `xsd11` and `async` features.
 | XSD 1.1 + composition | `features = ["compose"]` | Full XSD 1.1 mode plus the `compose` module: the `xpath!` and `form!` macros, iterator pipelines and the composition layer of section 9. `compose` implies `xsd11`. |
 | Generated validation, in the program | `features = ["plan"]` (with `"xsd11"` for an XSD 1.1 schema) | The validation modules a build script wrote: `include_validator!` and the `plan` module (`Verdict`, `Scratch`, `ValidateError`); each module's `check`, `validate` and `with_schema_set`. No new dependency. Section 10. |
 | Generated validation, in the build script | `features = ["codegen"]` on the build dependency | `codegen::Configuration`: compiles a schema when the project is built and writes its module. Implies `xsd11` and `plan-build`, for the build dependency only (with Cargo's feature resolver 2, see the notes). |
-| The plan builder alone | `features = ["plan-build"]` | The generator's builder without the generator, with or without `xsd11`: support for this crate's tests, not a public API in this release. |
+| Generated validation, built at start-up | `features = ["plan-build"]` (with `"xsd11"` for an XSD 1.1 schema) | `plan::Plan`: the tables of a generated module, built in the running program from a compiled `SchemaSet` and run with `Plan::check`, for a program that reads its schema when it starts rather than when it is built. Brings the dependency `regex-automata`. [Generated Validation](GENERATED_VALIDATION.md#a-plan-built-at-start-up). |
 
 Notes:
 

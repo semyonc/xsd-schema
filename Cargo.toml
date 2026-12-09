@@ -66,9 +66,10 @@ unicode-normalization = { version = "0.1", optional = true }
 # so the code keeps the name `regexml`.
 regexml = { package = "regexml-fork", version = "0.4", optional = true }
 
-# Generation-time pattern DFAs for the validation plan (feature `plan-build`,
-# host side only). Already in the build through `regex`; the DFA builder
-# needs the `dfa-build` feature, which `regex` does not enable.
+# Pattern DFAs for the validation tables (feature `plan-build`): built by the
+# generator, or in the program that builds a `plan::Plan`. Already in the
+# build through `regex`; the DFA builder needs the `dfa-build` feature, which
+# `regex` does not enable.
 regex-automata = { version = "0.4", optional = true, default-features = false, features = ["std", "syntax", "unicode", "dfa-build"] }
 
 [build-dependencies]
@@ -90,9 +91,10 @@ async = ["dep:futures"]
 # interpreter of their tables, `include_validator!`, the `plan` module and the
 # modules' fallback to the dynamic validator (no new dependency).
 plan = []
-# Validation plan builder and emitter: plans from a SchemaSet, as data or as
-# Rust source (implies `plan`); with or without `xsd11`. Support for the
-# generator and this crate's tests, not a public API.
+# Validation tables built in a running program from a SchemaSet (`plan::Plan`),
+# for a program that reads its schema at start-up; also the generator's plan
+# builder and emitter. With or without `xsd11` (an XSD 1.1 set needs it).
+# Implies `plan`, and brings `regex-automata`.
 plan-build = ["plan", "dep:regex-automata"]
 # The generator of validation modules, for a build script
 # (`codegen::Configuration`). It reads a schema as the `xsd11` build does, so

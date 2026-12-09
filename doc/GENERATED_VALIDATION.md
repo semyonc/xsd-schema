@@ -45,6 +45,7 @@ The rest of this guide:
 - more of the build script: [two schemas and chosen
   roots](#two-schemas-and-chosen-roots), [XSD 1.1](#xsd-11), [the generator's
   report](#what-the-tables-cover-the-generators-report);
+- without a build script: [a plan built at start-up](#a-plan-built-at-start-up);
 - what can go wrong: [the build fails](#when-the-build-fails), [the schema does
   not compile at run time](#when-the-schema-does-not-compile-at-run-time);
 - reference: [coverage](#coverage), [the embedded schema
@@ -54,7 +55,11 @@ The rest of this guide:
 
 It is for a program whose schemas are known when it is built: a service that
 accepts one family of messages, a batch job over invoice files, a gateway that
-filters documents before they reach the rest of a system.
+filters documents before they reach the rest of a system. A program that reads
+its schema when it starts, rather than when it is built, can build the same
+tables then ([a plan built at start-up](#a-plan-built-at-start-up)): what this
+guide says of the tables, what they answer and what they cover, holds for it;
+the build script and the module's `validate` and `with_schema_set` do not.
 
 It is not for:
 
@@ -624,6 +629,118 @@ document that needs it takes the fallback. The XML namespace's schema
 document (`embedded://xml.xsd`) comes with this crate, for the `xml:lang`
 attribute the order schema imports.
 
+## A plan built at start-up
+
+A program that reads its schema when it starts, from files deployed beside it
+or named in its configuration, has no build script to compile it. It can build
+the same tables when it starts, from the `SchemaSet` it compiled, with
+`plan-build` on the dependency (and `xsd11` for an XSD 1.1 schema):
+
+```toml
+[dependencies]
+xsd-schema = { version = "0.4.1", features = ["plan-build"] }
+```
+
+`plan-build` brings the crate `regex-automata`, which builds the tables of the
+pattern facets.
+
+```rust
+# #[cfg(feature = "plan-build")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use xsd_schema::plan::{Plan, Scratch, Verdict};
+use xsd_schema::validation::{
+    drive_quick_xml_bytes, CollectingValidationSink, SchemaValidator, SchemaValidity,
+    ValidationFlags,
+};
+use xsd_schema::SchemaSetBuilder;
+
+// At start-up: the schema, then its tables.
+let schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        targetNamespace="urn:example:order" elementFormDefault="qualified">
+      <xs:element name="order">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="qty" type="xs:positiveInteger"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>"#;
+let set = SchemaSetBuilder::new()
+    .add_source(schema, "file:///etc/orders/order.xsd")?
+    .compile()?
+    .into_schema_set();
+let (plan, report) = Plan::build_for_roots(&set, &[("urn:example:order", "order")])?;
+for line in report.uncovered() {
+    eprintln!("left to the dynamic validator: {line}");
+}
+let validator = SchemaValidator::new(&set, ValidationFlags::default());
+
+// Each document: the tables, and the dynamic validator where they do not answer.
+let accept = |document: &[u8], scratch: &mut Scratch| -> bool {
+    if plan.check(document, scratch) == Verdict::Valid {
+        return true;
+    }
+    let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+    let mut runtime = validator.start_run(CollectingValidationSink {
+        errors: &mut errors,
+        warnings: &mut warnings,
+    });
+    let outcome = drive_quick_xml_bytes(document, &mut runtime, &set);
+    drop(runtime);
+    matches!(outcome, Ok(o) if o.root_validity == Some(SchemaValidity::Valid)) && errors.is_empty()
+};
+
+let mut scratch = Scratch::new();
+assert!(accept(b"<order xmlns='urn:example:order'><qty>2</qty></order>", &mut scratch));
+assert!(!accept(b"<order xmlns='urn:example:order'><qty>0</qty></order>", &mut scratch));
+# Ok(())
+# }
+# #[cfg(not(feature = "plan-build"))]
+# fn main() {}
+```
+
+`Plan::build(&set)` builds the tables of every global element;
+`Plan::build_for_roots` those of the roots given, as `root` does for a module:
+a document with another root answers `Unknown`. Both return a `PlanReport`
+beside the plan, the generator's report without its list of documents:
+`uncovered()` has a line for each type, declaration or check the tables leave
+to the dynamic validator, `patterns_built()` counts the distinct pattern steps
+with a table and `patterns_refused()` has a line for each one without (a step
+is the patterns of one restriction, counted once however many types share it). A `PlanError` says
+why no plan was built: no root given, a root that is no global element of the
+set (each one is named), or an XSD 1.1 set in a build without `xsd11`, which is
+refused, as a module for XSD 1.1 is in such a build, rather than given tables
+that answer `Unknown` for everything.
+
+`plan.check` answers as a module's `check` does ([the fast path by
+hand](#the-fast-path-by-hand)): `Valid` only for a document that the dynamic
+validator of this build accepts over the set the plan was built from, with
+`ValidationFlags::default()` (for XSD 1.1, also `PROCESS_ASSERTIONS`) and the
+default `ParseLimits`; `Unknown` for every other, which means "ask the dynamic
+validator". A plan has no `validate`: the program has the set, and runs the
+dynamic validator itself, as above, where its errors are.
+
+Three things to keep in mind:
+
+- **The same set.** The plan does not borrow the set it was built from (a plan
+  is `Send` and `Sync`; a `SchemaSet` is `Send` but not `Sync`), so nothing
+  stops a program from running the dynamic validator over another set: one
+  compiled from other documents, or the same set changed after the plan was
+  built. The plan's `Valid` would then be about a schema the program no longer
+  validates against. Build the plan right after compiling the set, and keep
+  the two together.
+- **Other flags and limits.** A program that validates with other flags
+  (`STRICT_MODE`, `ALLOW_XML_ATTRIBUTES`) does not take `check`'s `Valid` as
+  its verdict. `check` reads with the default `ParseLimits`, which bound
+  nothing: a program that bounds its input applies its limits itself, before
+  `check` or in its own run of the dynamic validator, as with a module ([what
+  `validate` decides](#what-validate-decides)).
+- **Threads.** One plan serves every thread: share it by reference or in an
+  `Arc`, with a `Scratch` per thread or task (one `Scratch` serves every plan
+  and every module). The dynamic validator needs a `SchemaSet` in each thread
+  that falls back: compile one per worker, from the same documents, as a
+  generated module does.
+
 ## When the build fails
 
 A schema that does not compile fails the build script with the schema error
@@ -790,7 +907,8 @@ hold.
 ## Where the examples are compiled
 
 - The `build.rs` blocks are compiled as doctests of this crate (with the
-  `codegen` feature).
+  `codegen` feature), and the plan built at start-up is run as one (with the
+  `plan-build` feature).
 - The Rust blocks marked in this file's source as compiled in the fixture are
   in `tests/codegen-fixture/tests/guide.rs` and `guide_v11.rs` of the
   repository, a crate with a real build script, whose tests run them; a test of
