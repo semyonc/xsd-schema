@@ -36,7 +36,7 @@ use crate::xpath::context::{DynamicContext, XPathContext};
 use crate::xpath::error::XPathError;
 use crate::xpath::functions::{
     atomize_sequence, atomize_to_double, atomize_to_single_opt, effective_boolean_value,
-    effective_boolean_value_10, string_of_single, XPathValue,
+    effective_boolean_value_10, string_of_single, FunctionHandle, FunctionId, XPathValue,
 };
 use crate::xpath::iterator::{
     DocumentOrderNodeIterator, VecNodeIterator, XmlItem, XmlNodeIterator,
@@ -1562,6 +1562,7 @@ fn eval_axis_step<N: DomNavigator>(
         return Ok(stepped.items);
     }
 
+    let shapes = PredicateShapes::of(arena, &step.predicates);
     let mut result = Vec::with_capacity(stepped.items.len());
     for (run, &start) in stepped.run_starts.iter().enumerate() {
         let end = stepped
@@ -1570,7 +1571,13 @@ fn eval_axis_step<N: DomNavigator>(
             .copied()
             .unwrap_or(stepped.items.len());
         let run_items = stepped.items[start..end].to_vec();
-        result.extend(eval_predicates(arena, &step.predicates, ctx, run_items)?);
+        result.extend(eval_predicates(
+            arena,
+            &step.predicates,
+            &shapes,
+            ctx,
+            run_items,
+        )?);
     }
     Ok(result)
 }
@@ -1891,7 +1898,8 @@ fn eval_filter_expr<N: DomNavigator>(
 
     // Apply predicates
     let items = base_value.into_vec();
-    let filtered = eval_predicates(arena, &filter_expr.predicates, ctx, items)?;
+    let shapes = PredicateShapes::of(arena, &filter_expr.predicates);
+    let filtered = eval_predicates(arena, &filter_expr.predicates, &shapes, ctx, items)?;
     Ok(XPathValue::from_sequence(filtered))
 }
 
@@ -1900,15 +1908,24 @@ fn eval_filter_expr<N: DomNavigator>(
 /// Each predicate is evaluated in order. For each predicate:
 /// - If the predicate evaluates to a number, select the item at that position
 /// - Otherwise, use effective boolean value to filter
+///
+/// A predicate whose [`Positional`] shape is in `shapes` (read from
+/// `predicates`) is not evaluated: the item at its position is taken.
 fn eval_predicates<N: DomNavigator>(
     arena: &AstArena,
     predicates: &[AstNodeId],
+    shapes: &PredicateShapes,
     ctx: &mut DynamicContext<'_, N>,
     mut items: Vec<XmlItem<N>>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
-    for &pred_id in predicates {
+    for (index, &pred_id) in predicates.iter().enumerate() {
         if items.is_empty() {
             break;
+        }
+
+        if let Some(shape) = shapes.get(index) {
+            shape.keep(&mut items);
+            continue;
         }
 
         let size = items.len();
@@ -1965,6 +1982,162 @@ fn eval_predicates<N: DomNavigator>(
     }
 
     Ok(items)
+}
+
+/// A predicate that selects by position alone, recognized in the tree so that
+/// the predicate is not evaluated once per item.
+///
+/// XPath 2.0 §3.2.2: a predicate whose value is a number keeps the item whose
+/// context position equals it. The shapes are the ones whose value is known
+/// without a focus, or is the focus itself: an integer literal (`[3]`),
+/// `fn:last()` (`[last()]`), and `fn:position()` compared with an integer
+/// literal by `=` or `eq`, either side (`[position() = 3]`, `[3 eq
+/// position()]`). None of them raises an error or a warning, and they give
+/// the same answer in XPath 1.0 mode, where the literal is an `xs:integer` too
+/// and the two focus functions return the same values as doubles. Anything
+/// else — `[1.0]`, `[1e0]`, `[-1]` (a unary minus), `[1 + 0]` — is evaluated
+/// for every item.
+///
+/// `fn:last()` and `fn:position()` are recognized by their built-in handles,
+/// as [`crate::xpath::deps`] reads them: they are answered here, with their F&O
+/// meaning, without a call to the context's function evaluator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Positional {
+    /// The item at this 1-based position, if the sequence has one. `0`
+    /// selects nothing, and so does an all-digit literal too large for
+    /// `usize`, which is read as `0`: no position equals it.
+    At(usize),
+    /// The last item.
+    Last,
+}
+
+/// How many wrappers [`Positional::of`] looks through around one operand: a
+/// parenthesized literal, `[(1)]`, is an `Expr` in a `PathExpr` in an `Expr`
+/// in a `PathExpr`.
+const POSITIONAL_WRAPPERS: usize = 4;
+
+impl Positional {
+    /// The shape of the predicate `pred`, or `None` for the general path.
+    fn of(arena: &AstArena, pred: AstNodeId) -> Option<Self> {
+        let operand = |id| arena.get(unwrap_operand(arena, id));
+        let at = |literal: &AstNode| match literal {
+            AstNode::Value(ValueNode::Integer(text)) => position_literal(text).map(Positional::At),
+            _ => None,
+        };
+        match operand(pred) {
+            node @ AstNode::Value(_) => at(node),
+            node if is_focus_call(node, FunctionId::Last) => Some(Positional::Last),
+            AstNode::BinaryOp(op)
+                if matches!(op.kind, BinaryOpKind::GeneralEq | BinaryOpKind::ValueEq) =>
+            {
+                let (left, right) = (operand(op.left), operand(op.right));
+                if is_focus_call(left, FunctionId::Position) {
+                    at(right)
+                } else if is_focus_call(right, FunctionId::Position) {
+                    at(left)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Keep the one item of a non-empty `items` this shape selects, or none.
+    fn keep<T>(self, items: &mut Vec<T>) {
+        let index = match self {
+            Positional::At(n) => n.checked_sub(1).filter(|&i| i < items.len()),
+            Positional::Last => items.len().checked_sub(1),
+        };
+        match index {
+            Some(i) => {
+                items.swap(0, i);
+                items.truncate(1);
+            }
+            None => items.clear(),
+        }
+    }
+}
+
+/// The value of an integer literal as a position: its text read as `usize`
+/// when it is all ASCII digits (`0` when it overflows), else `None`. The
+/// parser gives only such text; a tree built through [`AstArena::add`] may
+/// hold any other, which takes the general path.
+fn position_literal(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.parse::<usize>().unwrap_or(0))
+}
+
+/// Whether `node` is a call of `fn:last()` or `fn:position()` (`which`) bound
+/// to the built-in function.
+fn is_focus_call(node: &AstNode, which: FunctionId) -> bool {
+    matches!(
+        node,
+        AstNode::FunctionCall(call)
+            if call.args.is_empty()
+                && call.function_handle == Some(FunctionHandle::from(which))
+    )
+}
+
+/// Look through the wrappers that evaluate to their one operand: an `Expr` of
+/// one item, and a relative `PathExpr` whose one step is a literal, a function
+/// call or an `Expr` (a primary, which [`eval_path_expr`] evaluates once with
+/// the outer focus). At most [`POSITIONAL_WRAPPERS`] of them.
+fn unwrap_operand(arena: &AstArena, mut id: AstNodeId) -> AstNodeId {
+    for _ in 0..POSITIONAL_WRAPPERS {
+        id = match arena.get(id) {
+            AstNode::Expr(expr) if expr.items.len() == 1 => expr.items[0],
+            AstNode::PathExpr(path)
+                if !path.is_absolute
+                    && path.steps.len() == 1
+                    && matches!(
+                        arena.get(path.steps[0]),
+                        AstNode::Value(_) | AstNode::FunctionCall(_) | AstNode::Expr(_)
+                    ) =>
+            {
+                path.steps[0]
+            }
+            _ => return id,
+        };
+    }
+    id
+}
+
+/// The [`Positional`] shapes of the predicates of one step or filter
+/// expression, read once for an evaluation of it, not once per context node.
+struct PredicateShapes {
+    /// The shapes of the first predicates.
+    first: [Option<Positional>; PredicateShapes::INLINE],
+    /// The shapes of the predicates after them; empty for most expressions.
+    rest: Vec<Option<Positional>>,
+}
+
+impl PredicateShapes {
+    /// How many shapes are kept without an allocation.
+    const INLINE: usize = 4;
+
+    fn of(arena: &AstArena, predicates: &[AstNodeId]) -> Self {
+        let mut first = [None; Self::INLINE];
+        for (shape, &pred) in first.iter_mut().zip(predicates) {
+            *shape = Positional::of(arena, pred);
+        }
+        let rest = predicates
+            .iter()
+            .skip(Self::INLINE)
+            .map(|&pred| Positional::of(arena, pred))
+            .collect();
+        PredicateShapes { first, rest }
+    }
+
+    /// The shape of predicate `index`, if it has one.
+    fn get(&self, index: usize) -> Option<Positional> {
+        match self.first.get(index) {
+            Some(shape) => *shape,
+            None => self.rest.get(index - Self::INLINE).copied().flatten(),
+        }
+    }
 }
 
 use std::ops::ControlFlow;

@@ -199,6 +199,11 @@ pub trait FunctionCatalog: std::fmt::Debug {
 /// Trait for eval-time function dispatch.
 ///
 /// Implementors execute functions identified by `FunctionHandle`.
+///
+/// The engine may answer the two focus functions `fn:position()` and
+/// `fn:last()` itself, without calling [`eval`](Self::eval), in a predicate
+/// that selects by position (`[last()]`, `[position() = 2]`): bound to their
+/// built-in handles, they keep their F&O meaning.
 pub trait FunctionEvaluator<N: DomNavigator> {
     /// Evaluate a function with the given arguments.
     ///

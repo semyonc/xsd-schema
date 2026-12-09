@@ -6885,3 +6885,293 @@ mod node_value_read_tests {
         }
     }
 }
+
+/// Predicates that select by position alone (`[3]`, `[last()]`,
+/// `[position() = 3]`) take the item at that position without evaluating the
+/// predicate per item; every result here is the one evaluating it gives.
+mod positional_predicate_tests {
+    use std::cell::Cell;
+
+    use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::table::NameTable;
+    use crate::navigator::DomNavigator;
+    use crate::types::sequence::SequenceType;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::context::DynamicContext;
+    use crate::xpath::error::XPathError;
+    use crate::xpath::functions::{
+        BuiltinEvaluator, DynamicFunctionSignature, FunctionEvaluator, FunctionHandle, FunctionId,
+        FunctionSet, XPath10Catalog, XPath10Evaluator, XPathValue, FN_NAMESPACE,
+    };
+    use crate::xpath::iterator::XmlItem;
+    use crate::xpath::{XPathContext, XPathMode};
+
+    const DOC: &str = concat!(
+        r#"<r><s><e a="1">1</e><e>2</e><e a="3">3</e></s>"#,
+        r#"<s><e>4</e><e a="5">5</e></s><t/></r>"#,
+    );
+
+    /// `(expression, result)`: the items' string values joined by a space.
+    const XPATH20: &[(&str, &str)] = &[
+        // Each shape on a range.
+        ("(1 to 5)[1]", "1"),
+        ("(1 to 5)[3]", "3"),
+        ("(1 to 5)[5]", "5"),
+        ("(1 to 5)[last()]", "5"),
+        ("(1 to 5)[position() = 2]", "2"),
+        ("(1 to 5)[2 = position()]", "2"),
+        ("(1 to 5)[position() eq 4]", "4"),
+        ("(1 to 5)[4 eq position()]", "4"),
+        ("(1 to 5)[(2)]", "2"),
+        ("(1 to 5)[((2))]", "2"),
+        ("(1 to 5)[01]", "1"),
+        ("(1 to 5)[position() = (3)]", "3"),
+        ("(7)[1]", "7"),
+        ("(7)[last()]", "7"),
+        ("(7)[2]", ""),
+        // A literal that is not a position in the sequence.
+        ("(1 to 5)[0]", ""),
+        ("(1 to 5)[6]", ""),
+        ("(1 to 5)[9999]", ""),
+        ("(1 to 5)[99999999999999999999999999]", ""),
+        ("(1 to 5)[position() = 0]", ""),
+        ("(1 to 5)[position() = 99999999999999999999999999]", ""),
+        // Not an integer literal: evaluated per item, as before.
+        ("(1 to 5)[1.0]", "1"),
+        ("(1 to 5)[2.0]", "2"),
+        ("(1 to 5)[1.5]", ""),
+        ("(1 to 5)[2e0]", "2"),
+        ("(1 to 5)[-1]", ""),
+        ("(1 to 5)[+2]", "2"),
+        ("(1 to 5)[1 + 1]", "2"),
+        ("(1 to 5)[last() - 1]", "4"),
+        ("(1 to 5)[position() = 2.0]", "2"),
+        ("(1 to 5)[position() != 2]", "1 3 4 5"),
+        ("(1 to 5)[position() le 2]", "1 2"),
+        ("(1 to 5)[position() = (1, 3)]", "1 3"),
+        ("(1 to 5)[position() = last()]", "5"),
+        ("(1 to 5)[. = 2]", "2"),
+        // Atomic and node filters.
+        ("('a', 'b', 'c')[2]", "b"),
+        ("('a', 'b', 'c')[last()]", "c"),
+        ("(/r/s/e)[1]", "1"),
+        ("(/r/s/e)[4]", "4"),
+        ("(/r/s/e)[last()]", "5"),
+        ("(/r/s/e)[position() = 3]", "3"),
+        ("(//e)[6]", ""),
+        ("(/r/t/e)[1]", ""),
+        ("(/r/t/e)[last()]", ""),
+        // A second predicate counts in what the first one kept.
+        ("(1 to 5)[. > 2][1]", "3"),
+        ("(1 to 5)[1][. > 2]", ""),
+        ("(1 to 5)[2][1]", "2"),
+        ("(1 to 5)[1][2]", ""),
+        ("(1 to 5)[last()][1]", "5"),
+        ("(1 to 5)[last()][last()]", "5"),
+        ("(1 to 10)[. mod 2 = 0][last()]", "10"),
+        ("(1 to 10)[. mod 2 = 0][position() = 2]", "4"),
+        ("(1 to 10)[position() > 3][2]", "5"),
+        ("(/r/s/e)[@a][2]", "3"),
+        ("(/r/s/e)[2][@a]", ""),
+        // More predicates than are kept without an allocation.
+        ("(1 to 10)[. > 1][. > 2][. > 3][. > 4][1]", "5"),
+        ("(1 to 10)[. > 1][. > 2][. > 3][. > 4][last()]", "10"),
+        ("(1 to 10)[1][1][1][1][1][1]", "1"),
+        ("(1 to 10)[last()][1][1][1][1][last()]", "10"),
+        ("(1 to 10)[. > 1][. > 2][. > 3][. > 4][. > 5][2]", "7"),
+        // A child step, each context node its own sequence.
+        ("/r/s/e[1]", "1 4"),
+        ("/r/s/e[last()]", "3 5"),
+        ("/r/s/e[3]", "3"),
+        ("/r/s/e[position() = 2]", "2 5"),
+        ("/r/s/e[0]", ""),
+        ("/r/s/e[1.0]", "1 4"),
+        ("/r/s/e[1.5]", ""),
+        ("/r/s/e[1e0]", "1 4"),
+        ("/r/s/e[-1]", ""),
+        ("/r/s/e[1][@a]", "1"),
+        ("/r/s/e[@a][1]", "1 5"),
+        ("/r/s/e[@a][last()]", "3 5"),
+        ("/r/s/e[last()][1]", "3 5"),
+    ];
+
+    /// The same shapes in XPath 1.0 mode, with the 1.0 function library: the
+    /// literals are integers, the two focus functions doubles.
+    const XPATH10: &[(&str, &str)] = &[
+        ("/r/s/e[1]", "1 4"),
+        ("/r/s/e[last()]", "3 5"),
+        ("/r/s/e[position() = 2]", "2 5"),
+        ("/r/s/e[2 = position()]", "2 5"),
+        ("/r/s/e[(2)]", "2 5"),
+        ("/r/s/e[0]", ""),
+        ("/r/s/e[9999]", ""),
+        ("/r/s/e[1.0]", "1 4"),
+        ("/r/s/e[1.5]", ""),
+        ("/r/s/e[-1]", ""),
+        ("/r/s/e[1][@a]", "1"),
+        ("/r/s/e[@a][1]", "1 5"),
+        ("(/r/s/e)[4]", "4"),
+        ("(/r/s/e)[last()]", "5"),
+        ("(/r/s/e)[position() = 3]", "3"),
+        ("(/r/s/e)[@a][last()]", "5"),
+        ("/r/t/e[1e0]", ""),
+    ];
+
+    /// The string values of the items of `value`, joined by a space.
+    fn render<N: DomNavigator>(value: XPathValue<N>) -> String {
+        let strings: Vec<String> = value
+            .into_vec()
+            .iter()
+            .map(|item| match item {
+                XmlItem::Node(node) => node.value(),
+                XmlItem::Atomic(atomic) => atomic.to_string_value(),
+            })
+            .collect();
+        strings.join(" ")
+    }
+
+    fn evaluate(expr: &str, xpath10: bool) -> Result<String, XPathError> {
+        evaluate_with(expr, xpath10, None)
+    }
+
+    /// Evaluate `expr` over [`DOC`], with `counter` as the function
+    /// evaluator when given.
+    fn evaluate_with(
+        expr: &str,
+        xpath10: bool,
+        counter: Option<&FocusCalls>,
+    ) -> Result<String, XPathError> {
+        let names = NameTable::new();
+        let arena = bumpalo::Bump::new();
+        let doc =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(DOC.as_bytes())
+                .expect("parse xml");
+        let catalog = XPath10Catalog;
+        let ctx = if xpath10 {
+            XPathContext::new(&names)
+                .with_mode(XPathMode::XPath10)
+                .with_function_catalog(&catalog)
+        } else {
+            XPathContext::new(&names)
+        };
+        let compiled = XPathExpr::compile(expr, &ctx)?;
+        let value = compiled.evaluator(&ctx).run_with_node_and_setup(
+            Some(BufferDocNavigator::new(&doc, doc.root())),
+            |e| {
+                if xpath10 {
+                    e.context().set_function_evaluator(Some(&XPath10Evaluator));
+                }
+                if let Some(counter) = counter {
+                    e.context().set_function_evaluator(Some(counter));
+                }
+            },
+        )?;
+        Ok(render(value))
+    }
+
+    #[test]
+    fn positional_predicates_select_as_evaluating_them_does() {
+        for &(expr, want) in XPATH20 {
+            let got = evaluate(expr, false).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got, want, "{expr}");
+        }
+        for &(expr, want) in XPATH10 {
+            let got = evaluate(expr, true).unwrap_or_else(|e| panic!("1.0 {expr}: {e}"));
+            assert_eq!(got, want, "1.0 {expr}");
+        }
+    }
+
+    /// The errors of predicates that look positional but are not: they are
+    /// still raised, by the same evaluation.
+    #[test]
+    fn predicates_that_are_not_positional_keep_their_errors() {
+        let code = |expr: &str, xpath10: bool| match evaluate(expr, xpath10) {
+            Ok(value) => panic!("{expr}: {value:?}, not an error"),
+            Err(e) => e.error_code(),
+        };
+        // A string compared with an integer.
+        assert_eq!(code("(1 to 5)[position() = '1']", false), Some("XPTY0004"));
+        assert_eq!(code("(1 to 5)['1' eq position()]", false), Some("XPTY0004"));
+        // XPath 1.0 has no double literal: XPST0003 once the predicate is
+        // evaluated, which it is only for a non-empty sequence.
+        assert_eq!(code("/r/s/e[1e0]", true), Some("XPST0003"));
+        assert_eq!(evaluate("/r/t/e[1e0]", true).unwrap(), "");
+    }
+
+    /// Counts the calls of `fn:position()` and `fn:last()` and evaluates
+    /// every function as the built-in evaluator does.
+    #[derive(Default)]
+    struct FocusCalls {
+        calls: Cell<usize>,
+    }
+
+    impl<N: DomNavigator> FunctionEvaluator<N> for FocusCalls {
+        fn eval(
+            &self,
+            handle: FunctionHandle,
+            ctx: &mut DynamicContext<'_, N>,
+            args: Vec<XPathValue<N>>,
+        ) -> Result<XPathValue<N>, XPathError> {
+            if handle == FunctionHandle::from(FunctionId::Position)
+                || handle == FunctionHandle::from(FunctionId::Last)
+            {
+                self.calls.set(self.calls.get() + 1);
+            }
+            BuiltinEvaluator.eval(handle, ctx, args)
+        }
+    }
+
+    /// The two focus functions in a positional predicate are answered without
+    /// a call to the function evaluator; in any other predicate it is called
+    /// once per item, as before.
+    #[test]
+    fn focus_functions_of_a_positional_predicate_are_not_called() {
+        for (expr, want, calls) in [
+            ("(1 to 5)[last()]", "5", 0),
+            ("(1 to 5)[position() = 2]", "2", 0),
+            ("(1 to 5)[3 eq position()]", "3", 0),
+            ("/r/s/e[last()]", "3 5", 0),
+            ("(1 to 5)[last() + 0]", "5", 5),
+            ("(1 to 5)[position() = 2 + 0]", "2", 5),
+            ("/r/s/e[last() + 0]", "3 5", 5),
+        ] {
+            let counter = FocusCalls::default();
+            let got = evaluate_with(expr, false, Some(&counter))
+                .unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got, want, "{expr}");
+            assert_eq!(counter.calls.get(), calls, "calls in {expr}");
+        }
+    }
+
+    /// A catalog that binds `fn:last()` to a function of its own gives the
+    /// call a handle that is not the built-in one: the predicate is evaluated
+    /// per item, with that function.
+    #[test]
+    fn a_last_bound_to_another_function_is_evaluated() {
+        let names = NameTable::new();
+        let arena = bumpalo::Bump::new();
+        let doc =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(DOC.as_bytes())
+                .expect("parse xml");
+        let mut functions: FunctionSet<BufferDocNavigator<'_>> = FunctionSet::with_builtins();
+        functions.register(
+            DynamicFunctionSignature::new(FN_NAMESPACE, "last", vec![], SequenceType::integer()),
+            |_ctx, _args| Ok(XPathValue::integer(num_bigint::BigInt::from(2))),
+        );
+        let ctx = XPathContext::new(&names).with_function_catalog(&functions);
+        for (expr, want) in [("(1 to 5)[last()]", "2"), ("/r/s/e[last()]", "2 5")] {
+            let compiled = XPathExpr::compile(expr, &ctx).unwrap();
+            let value = compiled
+                .evaluator(&ctx)
+                .run_with_node_and_setup(Some(BufferDocNavigator::new(&doc, doc.root())), |e| {
+                    e.context().set_function_evaluator(Some(&functions));
+                })
+                .unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(render(value), want, "{expr}");
+        }
+    }
+}
