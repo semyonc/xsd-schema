@@ -285,6 +285,59 @@ impl<'a> BufferDocNavigator<'a> {
         self.ns_list.clear();
     }
 
+    /// The previous sibling of the current node — a child of `parent_ref`
+    /// that is not its first content child — found from the document layout,
+    /// in as many steps as the deepest node at the end of that sibling's
+    /// subtree is deep in it.
+    ///
+    /// The flat node layout is document order (the builder allocates every
+    /// node as it is reached, an element's attribute pairs directly after the
+    /// element and before its content), so the node just before the current
+    /// one is the previous sibling, one of its attribute pairs, or the last
+    /// node inside it; its parent links lead up to the previous sibling.
+    ///
+    /// The node reached is taken only when it is not an attribute and its
+    /// `next_sibling` is the current node: exactly the link
+    /// [`prev_sibling_by_chain`](Self::prev_sibling_by_chain) looks for, so
+    /// the answer is that walk's whenever this one gives one. `None` — no
+    /// such node, as for a cursor that sits on an attribute node without its
+    /// virtual parent — leaves the question to that walk.
+    fn prev_sibling_by_layout(&self, parent_ref: u32) -> Option<u32> {
+        let mut cursor = self.current.checked_sub(1)?;
+        loop {
+            let node = self.doc.nodes.get(cursor);
+            if node.parent == parent_ref {
+                let linked =
+                    node.node_type() != NodeType::Attribute && node.next_sibling == self.current;
+                return linked.then_some(cursor);
+            }
+            // A parent comes before its children in the layout; a link that
+            // does not lead up (or `NULL`) ends the walk.
+            if node.parent >= cursor {
+                return None;
+            }
+            cursor = node.parent;
+        }
+    }
+
+    /// The previous sibling of the current node by the sibling chain: the
+    /// child of its parent, from `first` (the parent's first content child)
+    /// on, whose `next_sibling` is the current node. Costs the current node's
+    /// position among its siblings.
+    fn prev_sibling_by_chain(&self, first: u32) -> Option<u32> {
+        let mut child = first;
+        loop {
+            let next = self.doc.nodes.get(child).next_sibling;
+            if next == self.current {
+                return Some(child);
+            }
+            if next == NULL {
+                return None;
+            }
+            child = next;
+        }
+    }
+
     /// Restore cursor state from saved values (for position-unchanged-on-false).
     fn restore_cursor(
         &mut self,
@@ -889,17 +942,16 @@ impl<'a> DomNavigator for BufferDocNavigator<'a> {
         if first == self.current {
             return false;
         }
-        let mut child = first;
-        loop {
-            let next = self.doc.nodes.get(child).next_sibling;
-            if next == self.current {
-                self.current = child;
-                return true;
+        let previous = match self.prev_sibling_by_layout(parent_ref) {
+            Some(previous) => Some(previous),
+            None => self.prev_sibling_by_chain(first),
+        };
+        match previous {
+            Some(previous) => {
+                self.current = previous;
+                true
             }
-            if next == NULL {
-                return false;
-            }
-            child = next;
+            None => false,
         }
     }
 
@@ -1796,6 +1848,300 @@ mod tests {
         assert!(nav.move_to_prev_sibling());
         assert_eq!(nav.local_name(), "a");
         assert!(!nav.move_to_prev_sibling());
+    }
+
+    /// Sibling lists of every shape the previous-sibling step meets: mixed
+    /// content (text, comments, processing instructions, CDATA, white space),
+    /// previous siblings with attributes and deep content, attributes on the
+    /// parent, namespace declarations, nodes around the document element, a
+    /// deep last sibling.
+    const PREV_SIBLING_DOCS: &[&str] = &[
+        "<r/>",
+        "<r><a/><b/><c/></r>",
+        "<r>t1<a/>t2<!--c--><?p d?><![CDATA[x]]>  <b>in</b> \n</r>",
+        "<r k='1' l='2'><a x='1' y='2'><b><c><d z='3'/></c></b></a><e/>\
+         <f w='1'><g>t</g>u</f><h a='1'/>v</r>",
+        "<r xmlns='urn:d' xmlns:p='urn:p'><p:a xmlns:q='urn:q' q:k='v'><q:b/></p:a>\
+         <b xmlns=''/><p:c/></r>",
+        "<!--before--><?pi one?><r><a/></r><!--after--><?pi two?>",
+        "<r><a><b><c><d><e/></d></c></b></a><x/><a><b><c><d><e>t</e></d></c></b></a>\
+         <y k='v'/></r>",
+    ];
+
+    /// `move_to_prev_sibling` as 0.4.0 computed it, for a cursor on `current`
+    /// with no virtual parent and no tree top: the child of the parent, from
+    /// its first content child on, whose `next_sibling` is `current`.
+    fn prev_sibling_by_the_sibling_chain(doc: &BufferDocument<'_>, current: u32) -> Option<u32> {
+        let parent = doc.nodes.get(current).parent;
+        if parent == NULL {
+            return None;
+        }
+        let first = doc.first_content_child_of(parent)?;
+        if first == current {
+            return None;
+        }
+        let mut child = first;
+        loop {
+            let next = doc.nodes.get(child).next_sibling;
+            if next == current {
+                return Some(child);
+            }
+            if next == NULL {
+                return None;
+            }
+            child = next;
+        }
+    }
+
+    /// The previous sibling `move_to_prev_sibling` gives for a cursor on every
+    /// node of `doc` — elements, text, comments, processing instructions,
+    /// attribute nodes and their value nodes, the end sentinel — against the
+    /// sibling chain.
+    fn assert_prev_sibling_is_the_chain_one(doc: &BufferDocument<'_>, what: &str) {
+        for current in 0..doc.nodes.len() {
+            let want = prev_sibling_by_the_sibling_chain(doc, current);
+            let mut nav = BufferDocNavigator::new(doc, current);
+            let got = nav.move_to_prev_sibling().then(|| nav.current_ref());
+            assert_eq!(got, want, "{what}: node {current}");
+            if got.is_none() {
+                assert_eq!(nav.current_ref(), current, "{what}: node {current} moved");
+            }
+        }
+    }
+
+    /// The schema of the typed document below: default attributes, a
+    /// default element value, mixed content.
+    const PREV_SIBLING_SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r">
+          <xs:complexType mixed="true">
+            <xs:sequence>
+              <xs:element name="a" minOccurs="0" maxOccurs="unbounded">
+                <xs:complexType>
+                  <xs:sequence>
+                    <xs:element name="b" minOccurs="0" type="xs:string" default="dflt"/>
+                  </xs:sequence>
+                  <xs:attribute name="d" type="xs:string" default="x"/>
+                </xs:complexType>
+              </xs:element>
+            </xs:sequence>
+            <xs:attribute name="k" type="xs:int" default="1"/>
+          </xs:complexType>
+        </xs:element>
+      </xs:schema>"#;
+
+    /// Documents from every path that builds one: text, a typed build (which
+    /// adds default attributes and values), a copy of each text document, and
+    /// a fragment buffer of several top-level trees built through the
+    /// builder's own calls.
+    fn prev_sibling_documents<'a>(
+        arena: &'a Bump,
+        names: &'a NameTable,
+        schema_set: &'a SchemaSet,
+    ) -> Vec<(String, BufferDocument<'a>)> {
+        use crate::document::{BufferDocumentBuilder, BufferDocumentOptions, CopyOptions};
+
+        let mut docs = Vec::new();
+        for xml in PREV_SIBLING_DOCS {
+            let parsed = build_doc(xml, arena, names);
+            let mut builder =
+                BufferDocumentBuilder::new(arena, names, None, BufferDocumentOptions::default())
+                    .unwrap();
+            builder
+                .copy_subtree(&parsed.create_navigator(), CopyOptions::default())
+                .unwrap();
+            docs.push((format!("copy of {xml}"), builder.finalize().unwrap()));
+            docs.push((xml.to_string(), parsed));
+        }
+
+        let typed = crate::document::build_typed_document(
+            "<r>t<a><b/></a>u<a/><!--c--><a d='y'><b>v</b></a></r>".as_bytes(),
+            arena,
+            schema_set,
+            BufferDocumentOptions::default(),
+        )
+        .unwrap();
+        docs.push(("typed".to_string(), typed));
+
+        let mut builder =
+            BufferDocumentBuilder::new(arena, names, None, BufferDocumentOptions::fragment())
+                .unwrap();
+        builder.start_element("a", "", "", &[]).unwrap();
+        builder.attribute("k", "", "", "v").unwrap();
+        builder.end_of_attributes();
+        builder.start_element("x", "", "", &[]).unwrap();
+        builder.end_of_attributes();
+        builder.text("deep");
+        builder.end_element().unwrap();
+        builder.end_element().unwrap();
+        builder.comment("c").unwrap();
+        builder.text("t");
+        builder.processing_instruction("p", "d").unwrap();
+        builder.start_element("b", "", "", &[]).unwrap();
+        builder.attribute("k", "", "", "w").unwrap();
+        builder.end_of_attributes();
+        builder.end_element().unwrap();
+        docs.push((
+            "fragment of four trees".to_string(),
+            builder.finalize().unwrap(),
+        ));
+        docs
+    }
+
+    fn prev_sibling_schema_set() -> SchemaSet {
+        let mut schema_set = SchemaSet::new();
+        crate::pipeline::load_and_process_schema(
+            PREV_SIBLING_SCHEMA.as_bytes(),
+            "prev-sibling.xsd",
+            &mut schema_set,
+            None,
+        )
+        .unwrap();
+        schema_set
+    }
+
+    #[test]
+    fn prev_sibling_is_the_sibling_chain_one_on_every_node() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let schema_set = prev_sibling_schema_set();
+        let docs = prev_sibling_documents(&arena, &names, &schema_set);
+        let typed = &docs.iter().find(|(what, _)| what == "typed").unwrap().1;
+        // The typed build really added the defaults, or it proves nothing.
+        assert_eq!(
+            crate::document::serialize::to_string(&typed.create_navigator(), &Default::default())
+                .unwrap(),
+            "<r k=\"1\">t<a d=\"x\"><b>dflt</b></a>u<a d=\"x\"/><!--c--><a d=\"y\"><b>v</b></a></r>"
+        );
+        for (what, doc) in &docs {
+            assert_prev_sibling_is_the_chain_one(doc, what);
+        }
+    }
+
+    /// Cursors whose previous-sibling step ends before any walk: an attribute
+    /// and a namespace node (virtual parent), a fragment's top node, an
+    /// orphan's top; and the walk back over a fragment's top-level trees.
+    #[test]
+    fn prev_sibling_of_attribute_namespace_and_top_nodes() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let doc = doc_ref(
+            &arena,
+            build_doc(
+                "<r xmlns:p='urn:p'><a k='1' l='2'/><b p:m='3'/></r>",
+                &arena,
+                &names,
+            ),
+        );
+        let mut nav = doc.create_navigator();
+        assert!(nav.move_to_first_child()); // r
+        assert!(nav.move_to_first_child()); // a
+        assert!(nav.move_to_next_sibling()); // b
+        let b = nav.current_ref();
+        let mut attr = nav.clone();
+        assert!(attr.move_to_first_attribute());
+        assert!(!attr.move_to_prev_sibling(), "an attribute has no sibling");
+        assert_eq!(attr.local_name(), "m");
+        let mut ns = nav.clone();
+        assert!(ns.move_to_first_namespace(NamespaceAxisScope::All));
+        assert!(
+            !ns.move_to_prev_sibling(),
+            "a namespace node has no sibling"
+        );
+
+        let mut orphan = BufferDocNavigator::new_orphan(doc, b);
+        assert!(!orphan.move_to_prev_sibling(), "an orphan has no sibling");
+
+        let schema_set = prev_sibling_schema_set();
+        let docs = prev_sibling_documents(&arena, &names, &schema_set);
+        let fragment = &docs.last().unwrap().1;
+        let mut nav = fragment.create_navigator();
+        assert!(nav.move_to_first_child());
+        let mut names_forward = vec![nav.local_name().to_string()];
+        while nav.move_to_next_sibling() {
+            names_forward.push(nav.local_name().to_string());
+        }
+        assert_eq!(names_forward, ["a", "", "", "p", "b"]);
+        let mut back = 0;
+        while nav.move_to_prev_sibling() {
+            back += 1;
+        }
+        assert_eq!(back, 4);
+        assert_eq!(nav.local_name(), "a");
+    }
+
+    /// The step back from a node reaches its previous sibling through the
+    /// layout — never through the sibling chain — for every document of every
+    /// building path: what the layout argument of `move_to_prev_sibling`
+    /// rests on.
+    #[test]
+    fn prev_sibling_is_found_from_the_layout_on_every_building_path() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let schema_set = prev_sibling_schema_set();
+        let mut found = 0;
+        for (what, doc) in &prev_sibling_documents(&arena, &names, &schema_set) {
+            for current in 0..doc.nodes.len() {
+                let Some(want) = prev_sibling_by_the_sibling_chain(doc, current) else {
+                    continue;
+                };
+                let parent = doc.nodes.get(current).parent;
+                let nav = BufferDocNavigator::new(doc, current);
+                assert_eq!(
+                    nav.prev_sibling_by_layout(parent),
+                    Some(want),
+                    "{what}: node {current}"
+                );
+                found += 1;
+            }
+        }
+        assert!(found >= 50, "{found} steps back");
+    }
+
+    /// 200,000 siblings, each element with an attribute and content: walked
+    /// back from the last one to the first, by the navigator and by
+    /// `preceding-sibling::`. The sibling chain takes minutes over this in a
+    /// debug build.
+    #[test]
+    fn prev_sibling_over_200000_siblings() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut xml = String::from("<r>");
+        for _ in 0..100_000 {
+            xml.push_str("<e k='v'><d><d/></d></e>t");
+        }
+        xml.push_str("</r>");
+        let doc = build_doc(&xml, &arena, &names);
+        let mut nav = doc.create_navigator();
+        assert!(nav.move_to_first_child()); // r
+        assert!(nav.move_to_first_child()); // the first e
+        let first = nav.current_ref();
+        while nav.move_to_next_sibling() {}
+        let mut back = 0;
+        while nav.move_to_prev_sibling() {
+            back += 1;
+        }
+        assert_eq!(back, 199_999);
+        assert_eq!(nav.current_ref(), first);
+
+        let ctx = XPathContext::new(&names);
+        let value = XPathExpr::compile(
+            "count(/r/node()[last()]/preceding-sibling::node()), \
+             count(/r/e[last()]/preceding-sibling::e)",
+            &ctx,
+        )
+        .unwrap()
+        .evaluator(&ctx)
+        .run_with_node(doc.create_navigator())
+        .unwrap();
+        let counts: Vec<String> = value
+            .into_vec()
+            .iter()
+            .map(|item| match item {
+                crate::xpath::iterator::XmlItem::Atomic(v) => v.to_string_value(),
+                crate::xpath::iterator::XmlItem::Node(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(counts, ["199999", "99999"]);
     }
 
     // ── 7. move_to_following ─────────────────────────────────────────
