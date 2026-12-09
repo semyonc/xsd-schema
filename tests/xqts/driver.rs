@@ -4,6 +4,11 @@
 //!
 //! Usage:
 //!   cargo test --test xqts_xpath -- -s /path/to/XQTS_1_0_2 --all -v
+//!
+//! With `--session`, every expression is also evaluated twice through an
+//! `XPathSession` (one per source document, kept for the whole run), and each
+//! of those results is judged as the result of the evaluation in a context of
+//! its own is; a test whose outcome differs is listed and fails the run.
 
 #[path = "catalog.rs"]
 mod catalog;
@@ -22,9 +27,10 @@ use std::time::{Duration, Instant};
 use catalog::{CatalogConfig, Scenario, XqtsTestCase};
 use xsd_schema::namespace::context::NamespaceContextSnapshot;
 use xsd_schema::namespace::table::NameTable;
-use xsd_schema::xpath::api::{XPathEvaluator, XPathExpr};
+use xsd_schema::xpath::api::{TypedEvaluator, XPathEvaluator, XPathExpr, XPathSession};
 use xsd_schema::xpath::context::XPathContext;
 use xsd_schema::xpath::functions::XPathValue;
+use xsd_schema::xpath::XPathError;
 use xsd_schema::RoXmlNavigator;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +62,7 @@ fn print_usage() {
     println!("  -f, --failed        Output only failed tests");
     println!("  -l, --list          List test groups and exit");
     println!("  --trace             Enable fn:trace() output to stderr");
+    println!("  --session           Also evaluate each expression twice through a session");
     println!("  -h, --help          Show this help message");
 }
 
@@ -106,6 +113,7 @@ fn execute_test(
     names: &NameTable,
     verbose: bool,
     trace_enabled: bool,
+    session_run: Option<&mut SessionRun>,
 ) -> TestResult {
     let start = Instant::now();
 
@@ -257,46 +265,77 @@ fn execute_test(
     // Evaluate
     let evaluator: XPathEvaluator = compiled.evaluator(&ctx);
 
+    let nav_for = |source_id: &str| {
+        source_doc_index
+            .get(source_id)
+            .map(|&idx| RoXmlNavigator::with_base_uri(&parsed_docs[idx], &doc_paths[idx]))
+    };
     let eval_result = evaluator.run_with_node_and_setup(context_nav, |typed_eval| {
-        // Bind input-file variables as node values
-        for input in &tc.input_files {
-            if input.variable.is_empty() {
-                continue;
-            }
-            if let Some(&idx) = source_doc_index.get(input.source_id.as_str()) {
-                let nav = RoXmlNavigator::with_base_uri(&parsed_docs[idx], &doc_paths[idx]);
-                let val = XPathValue::from_node(nav);
-                if let Err(e) = typed_eval.set_variable_by_name(&input.variable, val) {
-                    if verbose {
-                        eprintln!("  Warning: failed to bind var '{}': {}", input.variable, e);
-                    }
-                }
-            }
-        }
-
-        // Bind input-URI variables as string values
-        for uri_input in &tc.input_uris {
-            if uri_input.variable.is_empty() {
-                continue;
-            }
-            // Try to expand source reference to file path
-            let value = if let Some(path) = sources.get(uri_input.value.as_str()) {
-                path.to_string_lossy().to_string()
-            } else {
-                uri_input.value.clone()
-            };
-            let val = XPathValue::string(value);
-            if let Err(e) = typed_eval.set_variable_by_name(&uri_input.variable, val) {
-                if verbose {
-                    eprintln!(
-                        "  Warning: failed to bind URI var '{}': {}",
-                        uri_input.variable, e
-                    );
-                }
-            }
-        }
+        bind_inputs(typed_eval, tc, sources, &nav_for, verbose)
     });
+    let outcome = judge(tc, config, start, eval_result, verbose);
+    if let Some(run) = session_run {
+        run.check(tc, config, sources, &compiled, &ctx, &outcome);
+    }
+    outcome
+}
 
+/// Bind the test case's input-file variables (to the root of their source
+/// document, given by `nav_for`) and its input-URI variables (to strings).
+fn bind_inputs<'d>(
+    typed_eval: &mut TypedEvaluator<'_, '_, '_, RoXmlNavigator<'d>>,
+    tc: &XqtsTestCase,
+    sources: &HashMap<String, PathBuf>,
+    nav_for: &dyn Fn(&str) -> Option<RoXmlNavigator<'d>>,
+    verbose: bool,
+) {
+    // Bind input-file variables as node values
+    for input in &tc.input_files {
+        if input.variable.is_empty() {
+            continue;
+        }
+        if let Some(nav) = nav_for(input.source_id.as_str()) {
+            let val = XPathValue::from_node(nav);
+            if let Err(e) = typed_eval.set_variable_by_name(&input.variable, val) {
+                if verbose {
+                    eprintln!("  Warning: failed to bind var '{}': {}", input.variable, e);
+                }
+            }
+        }
+    }
+
+    // Bind input-URI variables as string values
+    for uri_input in &tc.input_uris {
+        if uri_input.variable.is_empty() {
+            continue;
+        }
+        // Try to expand source reference to file path
+        let value = if let Some(path) = sources.get(uri_input.value.as_str()) {
+            path.to_string_lossy().to_string()
+        } else {
+            uri_input.value.clone()
+        };
+        let val = XPathValue::string(value);
+        if let Err(e) = typed_eval.set_variable_by_name(&uri_input.variable, val) {
+            if verbose {
+                eprintln!(
+                    "  Warning: failed to bind URI var '{}': {}",
+                    uri_input.variable, e
+                );
+            }
+        }
+    }
+}
+
+/// Judge the result of evaluating the test case's expression (`start` is
+/// when the test started) against its expected outputs or errors.
+fn judge<'d>(
+    tc: &XqtsTestCase,
+    config: &CatalogConfig,
+    start: Instant,
+    eval_result: Result<XPathValue<RoXmlNavigator<'d>>, XPathError>,
+    verbose: bool,
+) -> TestResult {
     let result = match eval_result {
         Ok(val) => val,
         Err(e) => {
@@ -488,6 +527,101 @@ fn execute_test(
     }
 }
 
+/// The `--session` check: the source documents parsed once for the whole
+/// run, a session per source document (the test's context document, else its
+/// first input document, else none: `""`), and the tests whose outcome
+/// through a session differs.
+#[derive(Default)]
+struct SessionRun {
+    /// By source id: the parsed document and its path, or `None` if it could
+    /// not be read or parsed. Leaked: they live as long as the run.
+    docs: HashMap<String, Option<(&'static roxmltree::Document<'static>, String)>>,
+    sessions: HashMap<String, XPathSession<RoXmlNavigator<'static>>>,
+    /// How many tests were evaluated through a session (twice each).
+    checked: usize,
+    differences: Vec<String>,
+}
+
+impl SessionRun {
+    /// The root of the source document `source_id`, parsed on first use.
+    fn nav(
+        &mut self,
+        source_id: &str,
+        sources: &HashMap<String, PathBuf>,
+    ) -> Option<RoXmlNavigator<'static>> {
+        let entry = self.docs.entry(source_id.to_string()).or_insert_with(|| {
+            let path = sources.get(source_id)?;
+            let text: &'static str =
+                Box::leak(std::fs::read_to_string(path).ok()?.into_boxed_str());
+            let doc = roxmltree::Document::parse(text).ok()?;
+            Some((
+                &*Box::leak(Box::new(doc)),
+                path.to_string_lossy().to_string(),
+            ))
+        });
+        entry
+            .as_ref()
+            .map(|(doc, path)| RoXmlNavigator::with_base_uri(doc, path.as_str()))
+    }
+
+    /// Evaluate the test case's expression twice in the session of its
+    /// document, and judge each result as `alone`, the outcome of the
+    /// evaluation in a context of its own, was judged.
+    fn check(
+        &mut self,
+        tc: &XqtsTestCase,
+        config: &CatalogConfig,
+        sources: &HashMap<String, PathBuf>,
+        compiled: &XPathExpr,
+        ctx: &XPathContext<'_>,
+        alone: &TestResult,
+    ) {
+        let mut navs: HashMap<String, RoXmlNavigator<'static>> = HashMap::new();
+        for source_id in tc
+            .context_item
+            .iter()
+            .chain(tc.input_files.iter().map(|input| &input.source_id))
+        {
+            if let Some(nav) = self.nav(source_id, sources) {
+                navs.insert(source_id.clone(), nav);
+            }
+        }
+        let context_nav = tc
+            .context_item
+            .as_ref()
+            .and_then(|id| navs.get(id).cloned());
+        let nav_for = |source_id: &str| navs.get(source_id).cloned();
+        let key = tc
+            .context_item
+            .clone()
+            .or_else(|| tc.input_files.first().map(|input| input.source_id.clone()))
+            .unwrap_or_default();
+        let session = self.sessions.entry(key.clone()).or_default();
+        self.checked += 1;
+        for evaluation in 1..=2 {
+            let result = compiled.evaluator(ctx).run_in_session_with(
+                session,
+                context_nav.clone(),
+                |typed_eval| bind_inputs(typed_eval, tc, sources, &nav_for, false),
+            );
+            let outcome = judge(tc, config, Instant::now(), result, false);
+            if outcome.outcome != alone.outcome {
+                self.differences.push(format!(
+                    "{} (evaluation {} in the session of '{}'): {:?} through the session \
+                     ({}), {:?} in a context of its own ({})",
+                    tc.name,
+                    evaluation,
+                    key,
+                    outcome.outcome,
+                    outcome.message.as_deref().unwrap_or("-"),
+                    alone.outcome,
+                    alone.message.as_deref().unwrap_or("-"),
+                ));
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -499,6 +633,7 @@ fn main() {
     let mut failed_only = false;
     let mut list_mode = false;
     let mut trace_enabled = false;
+    let mut session_mode = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -535,6 +670,9 @@ fn main() {
             }
             "--trace" => {
                 trace_enabled = true;
+            }
+            "--session" => {
+                session_mode = true;
             }
             "--help" | "-h" => {
                 print_usage();
@@ -609,10 +747,19 @@ fn main() {
 
     let names = NameTable::new();
     let mut results: Vec<TestResult> = Vec::new();
+    let mut session_run = session_mode.then(SessionRun::default);
     let overall_start = Instant::now();
 
     for tc in &tests {
-        let tr = execute_test(tc, &config, &sources, &names, verbose, trace_enabled);
+        let tr = execute_test(
+            tc,
+            &config,
+            &sources,
+            &names,
+            verbose,
+            trace_enabled,
+            session_run.as_mut(),
+        );
         let show = if failed_only {
             tr.outcome == TestOutcome::Fail
         } else {
@@ -693,7 +840,21 @@ fn main() {
         }
     }
 
-    if failed > 0 {
+    let mut session_differences = 0;
+    if let Some(run) = &session_run {
+        session_differences = run.differences.len();
+        println!(
+            "\nThrough a session: {} tests evaluated twice each, in {} sessions; {} outcomes differ.",
+            run.checked,
+            run.sessions.len(),
+            session_differences
+        );
+        for difference in &run.differences {
+            println!("  {}", difference);
+        }
+    }
+
+    if failed > 0 || session_differences > 0 {
         std::process::exit(1);
     }
 }

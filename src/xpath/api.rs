@@ -1070,18 +1070,33 @@ impl<'expr, 'ctx> XPathEvaluator<'expr, 'ctx> {
 // XPathSession - Dynamic-context storage kept across evaluations
 // ============================================================================
 
-/// The state of a dynamic context kept from one evaluation to the next, for a
-/// host that evaluates many small expressions over one document.
+/// The state of a dynamic context kept from one evaluation to the next: the
+/// storage that an evaluation in a context of its own builds again each time.
 ///
 /// An evaluation through [`XPathEvaluator::run_in_session`] or
 /// [`run_in_session_with`](XPathEvaluator::run_in_session_with) builds its
 /// dynamic context around the session's storage instead of allocating one,
-/// and gives the storage back when it ends. After the first evaluation, the
-/// variable store, the warning buffers and the comparison cache are reused,
-/// and clearing the variables costs the variables bound, not the variables
-/// declared. The session borrows nothing: the expression, the static context
-/// and what a setup callback installs are borrowed by the evaluation, for as
-/// long as it runs.
+/// and gives the storage back when it ends. The session borrows nothing: the
+/// expression, the static context and what a setup callback installs are
+/// borrowed by the evaluation, for as long as it runs.
+///
+/// # What a session saves
+///
+/// What a context of its own builds again in every evaluation:
+///
+/// - the variable store. A context of its own has a slot for every variable
+///   the expression declares, and its cost grows with them; a session reuses
+///   its store, and clearing it after an evaluation costs the variables
+///   bound, not the variables declared.
+/// - the compiled regular expressions of `fn:matches`, `fn:replace` and
+///   `fn:tokenize`, compiled once per session instead of once per evaluation.
+///   A [`RegexCache`] lent with
+///   [`with_regex_cache`](XPathEvaluator::with_regex_cache) saves them as
+///   well, without a session.
+///
+/// An expression with no declared variable and no regular expression has
+/// nothing to save: through a session it costs about what it costs in a
+/// context of its own, not less.
 ///
 /// # What one evaluation leaves for the next
 ///
