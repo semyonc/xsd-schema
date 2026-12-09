@@ -641,6 +641,17 @@ pub(crate) struct GeneralCompareCache {
 }
 
 impl GeneralCompareCache {
+    /// Forget every comparison and index, keeping the memory: what a session
+    /// does after each evaluation, since what the next one is evaluated under
+    /// (its static context, its implicit timezone, its variables) may differ.
+    /// The test-only count of answers is kept.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.arena = 0;
+        self.entries.clear();
+        self.range_vars = None;
+    }
+
     /// Decide what to do with the comparison node `node` of the arena `arena`.
     fn plan(&mut self, arena: u64, node: AstNodeId) -> Plan {
         if self.arena != arena {
@@ -719,8 +730,14 @@ impl GeneralCompareCache {
 
     /// How many evaluations of this run were answered from an index.
     #[cfg(test)]
-    fn answered(&self) -> u32 {
+    pub(crate) fn answered(&self) -> u32 {
         self.answered
+    }
+
+    /// Whether nothing is remembered: no comparison, no index. Test-only.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.arena == 0 && self.entries.is_empty() && self.range_vars.is_none()
     }
 }
 

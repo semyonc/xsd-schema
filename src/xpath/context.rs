@@ -685,6 +685,20 @@ pub struct VarStore<V> {
     generations: Vec<u64>,
     /// Which store the generations count in; see [`serial`](Self::serial).
     serial: u64,
+    /// For a store kept from one evaluation to the next: the slots written
+    /// since the store was last cleared, so that clearing it costs the
+    /// variables bound, not the variables declared. `None` for a store that
+    /// lives for one evaluation.
+    written: Option<WriteLog>,
+}
+
+/// The slots of a [`VarStore`] written since it was last cleared: a flag per
+/// slot, and the list of the flagged slots. A slot is listed once however
+/// often it is written, so the list is never longer than the store.
+#[derive(Debug, Clone, Default)]
+struct WriteLog {
+    dirty: Vec<bool>,
+    slots: Vec<VarSlotId>,
 }
 
 /// Source of [`VarStore::serial`].
@@ -698,11 +712,25 @@ impl<V: Clone> Clone for VarStore<V> {
             values: self.values.clone(),
             generations: self.generations.clone(),
             serial: NEXT_VAR_STORE_SERIAL.fetch_add(1, Ordering::Relaxed),
+            written: self.written.clone(),
         }
     }
 }
 
 impl<V> VarStore<V> {
+    /// An empty store with no identity (serial 0, which no store made by
+    /// [`new`](Self::new) has): what a session holds in place of its store
+    /// while the store is lent to an evaluation. Nothing is evaluated with it.
+    #[inline]
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            values: Vec::new(),
+            generations: Vec::new(),
+            serial: 0,
+            written: None,
+        }
+    }
+
     /// Create a new variable store with the given size.
     ///
     /// The size should be NameBinder::len() after binding.
@@ -713,6 +741,7 @@ impl<V> VarStore<V> {
             values,
             generations: vec![0; size],
             serial: NEXT_VAR_STORE_SERIAL.fetch_add(1, Ordering::Relaxed),
+            written: None,
         }
     }
 
@@ -738,6 +767,14 @@ impl<V> VarStore<V> {
         if let Some(cell) = self.values.get_mut(slot as usize) {
             *cell = Some(value);
             self.bump(slot);
+            if let Some(log) = &mut self.written {
+                if let Some(dirty) = log.dirty.get_mut(slot as usize) {
+                    if !*dirty {
+                        *dirty = true;
+                        log.slots.push(slot);
+                    }
+                }
+            }
         }
     }
 
@@ -777,6 +814,52 @@ impl<V> VarStore<V> {
         }
     }
 
+    /// Grow the store to `len` slots, unset, if it has fewer.
+    #[inline]
+    pub(crate) fn ensure_len(&mut self, len: usize) {
+        if self.values.len() < len {
+            self.values.resize_with(len, || None);
+            self.generations.resize(len, 0);
+            if let Some(log) = &mut self.written {
+                log.dirty.resize(len, false);
+            }
+        }
+    }
+
+    /// Unset every slot written since the last call, bumping its generation
+    /// as any write does, so that no later reader sees an earlier value and
+    /// no generation remembered earlier matches a later one. A store that
+    /// keeps no record of its writes (a host's own, put in place of the
+    /// context's) is cleared whole, once, and keeps one from then on.
+    #[inline]
+    pub(crate) fn clear_written(&mut self) {
+        match &mut self.written {
+            Some(log) => {
+                for &slot in &log.slots {
+                    let index = slot as usize;
+                    self.values[index] = None;
+                    self.generations[index] = self.generations[index].wrapping_add(1);
+                    log.dirty[index] = false;
+                }
+                log.slots.clear();
+            }
+            None => {
+                self.clear();
+                self.written = Some(WriteLog {
+                    dirty: vec![false; self.values.len()],
+                    slots: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// The slots [`clear_written`](Self::clear_written) would unset, in the
+    /// order they were first written; `None` for a store that keeps no record.
+    #[cfg(test)]
+    pub(crate) fn written(&self) -> Option<&[VarSlotId]> {
+        self.written.as_ref().map(|log| log.slots.as_slice())
+    }
+
     /// Get the number of slots.
     pub fn len(&self) -> usize {
         self.values.len()
@@ -798,16 +881,17 @@ impl<V> Default for VarStore<V> {
 // DynamicContext (for eval-time)
 // ============================================================================
 
-/// The part of a [`DynamicContext`] that borrows nothing: the variable store,
-/// the caches and the buffers an evaluation fills. A context is built around
-/// one ([`DynamicContext::from_state`]); everything else it holds (the static
-/// context, the focus, the timezone, the clock, what a host lends) is set
-/// when it is built.
+/// The part of a [`DynamicContext`] that borrows nothing and can be kept from
+/// one evaluation to the next: the variable store, the caches and the buffers
+/// an evaluation fills. A context is built around one
+/// ([`DynamicContext::from_state`]) and gives it back when it ends
+/// ([`DynamicContext::into_state`]); everything else it holds (the static
+/// context, the focus, the timezone, the clock, what a host lends, the
+/// collation memo) is set when it is built.
 pub(crate) struct EvalState<N: DomNavigator> {
     variables: VarStore<super::functions::XPathValue<N>>,
     compare_cache: crate::xpath::compare_cache::GeneralCompareCache,
     regex_cache: crate::xpath::regex_cache::RunCache,
-    collation_cache: crate::xpath::collation::CollationCache,
     warnings: Vec<super::error::XPathWarning>,
     warned_sites: Vec<WarningSite>,
     /// Overwritten with the static base URI when a context is built from the
@@ -824,11 +908,43 @@ impl<N: DomNavigator> EvalState<N> {
             variables: VarStore::new(var_count),
             compare_cache: Default::default(),
             regex_cache: Default::default(),
-            collation_cache: Default::default(),
             warnings: Vec::new(),
             warned_sites: Vec::new(),
             base_uri: None,
         }
+    }
+
+    /// The state of a session before its first evaluation: as
+    /// [`fresh`](Self::fresh) with no slot, its store keeping a record of the
+    /// slots written. Allocates nothing.
+    pub(crate) fn for_session() -> Self {
+        let mut state = Self::fresh(0);
+        state.variables.clear_written();
+        state
+    }
+
+    /// Grow the variable store to `var_count` slots if it has fewer.
+    #[inline]
+    pub(crate) fn ensure_len(&mut self, var_count: usize) {
+        self.variables.ensure_len(var_count);
+    }
+
+    /// The variable store. Test-only.
+    #[cfg(test)]
+    pub(crate) fn variables(&self) -> &VarStore<super::functions::XPathValue<N>> {
+        &self.variables
+    }
+
+    /// The general-comparison cache. Test-only.
+    #[cfg(test)]
+    pub(crate) fn compare_cache(&self) -> &crate::xpath::compare_cache::GeneralCompareCache {
+        &self.compare_cache
+    }
+
+    /// The compiled regular expressions. Test-only.
+    #[cfg(test)]
+    pub(crate) fn regex_cache(&self) -> &crate::xpath::regex_cache::RunCache {
+        &self.regex_cache
     }
 }
 
@@ -972,13 +1088,12 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
     /// the static context's implicit timezone and base URI, the system clock,
     /// no function evaluator, extension or lent regex cache. Over a
     /// [fresh](EvalState::fresh) state it is what [`new`](Self::new) builds.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn from_state(static_context: &'a XPathContext<'a>, state: EvalState<N>) -> Self {
         let EvalState {
             variables,
             compare_cache,
             regex_cache,
-            collation_cache,
             warnings,
             warned_sites,
             mut base_uri,
@@ -1000,10 +1115,54 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
             compare_cache,
             regex_cache,
             host_regex_cache: None,
-            collation_cache,
+            collation_cache: Default::default(),
             warnings,
             warned_sites,
         }
+    }
+
+    /// A context built around the state held in `state` (a session's), as
+    /// [`from_state`](Self::from_state) builds one: the state is lent field by
+    /// field, `state` keeping empty values (no allocation) until
+    /// [`give_back`](Self::give_back), so that neither the state nor the
+    /// context is moved whole.
+    #[inline(always)]
+    pub(crate) fn lent_from(
+        static_context: &'a XPathContext<'a>,
+        state: &mut EvalState<N>,
+    ) -> Self {
+        Self::from_state(
+            static_context,
+            EvalState {
+                variables: std::mem::replace(&mut state.variables, VarStore::placeholder()),
+                compare_cache: std::mem::take(&mut state.compare_cache),
+                regex_cache: std::mem::take(&mut state.regex_cache),
+                warnings: std::mem::take(&mut state.warnings),
+                warned_sites: std::mem::take(&mut state.warned_sites),
+                base_uri: state.base_uri.take(),
+            },
+        )
+    }
+
+    /// End the evaluation this context was built for by
+    /// [`lent_from`](Self::lent_from), and give its state back to `state` for
+    /// the next one: the slots written are unset (a store the host put in
+    /// place of the context's is cleared whole), the comparison cache and the
+    /// warnings are emptied, and the memory is kept. The focus, the settings,
+    /// the borrowed parts and the collation memo stay here, to be dropped with
+    /// the context.
+    #[inline(always)]
+    pub(crate) fn give_back(&mut self, state: &mut EvalState<N>) {
+        std::mem::swap(&mut state.variables, &mut self.variables);
+        state.variables.clear_written();
+        std::mem::swap(&mut state.compare_cache, &mut self.compare_cache);
+        state.compare_cache.clear();
+        std::mem::swap(&mut state.regex_cache, &mut self.regex_cache);
+        std::mem::swap(&mut state.warnings, &mut self.warnings);
+        state.warnings.clear();
+        std::mem::swap(&mut state.warned_sites, &mut self.warned_sites);
+        state.warned_sites.clear();
+        std::mem::swap(&mut state.base_uri, &mut self.base_uri);
     }
 
     /// Set the context item.
@@ -1087,6 +1246,14 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
         std::mem::take(&mut self.warnings)
     }
 
+    /// [`take_warnings`](Self::take_warnings) into `into`: the warnings are
+    /// moved to its end, and this context keeps its buffer, which a session
+    /// lends to its next evaluation.
+    pub(crate) fn move_warnings_to(&mut self, into: &mut Vec<super::error::XPathWarning>) {
+        self.warned_sites.clear();
+        into.append(&mut self.warnings);
+    }
+
     /// Raise the warning `warning` builds, unless `site` has warned in this
     /// evaluation already.
     pub(crate) fn warn_once(
@@ -1109,6 +1276,16 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
             Some(run) => run.instant(),
             None => HostClock::now(),
         })
+    }
+
+    /// Make this evaluation part of a session whose instant is `instant`
+    /// (`None` on a target without a clock): the host's clock is not read.
+    /// A validation run's clock, when one is set, wins.
+    pub(crate) fn set_session_instant(&mut self, instant: Option<HostClock>) {
+        if self.run_clock.is_none() {
+            // Set once, when the context is built: the cell is still empty.
+            let _ = self.host_clock.set(instant);
+        }
     }
 
     /// Make this evaluation part of the validation run whose clock is

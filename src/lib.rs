@@ -311,7 +311,7 @@ pub use navigator::{
 pub use xpath::{
     BufferedNodeIterator, EmptyIterator, EvalValue, ExternalVar, FunctionCallRef, RangeIterator,
     TreeComparer, TypedEvaluator, VecNodeIterator, XPathContext, XPathEvaluator, XPathExpr,
-    XmlItem, XmlItemRef, XmlNodeIterator,
+    XPathSession, XmlItem, XmlItemRef, XmlNodeIterator,
 };
 
 // Re-export pipeline functions

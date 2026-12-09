@@ -108,7 +108,9 @@ pub use crate::navigator::{
 };
 
 // High-level API re-exports
-pub use self::api::{EvalValue, ExternalVar, TypedEvaluator, XPathEvaluator, XPathExpr};
+pub use self::api::{
+    EvalValue, ExternalVar, TypedEvaluator, XPathEvaluator, XPathExpr, XPathSession,
+};
 
 // Re-export key parser types
 pub use self::arena::{AstArena, AstNodeId, SourceSpan};

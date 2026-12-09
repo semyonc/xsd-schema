@@ -37,14 +37,16 @@
 //! ```
 
 use std::cell::RefCell;
+use std::time::SystemTime;
 
 use num_bigint::BigInt;
 
 use crate::namespace::qname::QualifiedName;
+use crate::types::value::TimezoneOffset;
 
 use super::arena::{AstArena, AstNodeId, SourceSpan};
 use super::bind::bind_node;
-use super::context::{DynamicContext, EvalState, NameBinder, VarSlotId, XPathContext};
+use super::context::{DynamicContext, EvalState, HostClock, NameBinder, VarSlotId, XPathContext};
 use super::deps::{analyze, ExprDependencies, FunctionCallRef};
 use super::error::{XPathError, XPathWarning};
 use super::eval::eval_node;
@@ -801,26 +803,26 @@ impl<'expr, 'ctx> XPathEvaluator<'expr, 'ctx> {
         context_node: Option<N>,
     ) -> Result<XPathValue<N>, XPathError> {
         let state = EvalState::fresh(self.expr.var_slots);
-        self.run_core(state, context_node, |_| {}).0
+        let mut dyn_ctx = DynamicContext::from_state(self.static_ctx, state);
+        self.run_core(&mut dyn_ctx, context_node, |_| {})
     }
 
-    /// The one evaluation path of every entry: build a dynamic context around
-    /// `state`, apply this evaluator's settings, the context node, the pending
-    /// variables and `setup`, evaluate, and hand the warnings to the collector.
-    /// Returns the context with the result: an evaluation in a context of its
-    /// own drops it.
+    /// The one evaluation path of every entry: in `dyn_ctx`, the context the
+    /// entry built around its state, apply this evaluator's settings, the
+    /// context node, the pending variables and `setup`, evaluate, and hand the
+    /// warnings to the collector. The entry keeps the context: a session takes
+    /// its state back from it without the context being returned by value.
     #[inline]
     fn run_core<N, F>(
         self,
-        state: EvalState<N>,
+        dyn_ctx: &mut DynamicContext<'ctx, N>,
         context_node: Option<N>,
         setup: F,
-    ) -> (Result<XPathValue<N>, XPathError>, DynamicContext<'ctx, N>)
+    ) -> Result<XPathValue<N>, XPathError>
     where
         N: DomNavigator,
         F: FnOnce(&mut DynamicContext<'ctx, N>),
     {
-        let mut dyn_ctx = DynamicContext::from_state(self.static_ctx, state);
         dyn_ctx.set_regex_cache(self.regex_cache);
         if let Some(clock) = self.run_clock {
             dyn_ctx.set_run_clock(clock);
@@ -840,14 +842,14 @@ impl<'expr, 'ctx> XPathEvaluator<'expr, 'ctx> {
             dyn_ctx.set_variable(slot, value);
         }
 
-        setup(&mut dyn_ctx);
+        setup(dyn_ctx);
 
         // Evaluate the expression
-        let result = eval_node(&self.expr.arena, self.expr.root, &mut dyn_ctx);
+        let result = eval_node(&self.expr.arena, self.expr.root, dyn_ctx);
         if let Some(warnings) = self.warnings {
-            warnings.borrow_mut().extend(dyn_ctx.take_warnings());
+            dyn_ctx.move_warnings_to(&mut warnings.borrow_mut());
         }
-        (result, dyn_ctx)
+        result
     }
 
     /// Evaluate and return the result as a boolean.
@@ -981,14 +983,291 @@ impl<'expr, 'ctx> XPathEvaluator<'expr, 'ctx> {
     {
         let state = EvalState::fresh(self.expr.var_slots);
         let (expr, static_ctx) = (self.expr, self.static_ctx);
-        self.run_core(state, context_node, |dyn_ctx| {
+        let mut dyn_ctx = DynamicContext::from_state(static_ctx, state);
+        self.run_core(&mut dyn_ctx, context_node, |dyn_ctx| {
             setup(&mut TypedEvaluator {
                 expr,
                 static_ctx,
                 dyn_ctx,
             })
         })
-        .0
+    }
+
+    /// Evaluate in `session`, with `context_node` as the context item when
+    /// given: the result of [`run_with_node`](Self::run_with_node) (or of
+    /// [`run`](Self::run) for `None`), in a dynamic context built around the
+    /// session's storage instead of a new one.
+    ///
+    /// The evaluator's settings apply as with every entry: the variables of
+    /// [`with_variable`](Self::with_variable), the cache of
+    /// [`with_regex_cache`](Self::with_regex_cache), the collector of
+    /// [`with_warnings`](Self::with_warnings). What the session keeps from one
+    /// evaluation to the next, and what it clears, is described at
+    /// [`XPathSession`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`run_with_node`](Self::run_with_node). The session can
+    /// be used again after one.
+    pub fn run_in_session<N: DomNavigator>(
+        self,
+        session: &mut XPathSession<N>,
+        context_node: Option<N>,
+    ) -> Result<XPathValue<N>, XPathError> {
+        let settings = session.lend(self.expr.var_slots);
+        let mut dyn_ctx = DynamicContext::lent_from(self.static_ctx, &mut session.state);
+        let result = self.run_core(&mut dyn_ctx, context_node, |dyn_ctx| {
+            settings.apply(dyn_ctx)
+        });
+        session.take_back(&mut dyn_ctx);
+        result
+    }
+
+    /// Evaluate in `session` with a setup callback:
+    /// [`run_with_node_and_setup`](Self::run_with_node_and_setup) in a dynamic
+    /// context built around the session's storage.
+    ///
+    /// The callback sees a dynamic context as [`DynamicContext::new`] builds
+    /// it, with two differences: its implicit timezone is the session's when
+    /// one is set ([`XPathSession::set_implicit_timezone`]), and its variable
+    /// store may have more slots than the expression needs (the extra ones
+    /// unset). What the callback installs is borrowed for `'ctx`, as with
+    /// [`run_with`](Self::run_with), not for the session. What it changes in
+    /// the context lasts for this evaluation; a variable store it puts in
+    /// place of the context's is cleared afterwards and kept by the session.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`run_with_node_and_setup`](Self::run_with_node_and_setup).
+    /// The session can be used again after one.
+    pub fn run_in_session_with<N, F>(
+        self,
+        session: &mut XPathSession<N>,
+        context_node: Option<N>,
+        setup: F,
+    ) -> Result<XPathValue<N>, XPathError>
+    where
+        N: DomNavigator + 'ctx,
+        F: for<'d> FnOnce(&mut TypedEvaluator<'expr, 'ctx, 'd, N>),
+    {
+        let settings = session.lend(self.expr.var_slots);
+        let (expr, static_ctx) = (self.expr, self.static_ctx);
+        let mut dyn_ctx = DynamicContext::lent_from(static_ctx, &mut session.state);
+        let result = self.run_core(&mut dyn_ctx, context_node, |dyn_ctx| {
+            settings.apply(dyn_ctx);
+            setup(&mut TypedEvaluator {
+                expr,
+                static_ctx,
+                dyn_ctx,
+            })
+        });
+        session.take_back(&mut dyn_ctx);
+        result
+    }
+}
+
+// ============================================================================
+// XPathSession - Dynamic-context storage kept across evaluations
+// ============================================================================
+
+/// The state of a dynamic context kept from one evaluation to the next, for a
+/// host that evaluates many small expressions over one document.
+///
+/// An evaluation through [`XPathEvaluator::run_in_session`] or
+/// [`run_in_session_with`](XPathEvaluator::run_in_session_with) builds its
+/// dynamic context around the session's storage instead of allocating one,
+/// and gives the storage back when it ends. After the first evaluation, the
+/// variable store, the warning buffers and the comparison cache are reused,
+/// and clearing the variables costs the variables bound, not the variables
+/// declared. The session borrows nothing: the expression, the static context
+/// and what a setup callback installs are borrowed by the evaluation, for as
+/// long as it runs.
+///
+/// # What one evaluation leaves for the next
+///
+/// Nothing that can change a result:
+///
+/// - the memory of the variable store, whose values are unset after each
+///   evaluation;
+/// - the compiled regular expressions of `fn:matches`, `fn:replace` and
+///   `fn:tokenize`, which depend on the pattern and the flags alone;
+/// - the current dateTime: read from the system clock when the session's
+///   first evaluation starts, or set by
+///   [`set_current_time`](Self::set_current_time), and from then on the same
+///   in every evaluation of the session, each one expressing it in its own
+///   implicit timezone.
+///
+/// Variable values, warnings, and every cache that depends on the static
+/// context, the implicit timezone or the variables are cleared after each
+/// evaluation, whether it succeeds or fails. If an evaluation panics and the
+/// host catches the panic, the session can be used again: the next
+/// evaluation starts from new storage, with the same current dateTime.
+///
+/// A session keeps the memory of its largest evaluation: the longest
+/// variable store, the most warnings, the most comparisons indexed. A host
+/// that keeps sessions for nested evaluations keeps that much per session,
+/// and so bounds how many it keeps.
+///
+/// # One evaluation at a time
+///
+/// An evaluation borrows its session mutably for as long as it runs. That
+/// borrow is what keeps the session from being used again while the
+/// evaluation runs: a host function that evaluates another expression from
+/// inside an evaluation uses a second session (a host with nested
+/// evaluations keeps a stack of sessions, one per level of nesting).
+///
+/// # Threads
+///
+/// `XPathSession<N>` is `Send` when `N` is, and `Sync` when `N` is. A session
+/// over a [`RoXmlNavigator`](crate::xpath::RoXmlNavigator) is both; a session
+/// over a [`BufferDocNavigator`](crate::document::BufferDocNavigator) is
+/// neither, as that navigator is neither.
+///
+/// # Example
+///
+/// Two expressions evaluated for every child of a document through one
+/// session, with the results of evaluations in a context of their own:
+///
+/// ```
+/// use xsd_schema::namespace::table::NameTable;
+/// use xsd_schema::xpath::{DomNavigator, RoXmlNavigator, XPathContext, XPathExpr, XPathSession};
+///
+/// let names = NameTable::new();
+/// let ctx = XPathContext::new(&names);
+/// let label = XPathExpr::compile("concat(name(), ' ', @n)", &ctx).unwrap();
+/// let large = XPathExpr::compile_with_vars("@n > $limit", &ctx, &["limit"]).unwrap();
+///
+/// let doc = roxmltree::Document::parse("<r><a n='1'/><b n='5'/><c n='9'/></r>").unwrap();
+/// let mut child = RoXmlNavigator::new(&doc);
+/// child.move_to_first_child(); // <r>
+/// child.move_to_first_child(); // <a>
+///
+/// let mut session = XPathSession::new();
+/// let mut labels = Vec::new();
+/// loop {
+///     let text = label.evaluator(&ctx).run_in_session(&mut session, Some(child.clone())).unwrap();
+///     let is_large = large
+///         .evaluator(&ctx)
+///         .with_variable("limit", 4)
+///         .unwrap()
+///         .run_in_session(&mut session, Some(child.clone()))
+///         .unwrap();
+///
+///     // The results of evaluations in a context of their own.
+///     let alone = label.evaluator(&ctx).run_with_node(child.clone()).unwrap();
+///     assert_eq!(text.to_owned_string(), alone.to_owned_string());
+///     let alone = large.evaluator(&ctx).with_variable("limit", 4).unwrap();
+///     assert_eq!(is_large.as_bool(), alone.run_with_node(child.clone()).unwrap().as_bool());
+///
+///     labels.push((text.to_owned_string().unwrap(), is_large.as_bool().unwrap()));
+///     if !child.move_to_next_sibling() {
+///         break;
+///     }
+/// }
+/// assert_eq!(
+///     labels,
+///     [("a 1".to_string(), false), ("b 5".to_string(), true), ("c 9".to_string(), true)]
+/// );
+/// ```
+pub struct XPathSession<N: DomNavigator> {
+    /// The storage lent to each evaluation, field by field: while one runs,
+    /// it holds empty values in their place.
+    state: EvalState<N>,
+    /// Whether the storage is out: set while an evaluation runs, and still set
+    /// after one that panicked, whose storage went with its context.
+    lent: bool,
+    /// The instant every evaluation of the session reports (`Some(None)` on a
+    /// target without a clock): read when the first evaluation starts, or set
+    /// by `set_current_time`, and kept here, so that no evaluation, however it
+    /// ends, takes it away. `None` before either.
+    instant: Option<Option<HostClock>>,
+    /// The implicit timezone every evaluation starts with; `None` takes the
+    /// static context's.
+    timezone: Option<TimezoneOffset>,
+}
+
+impl<N: DomNavigator> XPathSession<N> {
+    /// An empty session. Nothing is allocated until its first evaluation.
+    pub fn new() -> Self {
+        Self {
+            state: EvalState::for_session(),
+            lent: false,
+            instant: None,
+            timezone: None,
+        }
+    }
+
+    /// Report `now` as the current dateTime of every later evaluation of this
+    /// session, in each evaluation's implicit timezone, instead of the system
+    /// clock read when the session's first evaluation starts.
+    ///
+    /// On a target without a clock, this is how a session gets one. A host
+    /// that wants a later instant calls it again, or starts a new session. A
+    /// setup callback that sets [`DynamicContext::current_datetime`] overrides
+    /// it for one evaluation.
+    pub fn set_current_time(&mut self, now: SystemTime) {
+        self.instant = Some(Some(HostClock::from_system_time(now)));
+    }
+
+    /// Start every later evaluation of this session with `timezone` as its
+    /// implicit timezone. `None`, the default, takes the static context's
+    /// ([`XPathContext::implicit_timezone`]), as without a session. A setup
+    /// callback can still change it for one evaluation.
+    pub fn set_implicit_timezone(&mut self, timezone: Option<TimezoneOffset>) {
+        self.timezone = timezone;
+    }
+}
+
+impl<N: DomNavigator> XPathSession<N> {
+    /// Make the session's storage ready to be lent to an evaluation of an
+    /// expression with `var_count` variable slots (its context takes it with
+    /// [`DynamicContext::lent_from`]), and return what that context takes from
+    /// the session besides. If the previous evaluation panicked, its storage
+    /// went with its context, and this one starts from new storage; the
+    /// instant stays here.
+    #[inline(always)]
+    fn lend(&mut self, var_count: usize) -> SessionSettings {
+        if self.lent {
+            self.state = EvalState::for_session();
+        }
+        self.lent = true;
+        self.state.ensure_len(var_count);
+        SessionSettings {
+            instant: *self.instant.get_or_insert_with(HostClock::now),
+            timezone: self.timezone,
+        }
+    }
+
+    /// Take the storage back from the context of the evaluation it was lent to.
+    #[inline(always)]
+    fn take_back(&mut self, context: &mut DynamicContext<'_, N>) {
+        context.give_back(&mut self.state);
+        self.lent = false;
+    }
+}
+
+/// What the dynamic context of a session's evaluation takes from the session.
+struct SessionSettings {
+    instant: Option<HostClock>,
+    timezone: Option<TimezoneOffset>,
+}
+
+impl SessionSettings {
+    /// Applied before the setup callback, so that the callback can override
+    /// the timezone for one evaluation.
+    #[inline(always)]
+    fn apply<N: DomNavigator>(self, context: &mut DynamicContext<'_, N>) {
+        context.set_session_instant(self.instant);
+        if self.timezone.is_some() {
+            context.implicit_timezone = self.timezone;
+        }
+    }
+}
+
+/// The same as [`XPathSession::new`].
+impl<N: DomNavigator> Default for XPathSession<N> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1171,6 +1450,125 @@ mod tests {
     use crate::namespace::table::NameTable;
     use crate::xpath::RoXmlNavigator;
 
+    type Nav = RoXmlNavigator<'static>;
+
+    /// The session every evaluation of these tests also runs in, after
+    /// whatever ran in it before: what one evaluation leaves in it must not
+    /// change the result of another.
+    static SHARED_SESSION: std::sync::LazyLock<std::sync::Mutex<XPathSession<Nav>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Evaluate in the shared session.
+    fn in_shared_session<T>(evaluate: impl FnOnce(&mut XPathSession<Nav>) -> T) -> T {
+        let mut session = SHARED_SESSION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evaluate(&mut session)
+    }
+
+    /// A value as text, so that the results of two entries compare.
+    fn render<N: DomNavigator>(value: &XPathValue<N>) -> Vec<String> {
+        value
+            .as_slice()
+            .iter()
+            .map(|item| match item {
+                XmlItem::Atomic(v) => v.to_string_value(),
+                XmlItem::Node(n) => format!("<{}>{}", n.name(), n.value()),
+            })
+            .collect()
+    }
+
+    /// Assert that two entries gave the same result, or the same error.
+    fn assert_same<T: PartialEq + std::fmt::Debug>(
+        one_shot: Result<T, &XPathError>,
+        in_session: Result<T, &XPathError>,
+    ) {
+        match (one_shot, in_session) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "the result in a session"),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "the error in a session"),
+            (a, b) => panic!(
+                "one entry failed, the other did not: {:?} / {:?}",
+                a.map(|_| ()).map_err(ToString::to_string),
+                b.map(|_| ()).map_err(ToString::to_string)
+            ),
+        }
+    }
+
+    /// [`run_number`](XPathEvaluator::run_number), and the same evaluation in
+    /// the shared session: the same number, or the same error.
+    fn both_number<'e, 'c>(make: impl Fn() -> XPathEvaluator<'e, 'c>) -> Result<f64, XPathError> {
+        let one_shot = make().run_number::<Nav>();
+        let in_session = in_shared_session(|session| make().run_in_session(session, None));
+        assert_same(
+            one_shot.as_ref().map(|n| n.to_bits()),
+            in_session
+                .as_ref()
+                .map(|v| xpath_value_to_number(v).to_bits()),
+        );
+        one_shot
+    }
+
+    /// [`run_string`](XPathEvaluator::run_string), and the same evaluation in
+    /// the shared session.
+    fn both_string<'e, 'c>(
+        make: impl Fn() -> XPathEvaluator<'e, 'c>,
+    ) -> Result<String, XPathError> {
+        let one_shot = make().run_string::<Nav>();
+        let in_session = in_shared_session(|session| make().run_in_session(session, None));
+        assert_same(
+            one_shot.as_ref().cloned(),
+            in_session.as_ref().map(xpath_value_to_string),
+        );
+        one_shot
+    }
+
+    /// [`run_bool`](XPathEvaluator::run_bool), and the same evaluation in the
+    /// shared session.
+    fn both_bool<'e, 'c>(make: impl Fn() -> XPathEvaluator<'e, 'c>) -> Result<bool, XPathError> {
+        let one_shot = make().run_bool::<Nav>();
+        let in_session = in_shared_session(|session| make().run_in_session(session, None))
+            .and_then(|v| effective_boolean_value(&v));
+        assert_same(one_shot.as_ref().copied(), in_session.as_ref().copied());
+        one_shot
+    }
+
+    /// [`run_with`](XPathEvaluator::run_with), and the same evaluation in the
+    /// shared session ([`run_in_session_with`](XPathEvaluator::run_in_session_with)).
+    fn both_with<'e, 'c, F>(
+        make: impl Fn() -> XPathEvaluator<'e, 'c>,
+        setup: F,
+    ) -> Result<XPathValue<Nav>, XPathError>
+    where
+        F: for<'d> Fn(&mut TypedEvaluator<'e, 'c, 'd, Nav>),
+    {
+        let one_shot = make().run_with::<Nav, _>(|eval| setup(eval));
+        let in_session = in_shared_session(|session| {
+            make().run_in_session_with(session, None, |eval| setup(eval))
+        });
+        assert_same(
+            one_shot.as_ref().map(render),
+            in_session.as_ref().map(render),
+        );
+        one_shot
+    }
+
+    /// [`run_with_node`](XPathEvaluator::run_with_node), and the same
+    /// evaluation in `session` (a navigator over a test's own document cannot
+    /// live in the shared one).
+    fn both_with_node<'e, 'c, N: DomNavigator>(
+        make: impl Fn() -> XPathEvaluator<'e, 'c>,
+        node: N,
+        session: &mut XPathSession<N>,
+    ) -> Result<XPathValue<N>, XPathError> {
+        let one_shot = make().run_with_node(node.clone());
+        let in_session = make().run_in_session(session, Some(node));
+        assert_same(
+            one_shot.as_ref().map(render),
+            in_session.as_ref().map(render),
+        );
+        one_shot
+    }
+
     #[test]
     fn test_compile_simple_expression() {
         let names = NameTable::new();
@@ -1202,10 +1600,7 @@ mod tests {
         let ctx = XPathContext::new(&names);
 
         let expr = XPathExpr::compile("1 + 2", &ctx).unwrap();
-        let result = expr
-            .evaluator(&ctx)
-            .run_number::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result = both_number(|| expr.evaluator(&ctx)).unwrap();
 
         assert_eq!(result, 3.0);
     }
@@ -1216,12 +1611,7 @@ mod tests {
         let ctx = XPathContext::new(&names);
 
         let expr = XPathExpr::compile_with_vars("$x + 1", &ctx, &["x"]).unwrap();
-        let result = expr
-            .evaluator(&ctx)
-            .with_variable("x", 41)
-            .unwrap()
-            .run_number::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result = both_number(|| expr.evaluator(&ctx).with_variable("x", 41).unwrap()).unwrap();
 
         assert_eq!(result, 42.0);
     }
@@ -1237,14 +1627,14 @@ mod tests {
             &["greeting", "name"],
         )
         .unwrap();
-        let result = expr
-            .evaluator(&ctx)
-            .with_variable("greeting", "Hello")
-            .unwrap()
-            .with_variable("name", "World")
-            .unwrap()
-            .run_string::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result = both_string(|| {
+            expr.evaluator(&ctx)
+                .with_variable("greeting", "Hello")
+                .unwrap()
+                .with_variable("name", "World")
+                .unwrap()
+        })
+        .unwrap();
 
         assert_eq!(result, "Hello World");
     }
@@ -1255,17 +1645,11 @@ mod tests {
         let ctx = XPathContext::new(&names);
 
         let expr = XPathExpr::compile("1 < 2", &ctx).unwrap();
-        let result = expr
-            .evaluator(&ctx)
-            .run_bool::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result = both_bool(|| expr.evaluator(&ctx)).unwrap();
         assert!(result);
 
         let expr = XPathExpr::compile("2 < 1", &ctx).unwrap();
-        let result = expr
-            .evaluator(&ctx)
-            .run_bool::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result = both_bool(|| expr.evaluator(&ctx)).unwrap();
         assert!(!result);
     }
 
@@ -1275,10 +1659,7 @@ mod tests {
         let ctx = XPathContext::new(&names);
 
         let expr = XPathExpr::compile("2.5", &ctx).unwrap();
-        let result = expr
-            .evaluator(&ctx)
-            .run_number::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result = both_number(|| expr.evaluator(&ctx)).unwrap();
         assert!((result - 2.5).abs() < 0.001);
     }
 
@@ -1332,7 +1713,8 @@ mod tests {
         let mut nav = RoXmlNavigator::new(&doc);
         nav.move_to_first_child(); // move to <root>
 
-        let result = expr.evaluator(&ctx).run_with_node(nav).unwrap();
+        let result =
+            both_with_node(|| expr.evaluator(&ctx), nav, &mut XPathSession::new()).unwrap();
         assert_eq!(result.len(), 1);
     }
 
@@ -1345,14 +1727,8 @@ mod tests {
         let expr2 = expr1.clone();
 
         // Both should evaluate to the same result
-        let result1 = expr1
-            .evaluator(&ctx)
-            .run_number::<RoXmlNavigator<'static>>()
-            .unwrap();
-        let result2 = expr2
-            .evaluator(&ctx)
-            .run_number::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result1 = both_number(|| expr1.evaluator(&ctx)).unwrap();
+        let result2 = both_number(|| expr2.evaluator(&ctx)).unwrap();
 
         assert_eq!(result1, result2);
     }
@@ -1378,26 +1754,11 @@ mod tests {
         let expr = XPathExpr::compile_with_vars("$x * 2", &ctx, &["x"]).unwrap();
 
         // Evaluate multiple times with different values
-        let result1 = expr
-            .evaluator(&ctx)
-            .with_variable("x", 5)
-            .unwrap()
-            .run_number::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result1 = both_number(|| expr.evaluator(&ctx).with_variable("x", 5).unwrap()).unwrap();
 
-        let result2 = expr
-            .evaluator(&ctx)
-            .with_variable("x", 10)
-            .unwrap()
-            .run_number::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result2 = both_number(|| expr.evaluator(&ctx).with_variable("x", 10).unwrap()).unwrap();
 
-        let result3 = expr
-            .evaluator(&ctx)
-            .with_variable("x", 21)
-            .unwrap()
-            .run_number::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result3 = both_number(|| expr.evaluator(&ctx).with_variable("x", 21).unwrap()).unwrap();
 
         assert_eq!(result1, 10.0);
         assert_eq!(result2, 20.0);
@@ -1437,12 +1798,8 @@ mod tests {
         let expr = XPathExpr::compile_with_vars("$my:value + 1", &ctx, &["my:value"]).unwrap();
 
         // Set the prefixed variable
-        let result = expr
-            .evaluator(&ctx)
-            .with_variable("my:value", 41)
-            .unwrap()
-            .run_number::<RoXmlNavigator<'static>>()
-            .unwrap();
+        let result =
+            both_number(|| expr.evaluator(&ctx).with_variable("my:value", 41).unwrap()).unwrap();
 
         assert_eq!(result, 42.0);
     }
@@ -1457,17 +1814,18 @@ mod tests {
         let expr = XPathExpr::compile_with_vars("count($items)", &ctx, &["items"]).unwrap();
 
         // Use run_with to bind a sequence
-        let result = expr
-            .evaluator(&ctx)
-            .run_with::<RoXmlNavigator<'static>, _>(|eval| {
+        let result = both_with(
+            || expr.evaluator(&ctx),
+            |eval| {
                 let seq = XPathValue::from_sequence(vec![
                     XmlItem::Atomic(XmlValue::integer(1.into())),
                     XmlItem::Atomic(XmlValue::integer(2.into())),
                     XmlItem::Atomic(XmlValue::integer(3.into())),
                 ]);
                 eval.set_variable_by_name("items", seq).unwrap();
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
         // count() should return 3
         assert_eq!(
@@ -1484,13 +1842,14 @@ mod tests {
         let expr = XPathExpr::compile_with_vars("empty($items)", &ctx, &["items"]).unwrap();
 
         // Use run_with to bind an empty sequence
-        let result = expr
-            .evaluator(&ctx)
-            .run_with::<RoXmlNavigator<'static>, _>(|eval| {
+        let result = both_with(
+            || expr.evaluator(&ctx),
+            |eval| {
                 eval.set_variable_by_name("items", XPathValue::empty())
                     .unwrap();
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
         // empty() should return true for empty sequence
         assert_eq!(result.as_bool(), Some(true));
@@ -1611,11 +1970,8 @@ mod tests {
         let names = NameTable::new();
         let ctx = XPathContext::new(&names);
         let number = |expr: &str| {
-            XPathExpr::compile(expr, &ctx)
-                .unwrap()
-                .evaluator(&ctx)
-                .run_number::<RoXmlNavigator<'static>>()
-                .unwrap()
+            let expr = XPathExpr::compile(expr, &ctx).unwrap();
+            both_number(|| expr.evaluator(&ctx)).unwrap()
         };
         for s in ["inf", "Infinity", "-infinity", "nan", "1_0", "\u{a0}1"] {
             assert!(number(&format!("'{s}'")).is_nan(), "{s:?}");
@@ -1710,3 +2066,7 @@ mod tests {
         assert!(dynamic.get_variable(0).is_none() && dynamic.get_variable(1).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "api_session_tests.rs"]
+mod session_tests;
