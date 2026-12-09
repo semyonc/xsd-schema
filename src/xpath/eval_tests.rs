@@ -7041,12 +7041,22 @@ mod positional_predicate_tests {
         xpath10: bool,
         counter: Option<&FocusCalls>,
     ) -> Result<String, XPathError> {
+        evaluate_on(DOC, expr, xpath10, counter)
+    }
+
+    /// Evaluate `expr` over the document `xml`.
+    fn evaluate_on(
+        xml: &str,
+        expr: &str,
+        xpath10: bool,
+        counter: Option<&FocusCalls>,
+    ) -> Result<String, XPathError> {
         let names = NameTable::new();
         let arena = bumpalo::Bump::new();
         let doc =
             BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
                 .expect("builder")
-                .build_bytes(DOC.as_bytes())
+                .build_bytes(xml.as_bytes())
                 .expect("parse xml");
         let catalog = XPath10Catalog;
         let ctx = if xpath10 {
@@ -7172,6 +7182,96 @@ mod positional_predicate_tests {
                 })
                 .unwrap_or_else(|e| panic!("{expr}: {e}"));
             assert_eq!(render(value), want, "{expr}");
+        }
+    }
+
+    /// Elements named by their `id`, with an `s` that has no `e`.
+    const AXES_DOC: &str = concat!(
+        r#"<r id="r"><s id="s1"><e id="e1"/><e id="e2" k="1"/>"#,
+        r#"<e id="e3"><f id="f1"/><f id="f2"/></e></s>"#,
+        r#"<s id="s2"><e id="e4" k="1"/><e id="e5"/></s><s id="s3"/></r>"#,
+    );
+
+    /// `(path, ids)`: the `id` of each node the path selects. A predicate of
+    /// a step counts in what the axis gives one context node, in the axis's
+    /// order — reverse document order on a reverse axis — whether the step
+    /// has one context node (where the axis stops at the position it needs)
+    /// or several.
+    const AXES: &[(&str, &str)] = &[
+        // One context node.
+        ("/r/s[1]/e[1]", "e1"),
+        ("/r/s[1]/e[2]", "e2"),
+        ("/r/s[1]/e[3]", "e3"),
+        ("/r/s[1]/e[4]", ""),
+        ("/r/s[1]/e[0]", ""),
+        ("/r/s[1]/e[last()]", "e3"),
+        ("/r/s[1]/e[position() = 2]", "e2"),
+        ("/r/s[3]/e[1]", ""),
+        ("/r/s[3]/e[last()]", ""),
+        ("/r/descendant::e[4]", "e4"),
+        ("/r/descendant::*[5]", "f1"),
+        ("/r/descendant::*[last()]", "s3"),
+        ("/r/descendant-or-self::*[1]", "r"),
+        ("//f[@id = 'f2']/preceding-sibling::*[1]", "f1"),
+        ("//e[@id = 'e5']/preceding-sibling::*[1]", "e4"),
+        ("//e[@id = 'e3']/preceding-sibling::*[last()]", "e1"),
+        ("//e[@id = 'e5']/preceding::*[1]", "e4"),
+        ("//e[@id = 'e5']/preceding::*[2]", "f2"),
+        ("//e[@id = 'e5']/preceding::*[last()]", "s1"),
+        ("//f[@id = 'f1']/ancestor::*[1]", "e3"),
+        ("//f[@id = 'f1']/ancestor::*[2]", "s1"),
+        ("//f[@id = 'f1']/ancestor::*[last()]", "r"),
+        ("//f[@id = 'f1']/ancestor::*[9]", ""),
+        ("//f[@id = 'f1']/ancestor-or-self::*[1]", "f1"),
+        ("//f[@id = 'f1']/parent::*[1]", "e3"),
+        ("//f[@id = 'f1']/self::*[1]", "f1"),
+        ("//e[@id = 'e2']/following::*[1]", "e3"),
+        ("//e[@id = 'e2']/following::*[3]", "f2"),
+        ("//e[@id = 'e2']/following::*[last()]", "s3"),
+        ("//e[@id = 'e1']/following-sibling::*[2]", "e3"),
+        ("//e[@id = 'e1']/following-sibling::*[last()]", "e3"),
+        ("count(/r/s[1]/e[2]/@*[2])", "1"),
+        ("count(/r/s[1]/e[2]/@*[3])", "0"),
+        // A predicate after a positional one, one context node.
+        ("/r/s[1]/e[2][@k]", "e2"),
+        ("/r/s[1]/e[3][@k]", ""),
+        ("/r/s[1]/e[2][1]", "e2"),
+        ("/r/s[1]/e[2][2]", ""),
+        ("/r/s[1]/e[last()][last()]", "e3"),
+        ("/r/s[1]/e[@k][1]", "e2"),
+        // Several context nodes: one selection per context node.
+        ("/r/s/e[1]", "e1 e4"),
+        ("/r/s/e[2]", "e2 e5"),
+        ("/r/s/e[3]", "e3"),
+        ("/r/s/e[last()]", "e3 e5"),
+        ("/r/s/e[position() = 1]", "e1 e4"),
+        ("/r/s/descendant::*[2]", "e2 e5"),
+        ("//e/preceding-sibling::*[1]", "e1 e2 e4"),
+        ("//e/following-sibling::*[1]", "e2 e3 e5"),
+        ("//f/ancestor::*[1]", "e3"),
+        ("//f/ancestor::*[last()]", "r"),
+        ("//e/ancestor::*[1]", "s1 s2"),
+        ("/r/s/e[1][@k]", "e4"),
+        ("/r/s/e[@k][1]", "e2 e4"),
+        ("/r/s/e[2][1]", "e2 e5"),
+        ("/r/s/e[1][2]", ""),
+        ("/r/s/e[last()][1]", "e3 e5"),
+        ("/r/s/e[last()][@k]", ""),
+        ("/r/s/e[@k]", "e2 e4"),
+        ("/r/s/e[position() > 1]", "e2 e3 e5"),
+    ];
+
+    #[test]
+    fn a_positional_predicate_of_a_step_counts_per_context_node_in_axis_order() {
+        for &(path, want) in AXES {
+            let expr = if path.starts_with("count(") {
+                path.to_string()
+            } else {
+                format!("string-join(for $n in {path} return string($n/@id), ' ')")
+            };
+            let got =
+                evaluate_on(AXES_DOC, &expr, false, None).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(got, want, "{path}");
         }
     }
 }
