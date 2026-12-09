@@ -67,6 +67,17 @@ impl Plan {
     /// The plan does not borrow it and cannot notice a change: a set changed
     /// afterwards is another set.
     ///
+    /// Building costs time and memory at start-up, which each document the
+    /// tables answer pays back in part (it costs `check` instead of the
+    /// dynamic validator). For the three real schemas the guide *Generated
+    /// Validation* measures (section "A plan built at start-up"), in a
+    /// release build, it took from half the set's compile time to more than
+    /// ten times it (2.5 ms for FatturaPA 1.2, 15 ms for UBL 2.1 Invoice,
+    /// 153 ms for NF-e 4.00), the plan held 0.23 to 1.62 MB, and it had paid
+    /// for itself after 79 to 624 documents the size of an invoice, or 2 to 9
+    /// large ones. [`build_for_roots`](Self::build_for_roots) of one root cost
+    /// the same there.
+    ///
     /// # Errors
     ///
     /// [`PlanError::NeedsXsd11`]: `set` is an XSD 1.1 set and this build has

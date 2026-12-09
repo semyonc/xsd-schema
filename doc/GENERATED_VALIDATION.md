@@ -741,6 +741,57 @@ Three things to keep in mind:
   that falls back: compile one per worker, from the same documents, as a
   generated module does.
 
+### What a plan costs
+
+Building the tables costs time and memory at start-up, and each document
+they answer pays some of it back: it costs `check` instead of the dynamic
+validator. Measured on the machine of the [table
+above](#what-it-gives-and-what-it-costs) (a release build with `plan-build`
+and without `xsd11`), on the schema of the example and on the schemas and
+documents of that table, all of which the tables answer `Valid`:
+
+| | The example | NF-e 4.00 | FatturaPA 1.2 | UBL 2.1 Invoice |
+| --- | ---: | ---: | ---: | ---: |
+| Compiling the `SchemaSet` | 0.04–0.06 ms | 13.2–13.3 ms | 2.8–2.9 ms | 29.3–29.8 ms |
+| `Plan::build_for_roots`, one root | 0.03–0.05 ms | 152–153 ms | 2.5 ms | 15.1–15.3 ms |
+| Pattern steps with a table | 0 | 85 | 30 | 0 |
+| Heap the plan holds | 1.6 KB | 1.62 MB | 0.23 MB | 1.06 MB |
+| Heap at its highest while the plan is built, above the start | 16 KB | 7.5 MB | 1.07 MB | 3.2 MB |
+| Heap the compiled set holds, for comparison | 0.11 MB | 15.3 MB | 1.50 MB | 13.5 MB |
+| Small document | 53 B | 12 KB | 5.8 KB | 19.6 KB |
+| `plan.check` of it | 0.3 µs | 0.050–0.053 ms | 0.018 ms | 0.057 ms |
+| The dynamic validator over it | 1.4 µs | 0.335 ms | 0.050 ms | 0.213 ms |
+| **The plan has paid for itself after** | **20–44 documents** | **544–624** | **79–81** | **98–107** |
+| Large document | | 762 KB | 324 KB | 1.88 MB |
+| `plan.check` of it | | 3.85–3.86 ms | 1.00–1.01 ms | 5.39–5.41 ms |
+| The dynamic validator over it | | 25.6–25.7 ms | 2.64–2.65 ms | 19.9 ms |
+| **The plan has paid for itself after** | | **8–9 documents** | **2** | **2** |
+
+How the figures were taken. A time range is the fastest and the median run:
+the set was compiled 22 times and each plan built 11 times, each time over a
+freshly compiled set; `check` and the dynamic validator (a `SchemaValidator`
+made once, then a run per document, as in the example) ran in 9 batches of at
+least 150 ms each, after three warm-up calls. The heap rows come from a
+counting allocator: what dropping the plan or the set frees, and the highest
+the heap rose above its level when the first build over the set started. That
+build also leaves in the set the facets it computed for the simple types (0.89
+MB for NF-e), which the dynamic validator computes and keeps too as it meets
+them. A plan has paid for itself after the build divided by what each document
+saves (the dynamic validator less `check`), rounded up: one end of a range
+from the median times, the other from instruction counts (`/usr/bin/time -l`,
+the difference between a process that runs the operation a number of times and
+one that runs it none), which decide where two times are within a few percent.
+`Plan::build`, every global element, costs the same as `build_for_roots` for
+these schemas (within 1 % of instructions) and its plan answers as fast.
+
+So a plan of one of these schemas has paid for itself after about a hundred
+documents the size of an invoice, or some 600 for NF-e, whose build takes more
+than ten times its compile; over large documents, after a few. A document the
+tables leave to the dynamic validator saves nothing: it costs `check` up to
+where it stopped, on top of the dynamic validation. A program that validates
+fewer documents of a schema than that in its lifetime is better served by the
+dynamic validator alone.
+
 ## When the build fails
 
 A schema that does not compile fails the build script with the schema error
