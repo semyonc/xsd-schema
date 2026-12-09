@@ -174,6 +174,7 @@ fn validate_applicable_facets(
                 check(facets.length.is_some(), FacetKind::Length);
                 check(facets.min_length.is_some(), FacetKind::MinLength);
                 check(facets.max_length.is_some(), FacetKind::MaxLength);
+                check(facets.enumeration.is_some(), FacetKind::Enumeration);
                 check(facets.whitespace.is_some(), FacetKind::Whitespace);
                 check(facets.min_inclusive.is_some(), FacetKind::MinInclusive);
                 check(facets.max_inclusive.is_some(), FacetKind::MaxInclusive);
@@ -1435,6 +1436,7 @@ fn inapplicable_facets(
         (facets.length.is_some(), FacetKind::Length),
         (facets.min_length.is_some(), FacetKind::MinLength),
         (facets.max_length.is_some(), FacetKind::MaxLength),
+        (facets.enumeration.is_some(), FacetKind::Enumeration),
         (facets.whitespace.is_some(), FacetKind::Whitespace),
         (facets.min_inclusive.is_some(), FacetKind::MinInclusive),
         (facets.max_inclusive.is_some(), FacetKind::MaxInclusive),
@@ -1456,9 +1458,10 @@ fn inapplicable_facets(
                 FacetKind::Length
                     | FacetKind::MinLength
                     | FacetKind::MaxLength
+                    | FacetKind::Enumeration
                     | FacetKind::Whitespace
             ),
-            SimpleTypeVariety::Union => true,
+            SimpleTypeVariety::Union => *kind != FacetKind::Enumeration,
             SimpleTypeVariety::Atomic => {
                 datatype != crate::types::XmlTypeCode::AnySimpleType
                     && matches!(

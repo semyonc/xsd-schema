@@ -2580,9 +2580,25 @@ pub fn facet_applicable_for_type(facet: FacetKind, type_code: XmlTypeCode) -> Fa
             _ => NotApplicable,
         },
 
-        // Pattern and enumeration apply to all atomic types
-        Pattern | Enumeration => {
+        // Pattern applies to all atomic types
+        Pattern => {
             if type_code.is_atomic() || type_code == AnySimpleType || type_code == AnyAtomicType {
+                Applicable
+            } else {
+                NotApplicable
+            }
+        }
+
+        // Enumeration applies to all atomic types but boolean (Datatypes
+        // §4.1.5, Applicable Facets: "boolean | pattern, whiteSpace,
+        // assertions"; §3.3.2.3).
+        Enumeration => {
+            if type_code == Boolean {
+                NotApplicable
+            } else if type_code.is_atomic()
+                || type_code == AnySimpleType
+                || type_code == AnyAtomicType
+            {
                 Applicable
             } else {
                 NotApplicable
