@@ -7274,4 +7274,178 @@ mod positional_predicate_tests {
             assert_eq!(got, want, "{path}");
         }
     }
+
+    /// Evaluate `expr` over [`AXES_DOC`] with the external variables `$a`
+    /// (every `e`), `$b` (three strings), `$c` (one integer) and `$d` (empty)
+    /// set, or with none of them set for `unset`; nodes are given by `id`.
+    fn evaluate_with_variables(expr: &str, unset: bool) -> Result<String, XPathError> {
+        let names = NameTable::new();
+        let arena = bumpalo::Bump::new();
+        let doc =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(AXES_DOC.as_bytes())
+                .expect("parse xml");
+        let root = || BufferDocNavigator::new(&doc, doc.root());
+        let ctx = XPathContext::new(&names);
+        let value = |source: &str| {
+            XPathExpr::compile(source, &ctx)
+                .and_then(|e| e.evaluator(&ctx).run_with_node(root()))
+                .unwrap_or_else(|e| panic!("{source}: {e}"))
+        };
+        let variables = [
+            ("a", value("//e")),
+            ("b", value("('x', 'y', 'z')")),
+            ("c", value("42")),
+            ("d", value("()")),
+        ];
+        let expr = format!(
+            "string-join(for $n in {expr} return \
+             if ($n instance of node()) then string($n/@id) else string($n), ' ')"
+        );
+        let compiled = XPathExpr::compile_with_vars(&expr, &ctx, &["a", "b", "c", "d"])?;
+        let result = compiled
+            .evaluator(&ctx)
+            .run_with_node_and_setup(Some(root()), |e| {
+                if !unset {
+                    for (name, value) in &variables {
+                        e.set_variable_by_name(name, value.clone())
+                            .expect("declared");
+                    }
+                }
+            })?;
+        Ok(render(result))
+    }
+
+    /// Each positional predicate and the same predicate in a form that is
+    /// evaluated per item (`+ 0`) select the same items from every kind of
+    /// sequence: steps from one and from several context nodes, forward and
+    /// reverse, node and atomic filters, a range, and variables holding
+    /// nodes, atomic values, one item and none.
+    #[test]
+    fn positional_predicates_select_what_their_evaluated_forms_select() {
+        const SOURCES: &[&str] = &[
+            "/r/s/e",
+            "/r/s[1]/e",
+            "/r/s[3]/e",
+            "/r/descendant::*",
+            "//e/preceding-sibling::*",
+            "//e[@id = 'e5']/preceding::*",
+            "//f[@id = 'f1']/ancestor::*",
+            "//e[@id = 'e2']/following::*",
+            "(/r/s/e)",
+            "(1 to 7)",
+            "$a",
+            "($a)",
+            "$b",
+            "$c",
+            "$d",
+        ];
+        const PREDICATES: &[(&str, &str)] = &[
+            ("[1]", "[1 + 0]"),
+            ("[2]", "[2 + 0]"),
+            ("[3]", "[3 + 0]"),
+            ("[5]", "[5 + 0]"),
+            ("[0]", "[0 + 0]"),
+            ("[9999]", "[9999 + 0]"),
+            ("[(2)]", "[(2 + 0)]"),
+            ("[last()]", "[last() + 0]"),
+            ("[position() = 2]", "[position() = 2 + 0]"),
+            ("[3 = position()]", "[3 + 0 = position()]"),
+            ("[position() eq 1]", "[position() eq 1 + 0]"),
+            ("[2][1]", "[2 + 0][1 + 0]"),
+            ("[1][2]", "[1 + 0][2 + 0]"),
+            ("[last()][1]", "[last() + 0][1 + 0]"),
+            ("[position() > 1][1]", "[position() > 1][1 + 0]"),
+            ("[position() > 1][last()]", "[position() > 1][last() + 0]"),
+        ];
+        let outcome = |expr: &str| match evaluate_with_variables(expr, false) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(e.error_code()),
+        };
+        let mut selected = 0;
+        for source in SOURCES {
+            for (shape, evaluated) in PREDICATES {
+                let fast = outcome(&format!("{source}{shape}"));
+                let general = outcome(&format!("{source}{evaluated}"));
+                assert_eq!(fast, general, "{source}{shape} against {source}{evaluated}");
+                if fast.as_ref().is_ok_and(|v| !v.is_empty()) {
+                    selected += 1;
+                }
+            }
+        }
+        // Most pairs select something: the comparison is not of empty results.
+        assert!(selected > 100, "{selected} non-empty selections");
+    }
+
+    /// A positional predicate on a variable reads it where it is bound; the
+    /// results, and the errors of a variable that is not set, are those of
+    /// the variable read whole.
+    #[test]
+    fn a_positional_predicate_on_a_variable_selects_from_its_value() {
+        for (expr, want) in [
+            ("$a[1]", "e1"),
+            ("$a[5]", "e5"),
+            ("$a[6]", ""),
+            ("$a[last()]", "e5"),
+            ("$a[position() = 4]", "e4"),
+            ("$a[2][@k]", "e2"),
+            ("$a[3][@k]", ""),
+            ("$a[@k][last()]", "e4"),
+            ("($a)[2]", "e2"),
+            ("$b[2]", "y"),
+            ("$b[last()]", "z"),
+            ("$c[1]", "42"),
+            ("$c[2]", ""),
+            ("$d[1]", ""),
+            ("$d[last()]", ""),
+            ("for $x in $a return $x[1]", "e1 e2 e3 e4 e5"),
+        ] {
+            let got =
+                evaluate_with_variables(expr, false).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got, want, "{expr}");
+        }
+        // Not set: the error, message included, of the variable read whole.
+        let unset = evaluate_with_variables("$a", true).unwrap_err().to_string();
+        assert!(unset.contains("XPDY0002"), "{unset}");
+        for expr in ["$a[1]", "$a[last()]", "($a)[2]", "$a[1][@k]"] {
+            let got = evaluate_with_variables(expr, true).unwrap_err().to_string();
+            assert_eq!(got, unset, "{expr}");
+        }
+    }
+
+    /// A variable reference that was never bound to a slot (a tree built
+    /// without the binder) is the same internal error with a positional
+    /// predicate as without one.
+    #[test]
+    fn an_unbound_variable_reference_is_the_same_error_under_a_predicate() {
+        use crate::xpath::arena::{AstArena, SourceSpan};
+        use crate::xpath::ast::{AstNode, FilterExprNode, ValueNode, VarRefNode};
+        use crate::xpath::eval::eval_node;
+
+        let span = SourceSpan::new(0, 0);
+        let mut arena = AstArena::new();
+        let var = arena.add(AstNode::VarRef(VarRefNode::new(
+            String::new(),
+            "a".to_string(),
+            span,
+        )));
+        let one = arena.add(AstNode::Value(ValueNode::Integer("1".to_string())));
+        let filter = arena.add(AstNode::FilterExpr(FilterExprNode::new(
+            var,
+            vec![one],
+            span,
+        )));
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        let mut dynamic: DynamicContext<'_, BufferDocNavigator<'_>> = DynamicContext::new(&ctx, 0);
+        let mut error = |id| match eval_node(&arena, id, &mut dynamic) {
+            Ok(_) => panic!("node {id} evaluated without its variable"),
+            Err(e) => e.to_string(),
+        };
+        let whole = error(var);
+        let filtered = error(filter);
+        assert!(whole.contains("not bound"), "{whole}");
+        assert_eq!(filtered, whole);
+    }
 }

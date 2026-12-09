@@ -24,7 +24,7 @@ use crate::xpath::arena::{AstArena, AstNodeId};
 use crate::xpath::ast::{
     AstNode, Axis, BinaryOpKind, FilterExprNode, ForBinding, ForNode, ItemTypeNode,
     NodeTest as AstNodeTest, OccurrenceIndicator, PathExprNode, PathStepNode, QuantifiedNode,
-    QuantifierKind, TypeExprKind, TypeExprNode, ValueNode,
+    QuantifierKind, TypeExprKind, TypeExprNode, ValueNode, VarRefNode,
 };
 use crate::xpath::axis_iterators::{
     AncestorAxis, AttributeAxis, ChildAxis, DescendantNodeIterator, FollowingNodeIterator,
@@ -140,18 +140,7 @@ pub fn eval_node<N: DomNavigator>(
             }
         }
 
-        AstNode::VarRef(var_ref) => {
-            // Get the variable value from the context
-            let slot = var_ref
-                .slot
-                .ok_or_else(|| XPathError::Internal("Variable reference not bound".to_string()))?;
-
-            ctx.get_variable(slot)
-                .cloned()
-                .ok_or_else(|| XPathError::XPDY0002 {
-                    message: format!("Variable ${} is not set", var_ref.local_name),
-                })
-        }
+        AstNode::VarRef(var_ref) => variable_value(ctx, var_ref).cloned(),
 
         AstNode::If(if_node) => {
             // Evaluate condition and return appropriate branch
@@ -1933,19 +1922,57 @@ fn eval_filter_expr<N: DomNavigator>(
     filter_expr: &FilterExprNode,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<XPathValue<N>, XPathError> {
-    // Evaluate the base expression
-    let base_value = eval_node(arena, filter_expr.base, ctx)?;
-
     // If no predicates, return base value directly
     if filter_expr.predicates.is_empty() {
-        return Ok(base_value);
+        return eval_node(arena, filter_expr.base, ctx);
     }
 
-    // Apply predicates
-    let items = base_value.into_vec();
     let shapes = PredicateShapes::of(arena, &filter_expr.predicates);
+
+    // `$v[n]`, `$v[last()]`: the variable's value is read where it is bound,
+    // and only the item the first predicate keeps is copied, not the whole
+    // sequence.
+    if let (Some(first), AstNode::VarRef(var_ref)) = (
+        shapes.get(0),
+        arena.get(unwrap_operand(arena, filter_expr.base)),
+    ) {
+        let picked = {
+            let items = variable_value(ctx, var_ref)?.as_slice();
+            first.index(items.len()).map(|i| items[i].clone())
+        };
+        let Some(item) = picked else {
+            return Ok(XPathValue::empty());
+        };
+        if filter_expr.predicates.len() == 1 {
+            return Ok(XPathValue::from_item(item));
+        }
+        let filtered =
+            eval_predicates(arena, &filter_expr.predicates, &shapes, 1, ctx, vec![item])?;
+        return Ok(XPathValue::from_sequence(filtered));
+    }
+
+    // Evaluate the base expression, then apply predicates
+    let items = eval_node(arena, filter_expr.base, ctx)?.into_vec();
     let filtered = eval_predicates(arena, &filter_expr.predicates, &shapes, 0, ctx, items)?;
     Ok(XPathValue::from_sequence(filtered))
+}
+
+/// The value bound to the variable `var_ref` refers to.
+///
+/// # Errors
+///
+/// `Internal` when the reference was never bound to a slot, and XPDY0002 when
+/// its slot holds no value (an external variable that was not set).
+fn variable_value<'c, N: DomNavigator>(
+    ctx: &'c DynamicContext<'_, N>,
+    var_ref: &VarRefNode,
+) -> Result<&'c XPathValue<N>, XPathError> {
+    let slot = var_ref
+        .slot
+        .ok_or_else(|| XPathError::Internal("Variable reference not bound".to_string()))?;
+    ctx.get_variable(slot).ok_or_else(|| XPathError::XPDY0002 {
+        message: format!("Variable ${} is not set", var_ref.local_name),
+    })
 }
 
 /// Evaluate predicates on a sequence of items.
@@ -2136,8 +2163,9 @@ fn is_focus_call(node: &AstNode, which: FunctionId) -> bool {
 
 /// Look through the wrappers that evaluate to their one operand: an `Expr` of
 /// one item, and a relative `PathExpr` whose one step is a literal, a function
-/// call or an `Expr` (a primary, which [`eval_path_expr`] evaluates once with
-/// the outer focus). At most [`POSITIONAL_WRAPPERS`] of them.
+/// call, a variable reference or an `Expr` (a primary, which
+/// [`eval_path_expr`] evaluates once with the outer focus). At most
+/// [`POSITIONAL_WRAPPERS`] of them.
 fn unwrap_operand(arena: &AstArena, mut id: AstNodeId) -> AstNodeId {
     for _ in 0..POSITIONAL_WRAPPERS {
         id = match arena.get(id) {
@@ -2147,7 +2175,10 @@ fn unwrap_operand(arena: &AstArena, mut id: AstNodeId) -> AstNodeId {
                     && path.steps.len() == 1
                     && matches!(
                         arena.get(path.steps[0]),
-                        AstNode::Value(_) | AstNode::FunctionCall(_) | AstNode::Expr(_)
+                        AstNode::Value(_)
+                            | AstNode::FunctionCall(_)
+                            | AstNode::VarRef(_)
+                            | AstNode::Expr(_)
                     ) =>
             {
                 path.steps[0]
