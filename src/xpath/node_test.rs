@@ -5,6 +5,7 @@
 
 use crate::ids::{NameId, TypeKey};
 use crate::namespace::qname::QualifiedName;
+use crate::namespace::table::NameTable;
 use crate::types::sequence::TypeTest;
 use crate::types::{ItemType, NameTest, SequenceType, XmlTypeCode};
 use crate::xpath::ast::{Axis, ItemTypeNode, KindTest};
@@ -76,59 +77,147 @@ pub fn matches_name_test<N: DomNavigator>(
     nav: &N,
     ctx: &XPathContext<'_>,
 ) -> bool {
-    // A namespace node has a name too: its prefix, in no namespace (XDM §6.4).
-    // A name test on the `namespace::` axis therefore selects by prefix, and
-    // `*` selects every namespace node — the principal node kind of that axis
-    // is namespace, not element.
-    if nav.node_type() == DomNodeType::Namespace {
-        return matches_namespace_name_test(test, nav, ctx);
-    }
-    if nav.node_type() != DomNodeType::Element && nav.node_type() != DomNodeType::Attribute {
-        return false;
+    // A name the table does not hold matches no node.
+    ResolvedNameTest::resolve(test, ctx.names).is_some_and(|test| test.matches(nav))
+}
+
+/// A name test with its names looked up in the name table, so that applying
+/// it to a node compares strings only.
+///
+/// A path step applies one node test to every node its axis yields; it
+/// resolves the names once, when the step starts ([`StepNodeTest`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ResolvedNameTest<'n> {
+    /// `*`.
+    Wildcard,
+    /// `*:local`, by its local name.
+    NamespaceWildcard(&'n str),
+    /// `prefix:*`, by its namespace URI.
+    LocalWildcard(&'n str),
+    /// A QName: its local name and namespace URI, `None` for no namespace.
+    QName {
+        local: &'n str,
+        namespace: Option<&'n str>,
+    },
+}
+
+impl<'n> ResolvedNameTest<'n> {
+    /// `test` with its names resolved in `names`, or `None` when one of them
+    /// is not there.
+    pub(crate) fn resolve(test: &NameTest, names: &'n NameTable) -> Option<Self> {
+        Some(match test {
+            NameTest::Wildcard => Self::Wildcard,
+            NameTest::NamespaceWildcard(local) => {
+                Self::NamespaceWildcard(names.try_resolve_ref(*local)?)
+            }
+            NameTest::LocalWildcard(namespace) => {
+                Self::LocalWildcard(names.try_resolve_ref(*namespace)?)
+            }
+            NameTest::QName(qname) => Self::QName {
+                local: names.try_resolve_ref(qname.local_name)?,
+                namespace: match qname.namespace_uri {
+                    Some(namespace) => Some(names.try_resolve_ref(namespace)?),
+                    None => None,
+                },
+            },
+        })
     }
 
-    match test {
-        NameTest::Wildcard => true,
-        NameTest::NamespaceWildcard(local_id) => {
-            // *:local - match any namespace with specific local name
-            match ctx.names.try_resolve_ref(*local_id) {
-                Some(local) => nav.local_name() == local,
-                None => false,
-            }
+    /// Whether `nav` has this name (XPath 2.0 §3.2.1.2): an element or an
+    /// attribute by its expanded QName.
+    ///
+    /// A namespace node has a name too: its prefix, in no namespace (XDM
+    /// §6.4). A name test on the `namespace::` axis therefore selects by
+    /// prefix, and `*` selects every namespace node — the principal node kind
+    /// of that axis is namespace, not element. No other node has a name a name
+    /// test selects.
+    pub(crate) fn matches<N: DomNavigator>(&self, nav: &N) -> bool {
+        match nav.node_type() {
+            DomNodeType::Element | DomNodeType::Attribute => match *self {
+                Self::Wildcard => true,
+                Self::NamespaceWildcard(local) => nav.local_name() == local,
+                Self::LocalWildcard(namespace) => nav.namespace_uri() == namespace,
+                Self::QName { local, namespace } => {
+                    nav.local_name() == local && nav.namespace_uri() == namespace.unwrap_or("")
+                }
+            },
+            DomNodeType::Namespace => match *self {
+                Self::Wildcard => true,
+                // `*:local` — a namespace node is in no namespace, so this is
+                // just the prefix test.
+                Self::NamespaceWildcard(local) => nav.local_name() == local,
+                // `prefix:*` — no namespace node is in a namespace.
+                Self::LocalWildcard(_) => false,
+                // A QName selects the namespace node whose prefix it is; a
+                // prefixed name never matches, because the name is in no
+                // namespace.
+                Self::QName { local, namespace } => {
+                    namespace.is_none() && nav.local_name() == local
+                }
+            },
+            _ => false,
         }
-        NameTest::LocalWildcard(ns_id) => {
-            // prefix:* - match any local name in specific namespace
-            match ctx.names.try_resolve_ref(*ns_id) {
-                Some(ns) => nav.namespace_uri() == ns,
-                None => false,
-            }
-        }
-        NameTest::QName(qname) => qname_matches(qname, nav, ctx),
     }
 }
 
-/// A name test applied to a namespace node, whose name is its prefix.
-fn matches_namespace_name_test<N: DomNavigator>(
-    test: &NameTest,
-    nav: &N,
-    ctx: &XPathContext<'_>,
-) -> bool {
-    match test {
-        NameTest::Wildcard => true,
-        // `*:local` — a namespace node is in no namespace, so this is just the
-        // prefix test.
-        NameTest::NamespaceWildcard(local_id) => match ctx.names.try_resolve_ref(*local_id) {
-            Some(local) => nav.local_name() == local,
-            None => false,
-        },
-        // `prefix:*` — no namespace node is in a namespace.
-        NameTest::LocalWildcard(_) => false,
-        // A QName selects the namespace node whose prefix it is; a prefixed
-        // name never matches, because the name is in no namespace.
-        NameTest::QName(qname) => match ctx.names.try_resolve_ref(qname.local_name) {
-            Some(local) => qname.namespace_uri.is_none() && nav.local_name() == local,
-            None => false,
-        },
+/// The node test of a path step, with the names of its name test resolved
+/// once for every node the step tests.
+///
+/// It answers what [`NodeTest::matches`] answers. A name test, and the name of
+/// an `element(N, …)` or `attribute(N, …)` test, is compared as strings
+/// resolved when the step starts, instead of looking both names up in the
+/// name table for each node. When a name is not in the table at that moment,
+/// every node goes through [`NodeTest::matches`].
+#[derive(Debug, Clone)]
+pub(crate) struct StepNodeTest<'n> {
+    test: NodeTest,
+    name: Option<ResolvedNameTest<'n>>,
+}
+
+impl<'n> StepNodeTest<'n> {
+    pub(crate) fn new(test: NodeTest, names: &'n NameTable) -> Self {
+        let name = match &test {
+            NodeTest::Name(name) => Some(name),
+            NodeTest::Type(sequence) => match &sequence.item_type {
+                ItemType::Element {
+                    name: Some(name), ..
+                }
+                | ItemType::Attribute {
+                    name: Some(name), ..
+                } => Some(name),
+                _ => None,
+            },
+        };
+        let name = name.and_then(|name| ResolvedNameTest::resolve(name, names));
+        Self { test, name }
+    }
+
+    pub(crate) fn matches<N: DomNavigator>(&self, nav: &N, ctx: &XPathContext<'_>) -> bool {
+        let Some(name) = &self.name else {
+            return self.test.matches(nav, ctx);
+        };
+        match &self.test {
+            NodeTest::Name(_) => name.matches(nav),
+            // `matches_element_test` and `matches_attribute_test`, with the
+            // name already resolved.
+            NodeTest::Type(sequence) => match &sequence.item_type {
+                ItemType::Element {
+                    type_test,
+                    nillable,
+                    ..
+                } => {
+                    nav.node_type() == DomNodeType::Element
+                        && name.matches(nav)
+                        && element_type_matches(nav, type_test.as_ref(), *nillable, ctx)
+                }
+                ItemType::Attribute { type_test, .. } => {
+                    nav.node_type() == DomNodeType::Attribute
+                        && name.matches(nav)
+                        && attribute_type_matches(nav, type_test.as_ref(), ctx)
+                }
+                _ => self.test.matches(nav, ctx),
+            },
+        }
     }
 }
 
@@ -200,6 +289,16 @@ pub(crate) fn matches_element_test<N: DomNavigator>(
             return false;
         }
     }
+    element_type_matches(nav, type_test, nillable, ctx)
+}
+
+/// The type part of an element test, for an element node whose name matched.
+fn element_type_matches<N: DomNavigator>(
+    nav: &N,
+    type_test: Option<&TypeTest>,
+    nillable: bool,
+    ctx: &XPathContext<'_>,
+) -> bool {
     let Some(type_test) = type_test else {
         return true;
     };
@@ -228,6 +327,16 @@ pub(crate) fn matches_attribute_test<N: DomNavigator>(
             return false;
         }
     }
+    attribute_type_matches(nav, type_test, ctx)
+}
+
+/// The type part of an attribute test, for an attribute node whose name
+/// matched.
+fn attribute_type_matches<N: DomNavigator>(
+    nav: &N,
+    type_test: Option<&TypeTest>,
+    ctx: &XPathContext<'_>,
+) -> bool {
     match type_test {
         Some(type_test) => derives_from_type_test(nav, type_test, false, ctx),
         None => true,

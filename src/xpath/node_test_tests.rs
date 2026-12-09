@@ -2191,3 +2191,351 @@ fn a_member_type_does_not_derive_from_its_union() {
         );
     }
 }
+
+// ── Name tests on every node ────────────────────────────────────────────────
+//
+// A document with a default namespace, two prefixes for one namespace, an
+// undeclared default, attributes with and without a namespace, `xml:lang`,
+// namespace nodes, text, comments, and processing instructions whose target
+// is also an element name in the document.
+
+const NAME_TEST_DOC: &str = concat!(
+    r#"<?item pi-before?><!--c0-->"#,
+    r#"<r xmlns="urn:d" xmlns:p="urn:p" xmlns:q="urn:p" a="1" p:a="2">"#,
+    r#"<item id="1"><name>n</name></item>"#,
+    r#"<p:item q:id="2" id="3"/>"#,
+    r#"<item xmlns="">plain<?item data?><name/></item>"#,
+    r#"<q:other xml:lang="en"/>"#,
+    r#"<p xmlns:z="urn:z"><z:a z:a="4"/></p>"#,
+    r#"<!--c1--></r>"#,
+);
+
+const NAME_TEST_LOCALS: [&str; 12] = [
+    "item", "name", "id", "a", "p", "q", "z", "r", "lang", "xml", "other", "nope",
+];
+
+const NAME_TEST_NAMESPACES: [&str; 6] = [
+    "urn:d",
+    "urn:p",
+    "urn:z",
+    "",
+    "urn:none",
+    "http://www.w3.org/XML/1998/namespace",
+];
+
+/// A name id no table in these tests holds.
+const UNRESOLVED_NAME: crate::ids::NameId = crate::ids::NameId(u32::MAX - 1);
+
+/// Every name test over the names above, and tests naming an id the table
+/// does not hold.
+fn every_name_test(table: &NameTable) -> Vec<NameTest> {
+    let mut tests = vec![
+        NameTest::Wildcard,
+        NameTest::NamespaceWildcard(UNRESOLVED_NAME),
+        NameTest::LocalWildcard(UNRESOLVED_NAME),
+        NameTest::QName(QualifiedName::new(None, UNRESOLVED_NAME, None)),
+    ];
+    for local in NAME_TEST_LOCALS {
+        let local = table.add(local);
+        tests.push(NameTest::NamespaceWildcard(local));
+        tests.push(NameTest::QName(QualifiedName::new(None, local, None)));
+        tests.push(NameTest::QName(QualifiedName::new(
+            Some(UNRESOLVED_NAME),
+            local,
+            None,
+        )));
+        for namespace in NAME_TEST_NAMESPACES {
+            let namespace = table.add(namespace);
+            tests.push(NameTest::QName(QualifiedName::new(
+                Some(namespace),
+                local,
+                None,
+            )));
+        }
+    }
+    for namespace in NAME_TEST_NAMESPACES {
+        tests.push(NameTest::LocalWildcard(table.add(namespace)));
+    }
+    tests
+}
+
+/// Every node under and including `root`: attributes and namespace nodes too.
+fn every_node<N: DomNavigator>(root: &N) -> Vec<N> {
+    let mut nodes = Vec::new();
+    let mut pending = vec![root.clone()];
+    while let Some(node) = pending.pop() {
+        nodes.push(node.clone());
+        let mut attribute = node.clone();
+        if attribute.move_to_first_attribute() {
+            loop {
+                nodes.push(attribute.clone());
+                if !attribute.move_to_next_attribute() {
+                    break;
+                }
+            }
+        }
+        let mut namespace = node.clone();
+        if namespace.move_to_first_namespace(crate::navigator::NamespaceAxisScope::All) {
+            loop {
+                nodes.push(namespace.clone());
+                if !namespace.move_to_next_namespace(crate::navigator::NamespaceAxisScope::All) {
+                    break;
+                }
+            }
+        }
+        let mut child = node.clone();
+        if child.move_to_first_child() {
+            loop {
+                pending.push(child.clone());
+                if !child.move_to_next_sibling() {
+                    break;
+                }
+            }
+        }
+    }
+    nodes
+}
+
+/// What a name test selects, from the node's strings (XPath 2.0 §3.2.1.2):
+/// an element or attribute by its expanded QName (`""` is no namespace), a
+/// namespace node by its name, its prefix, which is in no namespace (XDM
+/// §6.4); no other node. A test naming an id the table does not hold selects
+/// nothing.
+fn expected_name_match<N: DomNavigator>(test: &NameTest, nav: &N, table: &NameTable) -> bool {
+    let text = |id| table.try_resolve_ref(id);
+    match nav.node_type() {
+        DomNodeType::Element | DomNodeType::Attribute => match test {
+            NameTest::Wildcard => true,
+            NameTest::NamespaceWildcard(local) => text(*local) == Some(nav.local_name()),
+            NameTest::LocalWildcard(namespace) => text(*namespace) == Some(nav.namespace_uri()),
+            NameTest::QName(qname) => {
+                let namespace = match qname.namespace_uri {
+                    Some(id) => text(id),
+                    None => Some(""),
+                };
+                text(qname.local_name) == Some(nav.local_name())
+                    && namespace == Some(nav.namespace_uri())
+            }
+        },
+        DomNodeType::Namespace => match test {
+            NameTest::Wildcard => true,
+            NameTest::NamespaceWildcard(local) => text(*local) == Some(nav.local_name()),
+            NameTest::LocalWildcard(_) => false,
+            NameTest::QName(qname) => {
+                qname.namespace_uri.is_none() && text(qname.local_name) == Some(nav.local_name())
+            }
+        },
+        _ => false,
+    }
+}
+
+/// What a node test selects, from the node's kind and the name test's answer.
+type Selects = fn(DomNodeType, bool) -> bool;
+
+/// The node tests a step or a sequence type builds from `test`, each with
+/// what it selects given the name test's answer.
+fn node_tests_of(test: &NameTest) -> Vec<(NodeTest, Selects)> {
+    let element_of_any_type = ItemType::element(
+        Some(test.clone()),
+        Some(TypeTest::BuiltIn(XmlTypeCode::AnyType)),
+        false,
+    );
+    let nillable_integer_element = ItemType::element(
+        Some(test.clone()),
+        Some(TypeTest::BuiltIn(XmlTypeCode::Integer)),
+        true,
+    );
+    let untyped_attribute = ItemType::attribute(
+        Some(test.clone()),
+        Some(TypeTest::BuiltIn(XmlTypeCode::UntypedAtomic)),
+    );
+    vec![
+        (NodeTest::Name(test.clone()), |_, named| named),
+        (
+            name_test_for_principal_kind(test.clone(), DomNodeType::Element),
+            |kind, named| named && kind == DomNodeType::Element,
+        ),
+        (
+            name_test_for_principal_kind(test.clone(), DomNodeType::Attribute),
+            |kind, named| named && kind == DomNodeType::Attribute,
+        ),
+        (
+            name_test_for_principal_kind(test.clone(), DomNodeType::Namespace),
+            |_, named| named,
+        ),
+        // An untyped element derives from xs:anyType alone, an untyped
+        // attribute from xs:untypedAtomic (XPath 2.0 §2.5.4).
+        (
+            NodeTest::Type(SequenceType::one(element_of_any_type)),
+            |kind, named| named && kind == DomNodeType::Element,
+        ),
+        (
+            NodeTest::Type(SequenceType::one(nillable_integer_element)),
+            |_, _| false,
+        ),
+        (
+            NodeTest::Type(SequenceType::one(untyped_attribute)),
+            |kind, named| named && kind == DomNodeType::Attribute,
+        ),
+    ]
+}
+
+/// Checks every node test of every name test on every node of `root`.
+fn check_name_tests_on_every_node<N: DomNavigator>(
+    label: &str,
+    root: &N,
+    table: &NameTable,
+) -> usize {
+    let ctx = XPathContext::new(table);
+    let tests = every_name_test(table);
+    let nodes = every_node(root);
+    let mut selected = 0;
+    for test in &tests {
+        let resolvable = ResolvedNameTest::resolve(test, table).is_some();
+        for nav in &nodes {
+            let named = expected_name_match(test, nav, table);
+            let at = || {
+                format!(
+                    "{label}: {test:?} on {:?} {{{}}}{}",
+                    nav.node_type(),
+                    nav.namespace_uri(),
+                    nav.local_name()
+                )
+            };
+            assert_eq!(matches_name_test(test, nav, &ctx), named, "{}", at());
+            for (node_test, selects) in node_tests_of(test) {
+                let want = selects(nav.node_type(), named);
+                assert_eq!(node_test.matches(nav, &ctx), want, "{} {node_test:?}", at());
+                // A step resolves the names once; a name the table does not
+                // hold leaves the per-node path in charge.
+                let step = StepNodeTest::new(node_test.clone(), table);
+                assert_eq!(step.name.is_some(), resolvable, "{} {node_test:?}", at());
+                assert_eq!(step.matches(nav, &ctx), want, "{} step {node_test:?}", at());
+                selected += usize::from(want);
+            }
+        }
+    }
+    selected
+}
+
+#[test]
+fn name_tests_select_by_expanded_name_on_every_node() {
+    // A roxmltree document, the context's own table.
+    let doc = roxmltree::Document::parse(NAME_TEST_DOC).expect("parse xml");
+    let table = NameTable::new();
+    let selected = check_name_tests_on_every_node("roxmltree", &RoXmlNavigator::new(&doc), &table);
+    assert!(selected > 400, "{selected}");
+
+    // A buffer document over the context's table, and over a table of its own.
+    let arena = bumpalo::Bump::new();
+    let document_names = NameTable::new();
+    let buffer = crate::document::BufferDocumentBuilder::new(
+        &arena,
+        &document_names,
+        None,
+        crate::document::BufferDocumentOptions::default(),
+    )
+    .expect("builder")
+    .build_bytes(NAME_TEST_DOC.as_bytes())
+    .expect("parse xml");
+    let root = crate::document::BufferDocNavigator::new(&buffer, buffer.root());
+    let shared = check_name_tests_on_every_node("buffer, shared table", &root, &document_names);
+    let own = check_name_tests_on_every_node("buffer, own table", &root, &NameTable::new());
+    assert_eq!(shared, own);
+    assert_eq!(shared, selected);
+}
+
+/// A name test in a path step selects what a wildcard step filtered by the
+/// node's name selects, on every axis, for both navigators.
+#[test]
+fn name_test_steps_select_what_name_predicates_select() {
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::xpath::api::XPathExpr;
+
+    let pairs: [(&str, &str); 22] = [
+        ("//item", "//*[local-name() = 'item' and namespace-uri() = '']"),
+        ("//d:item", "//*[local-name() = 'item' and namespace-uri() = 'urn:d']"),
+        ("//p:item", "//*[local-name() = 'item' and namespace-uri() = 'urn:p']"),
+        ("//*:item", "//*[local-name() = 'item']"),
+        ("//p:*", "//*[namespace-uri() = 'urn:p']"),
+        ("//d:name", "//*[local-name() = 'name' and namespace-uri() = 'urn:d']"),
+        ("//@id", "//@*[local-name() = 'id' and namespace-uri() = '']"),
+        ("//@p:id", "//@*[local-name() = 'id' and namespace-uri() = 'urn:p']"),
+        ("//@*:a", "//@*[local-name() = 'a']"),
+        ("//@q:*", "//@*[namespace-uri() = 'urn:p']"),
+        ("//z:a/@z:a", "//*[local-name() = 'a']/@*[namespace-uri() = 'urn:z']"),
+        ("//namespace::p", "//namespace::*[local-name() = 'p']"),
+        ("//*/namespace::*:z", "//*/namespace::*[local-name() = 'z']"),
+        ("//d:name/ancestor-or-self::d:*", "//d:name/ancestor-or-self::*[namespace-uri() = 'urn:d']"),
+        ("//d:name/ancestor::d:item", "//d:name/ancestor::*[local-name() = 'item' and namespace-uri() = 'urn:d']"),
+        ("//node()/self::d:item", "//node()/self::*[local-name() = 'item' and namespace-uri() = 'urn:d']"),
+        ("//d:item/following::p:item", "//d:item/following::*[local-name() = 'item' and namespace-uri() = 'urn:p']"),
+        ("//p:item/preceding::d:name", "//p:item/preceding::*[local-name() = 'name' and namespace-uri() = 'urn:d']"),
+        ("//d:item/following-sibling::p:item", "//d:item/following-sibling::*[local-name() = 'item' and namespace-uri() = 'urn:p']"),
+        ("//p:item/preceding-sibling::d:item", "//p:item/preceding-sibling::*[local-name() = 'item' and namespace-uri() = 'urn:d']"),
+        ("//d:item/parent::d:r", "//d:item/parent::*[local-name() = 'r' and namespace-uri() = 'urn:d']"),
+        ("/descendant-or-self::d:r/d:item/d:name", "/descendant-or-self::*[local-name() = 'r']/*[local-name() = 'item' and namespace-uri() = 'urn:d']/*[local-name() = 'name']"),
+    ];
+    let names = NameTable::new();
+    let bindings = vec![
+        (names.add("d"), names.add("urn:d")),
+        (names.add("p"), names.add("urn:p")),
+        (names.add("q"), names.add("urn:p")),
+        (names.add("z"), names.add("urn:z")),
+    ];
+    let plain = XPathContext::new(&names).with_namespaces(NamespaceContextSnapshot {
+        default_ns: None,
+        bindings: bindings.clone(),
+    });
+    // With a default element namespace, an unprefixed element name is in it.
+    let defaulted = XPathContext::new(&names)
+        .with_namespaces(NamespaceContextSnapshot {
+            default_ns: None,
+            bindings,
+        })
+        .with_default_element_ns(names.add("urn:d"));
+
+    let doc = roxmltree::Document::parse(NAME_TEST_DOC).expect("parse xml");
+    let arena = bumpalo::Bump::new();
+    let buffer = crate::document::BufferDocumentBuilder::new(
+        &arena,
+        &names,
+        None,
+        crate::document::BufferDocumentOptions::default(),
+    )
+    .expect("builder")
+    .build_bytes(NAME_TEST_DOC.as_bytes())
+    .expect("parse xml");
+
+    fn counts<N: DomNavigator>(ctx: &XPathContext<'_>, nav: N, step: &str, filter: &str) -> String {
+        let expr = format!(
+            "concat(count({step}), ' ', count({filter}), ' ', count(({step}) | ({filter})))"
+        );
+        let compiled = XPathExpr::compile(&expr, ctx).unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let value = compiled
+            .evaluator(ctx)
+            .run_with_node(nav)
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        value
+            .into_vec()
+            .iter()
+            .filter_map(|item| item.to_owned_string())
+            .collect()
+    }
+
+    let mut selected = 0;
+    for (label, ctx, pairs) in [
+        ("no default", &plain, &pairs[..]),
+        ("default urn:d", &defaulted, &[("//item", "//*[local-name() = 'item' and namespace-uri() = 'urn:d']"), ("//@id", "//@*[local-name() = 'id' and namespace-uri() = '']"), ("//item/name", "//*[local-name() = 'item' and namespace-uri() = 'urn:d']/*[local-name() = 'name' and namespace-uri() = 'urn:d']")][..]),
+    ] {
+        for (step, filter) in pairs {
+            let roxml = counts(ctx, RoXmlNavigator::new(&doc), step, filter);
+            let buffered = counts(ctx, crate::document::BufferDocNavigator::new(&buffer, buffer.root()), step, filter);
+            let n: Vec<&str> = roxml.split(' ').collect();
+            assert!(n[0] == n[1] && n[1] == n[2], "{label} {step}: {roxml}");
+            assert_eq!(buffered, roxml, "{label} {step}");
+            selected += n[0].parse::<usize>().unwrap();
+        }
+    }
+    assert!(selected > 30, "{selected}");
+}
