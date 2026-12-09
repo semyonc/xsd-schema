@@ -13,7 +13,7 @@ use crate::parser::frames::{
     WildcardNamespace, WildcardResult,
 };
 use crate::parser::location::SourceRef;
-use crate::schema::model::{DefaultOpenContent, XsdVersion};
+use crate::schema::model::{DefaultOpenContent, DerivationSet, XsdVersion};
 use crate::schema::wildcard::{ElementWildcard, NamespaceConstraint as SchemaNamespaceConstraint};
 #[cfg(test)]
 use crate::schema::FormChoice;
@@ -30,7 +30,10 @@ use super::error::{NfaCompileError, NfaCompileResult};
 use super::fragment::{fragment_to_table, FragmentBuilder, NfaFragment};
 use super::nfa::{NfaTable, NfaTerm};
 use super::particle::{apply_occurs, MaxOccurs};
-use super::substitution::SubstitutionMembers;
+use super::substitution::{
+    derivation_exclusions, effective_element_constraints, head_type_prohibited_substitutions,
+    intermediate_prohibited_substitutions, is_substitutable, SubstitutionMembers,
+};
 use super::ContentModelMatcher;
 
 /// Maximum recursion depth for compiling nested groups
@@ -1025,10 +1028,28 @@ impl SiblingNames {
     }
 }
 
-/// Push the QNames of the declared members of the substitution group of
-/// `head_key` that `out` does not have yet, walking transitively through
-/// nested substitution chains (declared membership: no `block`, `final` or
-/// type-derivation check). Used for `##definedSibling` expansion.
+/// Push the QNames of the members of the substitution group of `head_key`
+/// that `out` does not have yet: the declarations ·substitutable· for the
+/// head, abstract ones too, found along the chains of declared affiliations.
+/// Used for `##definedSibling` expansion.
+///
+/// Structures §3.10.4.1, Item Valid (Wildcard) clause 3: "the expanded name
+/// of I does not ·match· any element declaration ·contained· in the content
+/// model of T, whether ·directly·, ·indirectly·, or ·implicitly·". §3.8.6.3:
+/// "A list of particles implicitly contains an element declaration if and
+/// only if a member of the list contains that element declaration in its
+/// ·substitution group·", and §3.3.6.4: "An element declaration is in the
+/// substitution group of HEAD if and only if it is ·substitutable· for HEAD"
+/// — Substitution Group OK (Transitive), §3.3.6.3: "2.1 H.{disallowed
+/// substitutions} does not contain substitution", and by 2.3 no
+/// {derivation method} from H's type to M's is in H.{disallowed
+/// substitutions}, H's type's {prohibited substitutions}, or those of "any
+/// intermediate declared {type definition}s". That is the test the
+/// substitution group map with abstract members makes
+/// (`build_substitution_group_map_with_abstract`, the schema-time notion that
+/// Unique Particle Attribution and EDC use), made here for the heads a
+/// wildcard reads only. Each member is judged against the head, so the walk
+/// goes on below a member that is not substitutable, as the map's does.
 ///
 /// `members` gives the direct members of each head, so the walk costs the
 /// members it visits. Scanning every element declaration for each of them,
@@ -1048,6 +1069,20 @@ fn collect_substitution_members(
         .get(head_key)
         .and_then(|e| e.resolved_ref)
         .unwrap_or(head_key);
+    let Some(head) = schema_set.arenas.elements.get(head_key) else {
+        return;
+    };
+    // Clause 2.1: a head that blocks substitution has no other member.
+    let (head_block, _) = effective_element_constraints(schema_set, head);
+    if head_block.contains_substitution() {
+        return;
+    }
+    let head_type = head.resolved_type;
+    // Clause 2.3, (1) and (2); (3) depends on the member's type.
+    let head_exclude = derivation_exclusions(
+        head_block | head_type_prohibited_substitutions(schema_set, head_type),
+        DerivationSet::empty(),
+    );
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![head_key];
     while let Some(current) = stack.pop() {
@@ -1059,7 +1094,15 @@ fn collect_substitution_members(
                 continue;
             };
             if let Some(name) = member.name {
-                out.push_new((member.target_namespace, name));
+                let exclude = head_exclude
+                    | intermediate_prohibited_substitutions(
+                        schema_set,
+                        head_type,
+                        member.resolved_type,
+                    );
+                if is_substitutable(schema_set, head_type, exclude, member.resolved_type) {
+                    out.push_new((member.target_namespace, name));
+                }
             }
             stack.push(member_key);
         }
