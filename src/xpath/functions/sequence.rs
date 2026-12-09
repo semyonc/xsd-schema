@@ -1643,9 +1643,11 @@ mod tests {
             .collect()
     }
 
-    /// The card's cases, each through the evaluator alone and again with
-    /// twenty distinct strings after it, which makes the sequence long enough
-    /// to be indexed.
+    /// Sequences of values equal across types and of values `eq` does not
+    /// compare (numeric types, NaN, zero, values beyond `rust_decimal`,
+    /// `xs:untypedAtomic`, dates, times and durations, QNames), each through
+    /// the evaluator alone and again with twenty distinct strings after it,
+    /// which makes the sequence long enough to be indexed.
     #[test]
     fn distinct_values_keeps_the_first_of_each_eq_class() {
         let pads: Vec<String> = (1..=20).map(|i| format!("String:pad{i}")).collect();

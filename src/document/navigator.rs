@@ -2121,7 +2121,8 @@ mod tests {
     /// document node, attributes, namespace nodes (whose cursor sits on the
     /// owning element: on a nilled one too), text, comments — of the typed
     /// document, of its copies that keep and that strip annotations, and of
-    /// P9's documents from every building path.
+    /// the previous-sibling test's documents (`PREV_SIBLING_DOCS`) from every
+    /// building path.
     #[test]
     fn is_nilled_is_the_typed_value_nilled_on_every_node() {
         use crate::document::{
