@@ -347,6 +347,15 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   roxmltree document has no id index: each token of `fn:id` scans the
   document. Only `xml:id` makes an element answer, since the navigator reads
   no DTD attribute type and no schema type.
+- The test `tests/plan_differential.rs` (feature `plan-build`), which is in
+  the published package, did not compile with Rust 1.88, the crate's
+  `rust-version` (8 errors, E0277 and E0308): in four calls the element type
+  of a slice was left to be inferred from the `&str` the call was to give,
+  and Rust 1.88 inferred `str`. Those calls now name the element type or
+  convert the element they pick; the test generates the same schemas and
+  documents. Every target builds with Rust 1.88 in the default configuration
+  and with `--features xsd11`, `plan-build`, `xsd11,codegen` and
+  `--all-features`.
 
 ### Performance
 
