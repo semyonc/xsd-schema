@@ -885,7 +885,7 @@ impl<V> Default for VarStore<V> {
 /// one evaluation to the next: the variable store, the caches and the buffers
 /// an evaluation fills. A context is built around one
 /// ([`DynamicContext::from_state`]) and gives it back when it ends
-/// ([`DynamicContext::into_state`]); everything else it holds (the static
+/// ([`DynamicContext::give_back`]); everything else it holds (the static
 /// context, the focus, the timezone, the clock, what a host lends, the
 /// collation memo) is set when it is built.
 pub(crate) struct EvalState<N: DomNavigator> {

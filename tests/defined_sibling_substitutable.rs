@@ -145,7 +145,7 @@ fn run(ss: &SchemaSet, xml: &str, navigator: bool) -> (bool, Vec<String>) {
 /// (document, valid?).
 fn cases() -> Vec<(String, bool)> {
     [
-        // The card's case: `TE` blocks extension between `TEE` and `TB`, so
+        // A block on an intermediate type: `TE` blocks extension between `TEE` and `TB`, so
         // `m_tee` is no member of `h`'s group and the wildcard takes it.
         (r#"<w><h/><m_tee/></w>"#, true),
         // A substitutable member stays a sibling.

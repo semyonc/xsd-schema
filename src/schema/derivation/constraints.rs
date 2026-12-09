@@ -661,7 +661,7 @@ fn simple_content_ancestor(
 /// one expanded name, and refused. One attribute group reached along several
 /// paths (a diamond, the same group in a base type and its extension, XSD 1.1
 /// circular attribute groups) contributes its uses once: {attribute uses} is
-/// a union of sets (§3.4.2.5). The W3C `attQ011` fixture exercises the
+/// a union of sets (§3.4.2.4). The W3C `attQ011` fixture exercises the
 /// cross-attribute-group case where attribute "foo" appears once via a
 /// global `<attribute ref="x:foo"/>` reference and once via a redefined
 /// `<attributeGroup ref="x:red"/>` whose members include a local

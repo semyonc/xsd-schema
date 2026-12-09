@@ -773,8 +773,9 @@ freshly compiled set; `check` and the dynamic validator (a `SchemaValidator`
 made once, then a run per document, as in the example) ran in 9 batches of at
 least 150 ms each, after three warm-up calls. The heap rows come from a
 counting allocator: what dropping the plan frees, how much the heap grew while
-the set was compiled, and the highest the heap rose above its level when the
-first build over the set started. That build also leaves in the set the facets
+the set was compiled, and the highest the heap rose above its level when
+a build over the set started (the higher of `Plan::build` and
+`build_for_roots`, which differ by at most 0.5 MB). That build also leaves in the set the facets
 it computed for the simple types (0.89 MB for NF-e, whose set then holds 16.1
 MB; 0.16 MB for FatturaPA, whose set then holds 1.65 MB), which the dynamic
 validator computes and keeps too as it meets them. A plan has paid for itself

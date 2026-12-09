@@ -3,15 +3,15 @@
 //! values of the type, not as text — under XSD 1.0 and 1.1, as a complex
 //! type restriction does.
 //!
-//! Structures 1.1 §4.2.3, src-redefine 7.2.2: the redefining group's
+//! Structures 1.1 §4.2.4, src-redefine 7.2.2: the redefining group's
 //! {attribute uses} and {attribute wildcard} "viewed as the {attribute uses}
 //! and {attribute wildcard} of a Complex Type Definition and the {attribute
 //! uses} and {attribute wildcard} of that attribute group definition in S2
 //! viewed as the {attribute uses} and {attribute wildcard} of the {base type
 //! definition} satisfy clause 3 of Derivation Valid (Restriction, Complex)
 //! (§3.4.6.3)", whose clause 3 asks that "B's ·default binding· for A
-//! ·subsumes· that defined by T", and an attribute use G subsumes S (§3.4.6.3,
-//! clause 5.2) when "5.2.1 GVC is ·absent· or has {variety} default. 5.2.2
+//! ·subsumes· that defined by T", and an attribute use G subsumes S (the
+//! subsumption of default bindings, clause 5.2) when "5.2.1 GVC is ·absent· or has {variety} default. 5.2.2
 //! SVC.{variety} = fixed and SVC.{value} is equal or identical to
 //! GVC.{value}." `1` and `01` are one `xs:int`; `p:x` and `q:x` with `p` and
 //! `q` bound to one namespace are one `xs:QName` (Datatypes §3.3.18); `x` and

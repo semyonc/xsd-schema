@@ -311,7 +311,7 @@ mod tests {
             .into_schema_set()
     }
 
-    /// The wrapper holds the builder's tables, whole: S1 changes no verdict.
+    /// The wrapper holds the builder's tables, whole: the wrapper changes no verdict.
     #[test]
     fn the_tables_are_the_builders() {
         let set = set();

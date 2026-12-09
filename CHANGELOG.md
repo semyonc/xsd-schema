@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 This release fixes the validator where 0.4.0 refused what the specifications
 allow or accepted what they refuse (*Fixed*), makes XPath operations faster
-without changing any result (*Performance*), makes the validation tables of a
+without changing any result (*Performance*; the one exception, for a host's
+function evaluator, is under *Changed*), makes the validation tables of a
 generated module available to a program that reads its schema when it starts,
 and adds a session that keeps the storage of an XPath dynamic context from one
 evaluation to the next (*Added*). It removes no public item and changes no
@@ -18,11 +19,12 @@ signature. Code needs no change. A schema needs one if it puts an
 twice in one complex type or attribute group: such a schema no longer compiles
 ([Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows the smallest
 one of each and what to change). Two narrower cases are refused too (*Fixed*:
-an `xs:redefine` of a QName-valued `fixed` value, and under XSD 1.0 a simple
-content value equal to an exclusive date bound). The W3C XSD 1.0 suite passes
-39,461 of 39,510 tests and the XSD 1.1 suite 2,314 of 2,319, with the same
-failures by name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the
-GAEB DA XML 3.3 and WSDL corpora give the same results.
+an `xs:redefine` that writes a QName `fixed` value with the same text under a
+prefix bound to another namespace, and under XSD 1.0 a simple content value
+equal to an exclusive date bound). The W3C XSD 1.0 suite passes 39,461 of
+39,510 tests and the XSD 1.1 suite 2,314 of 2,319, with the same failures by
+name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
+3.3 and WSDL corpora give the same results.
 
 ### Added
 
@@ -31,23 +33,23 @@ GAEB DA XML 3.3 and WSDL corpora give the same results.
   program that reads its schema at start-up rather than when it is built.
   `Plan::build(&set)` takes every global element declaration as a root,
   `Plan::build_for_roots(&set, &[(namespace, local)])` the ones given (`""`
-  for no namespace); both return the plan and a `PlanReport`, which says
-  what the tables leave to the dynamic validator (`uncovered`,
-  `patterns_built`, `patterns_refused`). `plan.check(bytes, &mut scratch)`
-  answers a `Verdict` as a generated module's `check` does: `Valid` only for
-  a document the dynamic validator accepts over the set the plan was built
-  from, `Unknown` for every other, which means "ask the dynamic validator".
-  `PlanError` says why no plan was built: no root given (`NoRoots`), roots
-  that are no global element declaration, named in the order given
-  (`RootNotFound`), or an XSD 1.1 set in a build without `xsd11`
-  (`NeedsXsd11`). A plan holds the tables the generator builds for the same
-  set, so it changes no verdict; it is `Send` and `Sync`, and its `Debug`
+  for no namespace); both return the plan and a `PlanReport`, which says what
+  the tables leave to the dynamic validator (`uncovered`, `patterns_built`,
+  `patterns_refused`). `plan.check(bytes, &mut scratch)` answers a `Verdict`
+  as a generated module's `check` does: `Valid` only for a document the
+  dynamic validator accepts over the set the plan was built from, with the
+  default flags and parse limits, `Unknown` for every other, which means "ask
+  the dynamic validator". `PlanError` says why no plan was built: no root
+  given (`NoRoots`), roots that are no global element declaration, named in
+  the order given (`RootNotFound`), or an XSD 1.1 set in a build without
+  `xsd11` (`NeedsXsd11`). A plan holds the tables the generator builds for the
+  same set, so it changes no verdict; it is `Send` and `Sync`, and its `Debug`
   shows no tables. In 0.4.0 `plan-build` was the generator's plan builder for
   this crate's tests and not a public API; it still brings the dependency
-  `regex-automata`. In a release build, building the plan took 2.5 ms for
-  FatturaPA 1.2, 15 ms for UBL 2.1 Invoice and 153 ms for NF-e 4.00, and the
-  plan had paid for itself after 79 to 624 documents the size of an invoice,
-  or 2 to 9 large ones ([Generated
+  `regex-automata`. In a release build without `xsd11`, building the plan took
+  2.5 ms for FatturaPA 1.2, 15 ms for UBL 2.1 Invoice and 153 ms for NF-e
+  4.00, and the plan had paid for itself after 79 to 624 documents the size of
+  an invoice, or 2 to 9 large ones ([Generated
   Validation](doc/GENERATED_VALIDATION.md#a-plan-built-at-start-up), "What a
   plan costs", has the figures and how they were taken).
 - `DomNavigator::is_nilled`, a provided method: the XDM nilled property of the
@@ -56,231 +58,227 @@ GAEB DA XML 3.3 and WSDL corpora give the same results.
   engine made before, so a navigator outside this crate answers as before and
   needs no change. `BufferDocNavigator` answers it from the node's nil flag
   (see *Performance*); `RoXmlNavigator` keeps the default.
-
 - XPath (`xsd11`): `XPathSession`, the storage of a dynamic context kept from
   one evaluation to the next. `XPathEvaluator::run_in_session` and
   `run_in_session_with` evaluate a compiled expression in a session and give
-  the result of `run_with_node` (or `run`) and of `run_with_node_and_setup`.
-  A session keeps the memory of the variable store, the compiled regular
+  the result of `run_with_node` (or `run`) and of `run_with_node_and_setup`. A
+  session keeps the memory of the variable store, the compiled regular
   expressions of `fn:matches`, `fn:replace` and `fn:tokenize`, and the current
-  dateTime, read from the system clock when its first evaluation starts or
-  set with `XPathSession::set_current_time`; `set_implicit_timezone` gives
-  its evaluations their implicit timezone. Variable values, warnings and the
+  dateTime, read from the system clock when its first evaluation starts or set
+  with `XPathSession::set_current_time`; `set_implicit_timezone` gives its
+  evaluations their implicit timezone. Variable values, warnings and the
   caches that depend on the static context, the implicit timezone or the
-  variables are cleared after each evaluation, whether it succeeds or fails.
-  A session has no lifetime parameter and serves one evaluation at a time: it
-  is borrowed mutably, and a host function that evaluates another expression
-  uses a second session. It is `Send` and `Sync` when its navigator is. What
-  a session saves is what a context of its own builds again in every
-  evaluation. Instructions per evaluation in a release build, through one
-  session against a context of its own, for small expressions evaluated once
-  per element of a document of 10,000 elements: with 200 declared variables
-  of which two are bound, 10,995 instead of 13,785; with a regular expression
-  and no declared variable, 15,745 instead of 59,020 (a `RegexCache` lent with
-  `with_regex_cache` saves that without a session); with no declared variable
-  and no regular expression, 9,685 instead of 9,700, in 5.7 % more time: such
-  an expression gains nothing from a session. The XPath 2.0 tests of XQTS
-  have the same outcomes when every expression is also evaluated twice
-  through a session (7,955 tests in 23 sessions).
+  variables are cleared after each evaluation, whether it succeeds or fails. A
+  session has no lifetime parameter and serves one evaluation at a time: it is
+  borrowed mutably, and a host function that evaluates another expression uses
+  a second session. It is `Send` and `Sync` when its navigator is. What a
+  session saves is what a context of its own builds again in every evaluation.
+  Instructions per evaluation in a release build, through one session against
+  a context of its own, for small expressions evaluated once per element of a
+  document of 10,000 elements: with 200 declared variables of which two are
+  bound, 10,995 instead of 13,785; with a regular expression and no declared
+  variable, 15,745 instead of 59,020 (a `RegexCache` lent with
+  `with_regex_cache` also compiles each pattern once, without a session); with
+  no declared variable and no regular expression, 9,685 instead of 9,700, in
+  5.7 % more time: such an expression gains nothing from a session. The XPath
+  2.0 tests of XQTS have the same outcomes when every expression is also
+  evaluated twice through a session (7,955 tests in 23 sessions).
 
 ### Changed
 
 - `facet_applicable("boolean", "enumeration")` and
   `facet_applicable_for_type(FacetKind::Enumeration, XmlTypeCode::Boolean)`
-  answer `FacetApplicability::NotApplicable` (they answered `Applicable`);
-  see *Fixed*. Every other answer of the two functions is unchanged.
+  answer `FacetApplicability::NotApplicable` (they answered `Applicable`); see
+  *Fixed*. Every other answer of the two functions is unchanged.
 - The `ct-props-correct` and `ag-props-correct` messages for two attribute
   uses of one name say "two attribute uses with the same expanded name 'g'"
   (they said "two distinct attribute declarations with the same expanded
   name"), since the two may now be uses of one declaration (see *Fixed*); the
   error codes and clause references are unchanged. The `src-redefine.7.2.2`
   error for a redefined attribute group whose `fixed` value differs from the
-  original's says "attribute 'a' changes the base 'fixed="1"' value to '2'";
-  a redefinition that drops the value or relaxes it to a `default` keeps the
+  original's says "attribute 'a' changes the base 'fixed="1"' value to '2'"; a
+  redefinition that drops the value or relaxes it to a `default` keeps the
   message "relaxes or removes the base 'fixed="…"' value constraint".
-
 - XPath (`xsd11`): in a predicate that selects by position (`[n]`, `[last()]`,
   `[position() = n]`; see *Performance*), the engine answers `fn:last()` and
-  `fn:position()` itself, without a call to the context's
-  `FunctionEvaluator`. Both keep their F&O meaning, and a function library
-  that binds `last` or `position` to a function of its own is still called. A
-  host whose evaluator counts or intercepts those two calls sees fewer of
-  them.
+  `fn:position()` itself, without a call to the context's `FunctionEvaluator`.
+  Both keep their F&O meaning, and a function library that binds `last` or
+  `position` to a function of its own is still called. A host whose evaluator
+  counts, intercepts or answers those two calls itself sees fewer of them, and
+  in those predicates gets their F&O values.
 
 ### Fixed
 
-- An `xs:enumeration` facet on `xs:boolean`, on a simple type derived from
-  it, or on a `<simpleContent>` restriction whose content type is boolean
+- An `xs:enumeration` facet on `xs:boolean`, on a simple type derived from it,
+  or on a `<simpleContent>` restriction whose content type is boolean
   compiled, under XSD 1.0 and 1.1. Datatypes §4.1.5, Applicable Facets, gives
   the `boolean` row "pattern, whiteSpace, assertions", and §3.3.2.3:
   "Datatypes derived by restriction from boolean may also specify values for
   the following ·constraining facets·: pattern assertions"; XSD 1.0's
   `boolean` takes `pattern` and `whiteSpace`. **Such a schema no longer
-  compiles**: it is refused with `cos-applicable-facets` ("Atomic type 't'
-  has inapplicable facet(s) for primitive 'boolean': enumeration"). A list of
-  `xs:boolean` and a union with a boolean member keep their `enumeration`.
-  No document's verdict changes under a schema that still compiles.
-  [Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows what to
-  write instead.
+  compiles**: it is refused with `cos-applicable-facets` ("Atomic type 't' has
+  inapplicable facet(s) for primitive 'boolean': enumeration"). A list of
+  `xs:boolean` and a union with a boolean member keep their `enumeration`. No
+  document's verdict changes under a schema that still compiles. [Upgrading to
+  0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows what to write instead.
 - Two `<xs:attribute ref>` to one global attribute declaration in one complex
   type's attribute uses — in the type twice, in the type and an attribute
   group it references, in two such groups, in a base type and its extension,
   and under XSD 1.1 in the type and the schema's `defaultAttributes` group —
   or twice in one attribute group, were taken as one use: the first was kept
-  and the other dropped unchecked, so a `use="required"` or a `fixed` value
-  of the dropped one was lost depending on order. Structures §3.2.2: such an
-  `<attribute>` "maps to an Attribute Use component"; §3.4.2.5: the
-  {attribute uses} of a complex type are "a union of sets of attribute uses";
-  §3.4.6.1 clause 4 and §3.6.6 clause 2: "No two distinct members of the
-  {attribute uses} have {attribute declaration}s with the same expanded
-  name." **Such a schema no longer compiles**, also when the two uses are
-  identical: it is refused with `ct-props-correct` or `ag-props-correct`,
-  under XSD 1.0 and 1.1. One attribute group reached along several paths
-  still contributes its uses once, and a restriction may restate a use of its
-  base. [Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows
-  what to change.
+  and the other dropped unchecked, so a `use="required"` or a `fixed` value of
+  the dropped one was lost depending on order. Structures §3.2.2: such an
+  `<attribute>` "maps to an Attribute Use component"; §3.4.2.4: the {attribute
+  uses} of a complex type are "a union of sets of attribute uses"; §3.4.6.1
+  clause 4 and §3.6.6 clause 2: "No two distinct members of the {attribute
+  uses} have {attribute declaration}s with the same expanded name." **Such a
+  schema no longer compiles**, also when the two uses are identical: it is
+  refused with `ct-props-correct` or `ag-props-correct`, under XSD 1.0 and
+  1.1. One attribute group reached along several paths still contributes its
+  uses once, and a restriction may restate a use of its base. [Upgrading to
+  0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows what to change.
 - An attribute of the XML Schema instance namespace other than `xsi:type`,
   `xsi:nil`, `xsi:schemaLocation` and `xsi:noNamespaceSchemaLocation`, taken
-  by an attribute wildcard (`lax`, `strict` or `skip`), was handed to
-  identity-constraint field matching twice, so a field `@*` or `@xsi:bogus`
-  reported that it "matches more than one node"
-  (`cvc-identity-constraint.4.2.1`): with `<xs:anyAttribute
-  namespace="##other"/>` on `a`'s type, `xs:unique` on `@xsi:bogus` refused
-  `<r><a xsi:bogus="1"/></r>`. Structures §3.11.4, Identity-constraint
-  Satisfied clause 3 (clause 4.2.1 in XSD 1.0): F "evaluates … to a sequence
-  of nodes S. S contains zero or more ·skipped· nodes, at most one node whose
-  ·governing· type definition is either a simple type definition or a
-  complex type definition with {variety} simple, and no other nodes." Such an
-  attribute is one node now, under XSD 1.0 and 1.1, and such documents are
-  valid; beside another attribute, `@*` still selects two nodes.
+  by a `lax` or `skip` attribute wildcard, was handed to identity-constraint
+  field matching twice, so a field `@*` or `@xsi:bogus` reported that it
+  "matches more than one node" (`cvc-identity-constraint.4.2.1`): with
+  `<xs:anyAttribute namespace="##other" processContents="lax"/>` on `a`'s
+  type, `xs:unique` on `@xsi:bogus` refused `<r><a xsi:bogus="1"/></r>`.
+  Structures §3.11.4, Identity-constraint Satisfied clause 3 (clause 4.2.1 in
+  XSD 1.0): F "evaluates … to a sequence of nodes S. S contains zero or more
+  ·skipped· nodes, at most one node whose ·governing· type definition is
+  either a simple type definition or a complex type definition with {variety}
+  simple, and no other nodes." Such an attribute is one node now, under XSD
+  1.0 and 1.1, and such documents are valid; beside another attribute, `@*`
+  still selects two nodes.
 - Under XSD 1.1, an abstract member of a substitution group whose head a
   complex type's content model declares, taken by the type's open content
   (`<xs:openContent>` or `<xs:defaultOpenContent>`), was governed by its
-  abstract global declaration and refused (`cvc-elt.2`): with `mab`
-  abstract, of type `M`, in `h`'s group, and `r`'s type declaring `h`,
-  `<r><h/><mab x="1"/></r>` was invalid. A member that is not abstract was
-  already governed by its ·locally declared type·. Structures 1.1 §3.8.6.3:
-  "A list of particles implicitly contains an element declaration if and only
-  if a member of the list contains that element declaration in its
-  ·substitution group·"; §3.3.6.4: "An element declaration is in the
-  substitution group of HEAD if and only if it is ·substitutable· for HEAD",
-  with no {abstract} condition; so the member's type is its ·locally declared
-  type· (§3.4.4.1 clause 2) and its global declaration does not govern it
-  (§3.3.4.6 clause 4.3). Such documents are now valid, in the validator and
-  in the generated tables. An abstract member that a wildcard particle takes
-  is still refused: its global declaration governs it there. XSD 1.0 is
-  unchanged.
+  abstract global declaration and refused (`cvc-elt.2`): with `mab` abstract,
+  of type `M`, in `h`'s group, and `r`'s type declaring `h`, `<r><h/><mab
+  x="1"/></r>` was invalid. A member that is not abstract was already governed
+  by its ·locally declared type·. Structures 1.1 §3.8.6.3: "A list of
+  particles implicitly contains an element declaration if and only if a member
+  of the list contains that element declaration in its ·substitution group·";
+  §3.3.6.4: "An element declaration is in the substitution group of HEAD if
+  and only if it is ·substitutable· for HEAD", with no {abstract} condition;
+  so the member's type is its ·locally declared type· (§3.4.4.1 clause 2) and
+  its global declaration does not govern it (§3.3.4.6 clause 4.3). Such
+  documents are now valid, in the validator and in the generated tables. An
+  abstract member that a wildcard particle takes is still refused: its global
+  declaration governs it there. XSD 1.0 is unchanged.
 - Under XSD 1.1, a wildcard with `notQName="##definedSibling"` refused the
   name of every declared member of the substitution group of an element its
   content model declares, also of a member that is not substitutable for the
   head: one that the head's `block`, the head type's `block`, or a `block` on
-  a type between the member's type and the head's keeps out of the group.
-  With `h` of type `TB`, `TE` extending `TB` with `block="extension"`, and
-  `m_tee` of a type extending `TE` in `h`'s group, `<w><h/><m_tee/></w>` under
-  a sequence of `h` and a `lax` wildcard with `##definedSibling` was invalid.
-  Structures 1.1 §3.10.4.1, Item Valid (Wildcard) clause 3: the expanded
-  name "does not ·match· any element declaration ·contained· in the content
-  model of T, whether ·directly·, ·indirectly·, or ·implicitly·"; §3.8.6.3
-  and §3.3.6.4 (above) and Substitution Group OK (Transitive), §3.3.6.3
-  clauses 2.1 and 2.3, decide which members are in the group. A member that
-  is not substitutable is now taken by such a wildcard, also by an open
-  content's; abstract members that are substitutable stay excluded. Such
-  documents are now valid. XSD 1.0 has no `##definedSibling`.
+  a type between the member's type and the head's keeps out of the group. With
+  `h` of type `TB`, `TE` extending `TB` with `block="extension"`, and `m_tee`
+  of a type extending `TE` in `h`'s group, `<w><h/><m_tee/></w>` under a
+  sequence of `h` and a `lax` wildcard with `##definedSibling` was invalid.
+  Structures 1.1 §3.10.4.1, Item Valid (Wildcard) clause 3: the expanded name
+  "does not ·match· any element declaration ·contained· in the content model
+  of T, whether ·directly·, ·indirectly·, or ·implicitly·"; §3.8.6.3 and
+  §3.3.6.4 (above) and Substitution Group OK (Transitive), §3.3.6.3 clauses
+  2.1 and 2.3, decide which members are in the group. A member that is not
+  substitutable is now taken by such a wildcard, also by an open content's;
+  abstract members that are substitutable stay excluded. Such documents are
+  now valid. XSD 1.0 has no `##definedSibling`.
 - `xs:redefine` of an attribute group compared a `fixed` value of the
   redefining group with the original's as text, under XSD 1.0 and 1.1. It
   refused redefinitions that keep the value: an `xs:int` `fixed="1"` written
   `fixed="01"`, an `xs:QName` `p:x` written `q:x` with `p` and `q` bound to
   one namespace, an `xs:token` `x` written `" x"`; and it accepted one that
   changes it: an `xs:QName` `p:x` written `p:x` with `p` bound to another
-  namespace in the redefining document. Structures 1.1 §4.2.3, clause 7.2.2
-  of the redefinition constraints, judges the two groups as a complex type
+  namespace in the redefining document. Structures 1.1 §4.2.4, clause 7.2.2 of
+  the redefinition constraints, judges the two groups as a complex type
   restriction and its base (§3.4.6.3 clause 3), where a use subsumes another
   when "5.2.2 SVC.{variety} = fixed and SVC.{value} is equal or identical to
   GVC.{value}." The values are now compared as a complex type restriction
   already compared them: in the original use's type, each literal read with
   the namespace bindings where it is written. The first three schemas now
-  compile; the last one is refused (`src-redefine.7.2.2`). A redefinition
-  that drops the value or relaxes it to a `default` is refused as before.
+  compile; the last one is refused (`src-redefine.7.2.2`). A redefinition that
+  drops the value or relaxes it to a `default` is refused as before.
 - Under XSD 1.0, a complex type with simple content compared date/time values
   in the XSD 1.1 year count, where `-0001` is 2 BCE, in two places. A
-  `<simpleContent>` restriction refused an `enumeration` or a restated
-  `fixed` bounding facet equal to its base's across the 1 BCE / 1 CE
-  boundary (`-0001-12-31T23:00:00-01:00` and `0001-01-01T00:00:00Z`) with
+  `<simpleContent>` restriction refused an `enumeration` or a restated `fixed`
+  bounding facet equal to its base's across the 1 BCE / 1 CE boundary
+  (`-0001-12-31T23:00:00-01:00` and `0001-01-01T00:00:00Z`) with
   `cos-st-restricts`. And a simple content value was checked against the
   restriction's bounds and enumeration in that count: a value equal in XSD 1.0
   to an enumeration value or an inclusive bound was refused, and one equal to
-  an exclusive bound accepted. XML Schema 1.0 Part 2 §3.2.7: "There is no
-  year 0, and '0000' is not a valid lexical representation. '-0001' is the
-  lexical representation of the year 1 Before Common Era", so the two values
-  above are one. Both are now read in the XSD 1.0 count, as a simple type's
-  facets and values already were: such schemas compile,
-  and such values are valid, except the one equal to an exclusive bound, which
-  is now invalid. XSD 1.1 is unchanged, and list and union simple content
-  already compared in the version's count.
+  an exclusive bound accepted. XML Schema 1.0 Part 2 §3.2.7: "There is no year
+  0, and '0000' is not a valid lexical representation. '-0001' is the lexical
+  representation of the year 1 Before Common Era", so the two values above are
+  one. Both are now read in the XSD 1.0 count, as a simple type's facets and
+  values already were: such schemas compile, and such values are valid, except
+  the one equal to an exclusive bound, which is now invalid. XSD 1.1 is
+  unchanged, and list and union simple content already compared in the
+  version's count.
 
 ### Performance
 
 Figures compare 0.4.0 with this release in a release build with `xsd11`, on
 one machine. Instructions are those of the whole process that runs the
-expression, building its document included (median of two runs); times are
-of the evaluation alone (the lower of two runs). Every result is the same in
+expression, building its document included (median of two runs); times are of
+the evaluation alone (the lower of two runs). Every result is the same in
 both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
 
 - XPath: `|`, `intersect` and `except` sort their operands once and decide
   membership in one merge pass, instead of testing every node against every
-  node already taken. `count(//row | //cell)` over a document of 600,000
-  nodes takes 86 ms instead of 120,790 ms (150,000 nodes: 21 ms instead of
-  6,571 ms), and `count(orders/(@*|node()))` over 100,000 children 5.3 ms
-  instead of 2,860 ms. A navigator that answers `XmlNodeOrder::Unknown` for
-  two nodes (none in this crate does) gets the 0.4.0 computation.
+  node already taken. `count(//row | //cell)` over a document of 600,000 nodes
+  takes 86 ms instead of 120,790 ms (150,000 nodes: 21 ms instead of 6,571
+  ms), and `count(orders/(@*|node()))` over 100,000 children 5.3 ms instead of
+  2,860 ms. A navigator that answers `XmlNodeOrder::Unknown` for two nodes
+  (none in this crate does) gets the 0.4.0 computation.
 - XPath: `fn:distinct-values` finds a value's possible duplicates through a
-  hash index from nine values on, and compares it with those only, by the
-  same comparison as before; shorter sequences, and sequences the index does
-  not model (a collation without a sort key, among others), keep the pairwise
-  loop. `count(distinct-values(1 to 20000))` takes 2.3 ms instead of
-  23,324 ms, and the same over 5,000 distinct strings 2.2 ms instead of
-  1,320 ms. The same values are kept in the same order, and `FOCH0002` is
-  raised where it was.
+  hash index from nine values on, and compares it with those only, by the same
+  comparison as before; shorter sequences, and sequences the index does not
+  model (a collation without a sort key, among others), keep the pairwise
+  loop. `count(distinct-values(1 to 20000))` takes 2.3 ms instead of 23,324
+  ms, and the same over 5,000 distinct strings 2.2 ms instead of 1,320 ms. The
+  same values are kept in the same order, and `FOCH0002` is raised where it
+  was.
 - `BufferDocNavigator::move_to_prev_sibling`, and with it the
   `preceding-sibling::` axis over a `BufferDocument`, finds the previous
   sibling from the node layout, in as many steps as the previous sibling's
-  last descendant is deep, instead of walking the siblings from the first
-  one; where the layout does not give it, the walk runs as before.
-  `sum(for $e in /r/e return count($e/preceding-sibling::*))` over 4,000
-  siblings takes 319 ms instead of 28,846 ms, and the same with
-  `preceding-sibling::node()` over 6,000 siblings (elements with an attribute
-  and content three deep, text and comments) 225 ms instead of 39,872 ms.
-- XPath: a predicate that selects by position (`[n]`, `[last()]`,
-  `[position() = n]`, with an integer literal) takes that item instead of
-  evaluating the predicate for every item; a step with one context node stops
-  walking its axis at that position; and `$v[n]` reads the variable where it
-  is bound instead of copying its value. Each evaluated 2,000 times:
-  `/r/e[1]` over 8,000 children takes 0.6 ms instead of 2,697 ms (47 million
-  instructions instead of 61.5 billion), `/r/e[last()]` 324 ms instead of
-  2,290 ms, `(1 to 100000)[last()]` 2.8 s instead of 25.7 s, and `$a[1]` with
-  `$a` bound to 100,000 integers 0.4 ms instead of 30.3 s. With the change to
+  last descendant is deep, instead of walking the siblings from the first one;
+  where the layout does not give it, the walk runs as before. `sum(for $e in
+  /r/e return count($e/preceding-sibling::*))` over 4,000 siblings takes 319
+  ms instead of 28,846 ms, and the same with `preceding-sibling::node()` over
+  6,000 siblings (elements with an attribute and content three deep, text and
+  comments) 225 ms instead of 39,872 ms.
+- XPath: a predicate that selects by position (`[n]`, `[last()]`, `[position()
+  = n]`, with an integer literal) takes that item instead of evaluating the
+  predicate for every item; a step with one context node stops walking its
+  axis at that position; and `$v[n]` reads the variable where it is bound
+  instead of copying its value. Each evaluated 2,000 times: `/r/e[1]` over
+  8,000 children takes 0.6 ms instead of 2,697 ms (47 million instructions
+  instead of 61.5 billion), `/r/e[last()]` 324 ms instead of 2,290 ms, `(1 to
+  100000)[last()]` 2.8 s instead of 25.7 s, and `$a[1]` with `$a` bound to
+  100,000 integers 0.4 ms instead of 30.3 s. With the change to
   `preceding-sibling::` above, the nearest preceding sibling of each of 8,000
   elements (`$e/preceding-sibling::*[1]`) takes 1.8 ms instead of 230 s. A
   range still builds its items: `(1 to 100000)[1]` costs what building the
   range costs.
 - An `xs:integer` or `xs:decimal` becomes an `xs:double`, and an `xs:integer`
   an `xs:decimal`, without writing and parsing its text where a direct
-  conversion gives the same value by construction (an integer that fits 128
-  bits; a decimal with a mantissa of at most 2^53 and a scale of at most 22);
-  every other value goes through its text as before. This is
-  `XmlValue::as_double` and `XmlValue::as_decimal`, and with them XPath's
-  arithmetic and comparisons that promote to `xs:double` and its numeric
-  predicates. `sum(for $i in 1 to 1000000 return $i * 1.5e0)` executes 4.48
-  billion instructions instead of 5.84 billion, and
-  `count((1 to 1000000)[. = 5.0e5])` 5.88 billion instead of 7.03 billion.
+  conversion gives the same value by construction (an integer that fits an
+  `i128`, and for `xs:decimal` one of at most 2^96 − 1; a decimal with a
+  mantissa of at most 2^53 and a scale of at most 22); every other value goes
+  through its text as before. This is `XmlValue::as_double` and
+  `XmlValue::as_decimal`, and with them XPath's arithmetic and comparisons
+  that promote to `xs:double` and its numeric predicates. `sum(for $i in 1 to
+  1000000 return $i * 1.5e0)` executes 4.48 billion instructions instead of
+  5.84 billion, and `count((1 to 1000000)[. = 5.0e5])` 5.88 billion instead of
+  7.03 billion.
 - XPath: a path step resolves the names of its name test once, when the step
   starts, instead of looking them up for every node it tests. Over a document
-  of about 140,000 nodes, each step run 20 times, `/r/g/item/name` executes
-  1.12 billion instructions instead of 1.23 billion and `//item` 2.17 billion
-  instead of 2.27 billion.
+  of 160,000 nodes (80,000 elements), each step run 20 times, `/r/g/item/name`
+  executes 1.12 billion instructions instead of 1.23 billion and `//item` 2.17
+  billion instead of 2.27 billion.
 - XPath: `string-length()` and `normalize-space()` of the context node, the
-  candidate strings of `fn:id` and `fn:idref`, and XPath 1.0 `number()`
-  borrow a node's string value where the navigator lends it
+  candidate strings of `fn:id` and `fn:idref`, and XPath 1.0 `number()` borrow
+  a node's string value where the navigator lends it
   (`DomNavigator::value_ref`) instead of copying it. Over the same document,
   run 20 times, `sum(//@id/string-length())` executes 2.59 billion
   instructions instead of 2.82 billion.

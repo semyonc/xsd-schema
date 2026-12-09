@@ -531,7 +531,9 @@ where a type says to.
 ### Changes in 0.4.1
 
 0.4.1 changes the verdicts below against 0.4.0. Two of them refuse schemas
-that 0.4.0 compiled; none of the schemas of the GAEB DA XML 3.3 and WSDL
+that 0.4.0 compiled in the cases a schema is likely to have (below, with the
+smallest schema of each); two narrower ones, listed with the newly accepted
+cases, refuse a redefinition and an XSD 1.0 value. None of the schemas of the GAEB DA XML 3.3 and WSDL
 corpora, NF-e 4.00, FatturaPA 1.2 and the UBL 2.1 document schemas is
 refused by them, and the W3C suites give the same results. Each holds under
 XSD 1.0 and 1.1 and in both builds unless it says otherwise; the
@@ -551,7 +553,7 @@ XSD 1.0 and 1.1 and in both builds unless it says otherwise; the
 
   It fails with `cos-applicable-facets`: "Atomic type 't' has inapplicable
   facet(s) for primitive 'boolean': enumeration". The same holds for a type
-  derived from such a type, an element's anonymous type, and a
+  derived from `xs:boolean` through other types, an element's anonymous type, and a
   `<simpleContent>` restriction whose content type is boolean ("Complex type
   'T': facet(s) enumeration are not applicable to its simple content type").
   A list of `xs:boolean` and a union with a boolean member keep their
@@ -577,9 +579,11 @@ XSD 1.0 and 1.1 and in both builds unless it says otherwise; the
   </xs:schema>
   ```
 
-  It fails with `ct-props-correct`: "Complex type 'T': two attribute uses with
+  It fails with `ct-props-correct`: "Complex type '{urn:t}T': two attribute uses
+  with
   the same expanded name 'g' (ct-props-correct clause 4 / ag-props-correct
-  clause 2)"; for two uses in one attribute group, `ag-props-correct`. The
+  clause 2)"; for two uses in an attribute group that no complex type uses,
+  `ag-props-correct`. The
   same holds for a reference in a type and in an attribute group the type
   references (`<xs:attribute ref="xml:lang"/>` beside a group that has it
   too), in two such groups, in a base type and its extension, and under XSD
@@ -590,9 +594,9 @@ XSD 1.0 and 1.1 and in both builds unless it says otherwise; the
   the `defaultAttributes` group sets `defaultAttributesApply="false"`. One
   attribute group reached along several paths, and a use of the base restated
   in a restriction, are not refused.
-- **Newly accepted:**
-  - an `xsi:` attribute other than the four built-in ones, taken by an
-    attribute wildcard, is one node to an identity-constraint field (`@*`,
+- **Newly accepted, and two narrower refusals:**
+  - an `xsi:` attribute other than the four built-in ones, taken by a
+    `lax` or `skip` attribute wildcard, is one node to an identity-constraint field (`@*`,
     `@xsi:bogus`); it was refused as "more than one node";
   - XSD 1.1 (`xsd11`): an abstract member of a substitution group whose head
     the content model declares, taken by the type's open content, is governed

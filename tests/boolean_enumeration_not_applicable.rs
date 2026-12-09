@@ -6,8 +6,7 @@
 //! `boolean` row reads "pattern, whiteSpace, assertions"; §3.3.2.3: "Datatypes
 //! derived by restriction from boolean may also specify values for the
 //! following ·constraining facets·: pattern assertions". XSD 1.0 has the same
-//! rule (its `boolean` takes `pattern` and `whiteSpace`; the 1.0 text is not in
-//! the workspace).
+//! rule (its `boolean` takes `pattern` and `whiteSpace`).
 //!
 //! A list or a union is not atomic: an `enumeration` on a list of
 //! `xs:boolean`, or on a union with a boolean member, applies (§4.1.5: "If

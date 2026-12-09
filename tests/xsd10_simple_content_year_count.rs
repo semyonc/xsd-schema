@@ -8,9 +8,8 @@
 //!
 //! XML Schema 1.0 Part 2 (Second Edition) §3.2.7: "There is no year 0, and
 //! '0000' is not a valid lexical representation. '-0001' is the lexical
-//! representation of the year 1 Before Common Era" (the 1.0 text is not in
-//! the workspace; quoted as `tests/xsd10_year_numbering_equality.rs` quotes
-//! it). Datatypes (1.1 numbering, the rules alike in 1.0) §4.3.5.5,
+//! representation of the year 1 Before Common Era" (quoted as
+//! `tests/xsd10_year_numbering_equality.rs` quotes it). Datatypes (1.1 numbering, the rules alike in 1.0) §4.3.5.5,
 //! enumeration valid restriction: "It is an ·error· if any member of {value}
 //! is not in the ·value space· of {base type definition}." §4.3.10.4,
 //! minInclusive valid restriction: "It is an ·error· if any of the following

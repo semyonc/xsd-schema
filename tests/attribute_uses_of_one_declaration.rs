@@ -5,7 +5,7 @@
 //! Structures §3.2.2: "If the <attribute> element information item has
 //! <complexType> or <attributeGroup> as an ancestor, and the ref [attribute]
 //! is ·present·, and the use [attribute] is not "prohibited", then it maps to
-//! an Attribute Use component". §3.4.2.5: the {attribute uses} of a complex
+//! an Attribute Use component". §3.4.2.4: the {attribute uses} of a complex
 //! type are "a union of sets of attribute uses": "1 The set of attribute uses
 //! corresponding to the <attribute> [children], if any. 2 The {attribute
 //! uses} of the attribute groups ·resolved· to by the ·actual value·s of the
@@ -179,7 +179,7 @@ fn one_group_reached_twice_is_one_set_of_uses() {
 
 /// XSD 1.1: the default attribute group is taken "as if there were an
 /// <attributeGroup> [child] … appearing after any other <attributeGroup>
-/// [children]" (§3.4.2.5), so a type that also writes a ref to one of its
+/// [children]" (§3.4.2.4), so a type that also writes a ref to one of its
 /// declarations has two uses of it; `defaultAttributesApply="false"` leaves
 /// the group out. A circular group (allowed in 1.1, §G.1) is one set of uses.
 #[test]
