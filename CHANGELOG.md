@@ -331,6 +331,17 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   element's other attributes: the element did not have it, and navigation
   found it where the element's content starts. It is now the element's last
   attribute, as `copy_attribute` already made it.
+- XPath (`xsd11`): `fn:id` over a `RoXmlNavigator` document selected no
+  element: the navigator kept the default `DomNavigator::find_element_by_id`,
+  which finds none. `RoXmlNavigator::find_element_by_id` now answers the
+  first element of the navigator's document, in document order, whose
+  `xml:id` has the value asked once normalized as an ID is (xml:id 1.0 §4:
+  white space stripped at both ends and collapsed inside), as the id index of
+  a `BufferDocument` does, so the two navigators select the same elements; a
+  value that is not an NCName is never selected (F&O 1.0 §15.5.2). A
+  roxmltree document has no id index: each token of `fn:id` scans the
+  document. Only `xml:id` makes an element answer, since the navigator reads
+  no DTD attribute type and no schema type.
 
 ### Performance
 

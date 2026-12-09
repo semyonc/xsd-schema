@@ -6774,7 +6774,7 @@ mod node_value_read_tests {
         r#"<num> -7.25 </num><e/></r>"#,
     );
 
-    const XPATH20: [(&str, &str); 9] = [
+    const XPATH20: [(&str, &str); 11] = [
         (
             "count(//(node() | @* | namespace::*)[string-length() != string-length(string(.))])",
             "0",
@@ -6799,11 +6799,6 @@ mod node_value_read_tests {
             "true",
         ),
         ("string-join(//@*/normalize-space(), '|')", "a1|12|-.5|1e3|b2|b2"),
-    ];
-
-    /// `fn:id` by name, on the buffer navigator only: `RoXmlNavigator` keeps
-    /// the trait's default `find_element_by_id`, which finds no element.
-    const BUFFER_ONLY: [(&str, &str); 2] = [
         ("string-join(id(//ref)/name(), ',')", "a,b"),
         ("string-join(id(//ref/@t)/name(), ',')", "b"),
     ];
@@ -6876,13 +6871,61 @@ mod node_value_read_tests {
                 assert_eq!(buffered, *want, "buffer: {expr}");
             }
         }
-        for (expr, want) in BUFFER_ONLY {
-            assert_eq!(
-                eval(buffer_root(), &names, expr, false),
-                want,
-                "buffer: {expr}"
+    }
+
+    /// `fn:id` (F&O 1.0 §15.5.2) selects an element by its `xml:id`, whose
+    /// value is normalized as an ID is (xml:id 1.0 §4): white space stripped
+    /// at both ends and collapsed inside. A value that is not an NCName once
+    /// normalized is never selected; an `id` attribute in no namespace or in
+    /// another one is not an `xml:id`. Both navigators give the same answers.
+    #[test]
+    fn id_selects_the_same_elements_over_both_navigators() {
+        const IDS: &str = concat!(
+            r#"<r xmlns:p="urn:p"><a xml:id="  a1 "/><b xml:id="b&#10;2"/><c xml:id="1c"/>"#,
+            "<d id=\"d1\"/><e p:id=\"e1\"/><f xml:id=\"\tf1\n\"/>",
+            r#"<g xml:id="g1"><h xml:id="h1">t</h></g></r>"#,
+        );
+        const CASES: [(&str, &str); 12] = [
+            ("string-join(id('a1')/name(), ',')", "a"),
+            ("string-join(id(' a1  ')/name(), ',')", "a"),
+            ("count(id('b'))", "0"),
+            ("count(id('2'))", "0"),
+            ("count(id('b 2'))", "0"),
+            ("count(id('1c'))", "0"),
+            ("count(id('d1 e1'))", "0"),
+            // literal white space in an attribute value is a space already
+            ("string-join(id('f1')/name(), ',')", "f"),
+            // in document order, each element once
+            ("string-join(id('h1 g1 a1 h1')/name(), ',')", "a,g,h"),
+            // from any node of the document: a text node, an attribute
+            ("string-join(id('a1', //h/text())/name(), ',')", "a"),
+            ("string-join(id('h1', //g/@xml:id)/name(), ',')", "h"),
+            ("string-join(id('x a1 y')/name(), ',')", "a"),
+        ];
+        let names = NameTable::new();
+        let doc = roxmltree::Document::parse(IDS).expect("parse xml");
+        let arena = bumpalo::Bump::new();
+        let buffer =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(IDS.as_bytes())
+                .expect("parse xml");
+        let mut wrong = Vec::new();
+        for (expr, want) in CASES {
+            let buffered = eval(
+                BufferDocNavigator::new(&buffer, buffer.root()),
+                &names,
+                expr,
+                false,
             );
+            let roxml = eval(RoXmlNavigator::new(&doc), &names, expr, false);
+            for (navigator, got) in [("buffer", buffered), ("roxmltree", roxml)] {
+                if got != want {
+                    wrong.push(format!("{navigator}: `{expr}` gives {got:?}, not {want:?}"));
+                }
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
 
