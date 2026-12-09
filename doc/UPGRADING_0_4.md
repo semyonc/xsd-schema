@@ -14,7 +14,8 @@ in that order:
 3. [Behaviour changes](#3-behaviour-changes): what the new dependencies change
    in matching and what they do not, and the implicit timezone;
 4. [Verdict changes](#4-verdict-changes): the schemas and documents that
-   0.3.x accepted and 0.4 refuses, and the reverse, by area.
+   0.3.x accepted and 0.4 refuses, and the reverse, by area, and what 0.4.1
+   changes against 0.4.0.
 
 0.4 also adds validation generated at build time (features `plan` and
 `codegen`), which changes nothing for code that does not use it:
@@ -526,3 +527,84 @@ where a type says to.
   `xs:all` by a reference to a named `xs:all` group requires the group's
   elements as the group declares them; `<doc/>` was valid for required
   elements.
+
+### Changes in 0.4.1
+
+0.4.1 changes the verdicts below against 0.4.0. Two of them refuse schemas
+that 0.4.0 compiled; none of the schemas of the GAEB DA XML 3.3 and WSDL
+corpora, NF-e 4.00, FatturaPA 1.2 and the UBL 2.1 document schemas is
+refused by them, and the W3C suites give the same results. Each holds under
+XSD 1.0 and 1.1 and in both builds unless it says otherwise; the
+[CHANGELOG](../CHANGELOG.md) has the clause of each.
+
+- **An enumeration on a boolean type is refused.** Datatypes §4.1.5 gives
+  `xs:boolean` the facets `pattern`, `whiteSpace` and (XSD 1.1) `assertions`
+  only. The smallest schema now refused:
+
+  ```xml
+  <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    <xs:simpleType name="t">
+      <xs:restriction base="xs:boolean"><xs:enumeration value="true"/></xs:restriction>
+    </xs:simpleType>
+  </xs:schema>
+  ```
+
+  It fails with `cos-applicable-facets`: "Atomic type 't' has inapplicable
+  facet(s) for primitive 'boolean': enumeration". The same holds for a type
+  derived from such a type, an element's anonymous type, and a
+  `<simpleContent>` restriction whose content type is boolean ("Complex type
+  'T': facet(s) enumeration are not applicable to its simple content type").
+  A list of `xs:boolean` and a union with a boolean member keep their
+  `enumeration`. What to change: an enumeration compares values, so
+  `value="true"` admits the lexical forms `true` and `1`; write them as a
+  pattern, `<xs:pattern value="true|1"/>`, which `xs:boolean` takes and which
+  accepts the same documents.
+- **Two uses of one global attribute declaration are refused.** Two
+  `<xs:attribute ref>` to one declaration that end up in one complex type's
+  attribute uses, or in one attribute group's, are two attribute uses with one
+  name (Structures §3.4.6.1 clause 4, §3.6.6 clause 2); 0.4.0 kept the first
+  and dropped the other, with its `use` and `fixed`. The smallest schema now
+  refused:
+
+  ```xml
+  <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+             xmlns:t="urn:t" targetNamespace="urn:t">
+    <xs:attribute name="g"/>
+    <xs:complexType name="T">
+      <xs:attribute ref="t:g"/>
+      <xs:attribute ref="t:g"/>
+    </xs:complexType>
+  </xs:schema>
+  ```
+
+  It fails with `ct-props-correct`: "Complex type 'T': two attribute uses with
+  the same expanded name 'g' (ct-props-correct clause 4 / ag-props-correct
+  clause 2)"; for two uses in one attribute group, `ag-props-correct`. The
+  same holds for a reference in a type and in an attribute group the type
+  references (`<xs:attribute ref="xml:lang"/>` beside a group that has it
+  too), in two such groups, in a base type and its extension, and under XSD
+  1.1 in a type and the schema's `defaultAttributes` group, also when the two
+  uses are identical. What to change: keep one of the two references, the one
+  whose `use`, `fixed` or `default` the schema means; an extension inherits
+  its base's uses and does not write them again; a type that must not take
+  the `defaultAttributes` group sets `defaultAttributesApply="false"`. One
+  attribute group reached along several paths, and a use of the base restated
+  in a restriction, are not refused.
+- **Newly accepted:**
+  - an `xsi:` attribute other than the four built-in ones, taken by an
+    attribute wildcard, is one node to an identity-constraint field (`@*`,
+    `@xsi:bogus`); it was refused as "more than one node";
+  - XSD 1.1 (`xsd11`): an abstract member of a substitution group whose head
+    the content model declares, taken by the type's open content, is governed
+    by its own type (it was refused with `cvc-elt.2`);
+  - XSD 1.1 (`xsd11`): `notQName="##definedSibling"` takes the name of a
+    substitution group member that a `block` keeps out of the head's group;
+  - `xs:redefine` of an attribute group compares `fixed` values as values:
+    `fixed="01"` for an `xs:int` `1`, or a QName written with another prefix
+    bound to the same namespace, compiles; the same QName text under a prefix
+    bound to another namespace is now refused (`src-redefine.7.2.2`);
+  - XSD 1.0: a `<simpleContent>` restriction compares dates in the XSD 1.0
+    year count, so an enumeration or a restated fixed bound written across 1
+    BCE / 1 CE (`-0001-12-31T23:00:00-01:00` for `0001-01-01T00:00:00Z`)
+    compiles, and a value equal to an enumeration value or an inclusive bound
+    there is valid; a value equal to an exclusive bound is now invalid.

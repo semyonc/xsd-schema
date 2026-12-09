@@ -7,6 +7,253 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release fixes the validator where 0.4.0 refused what the specifications
+allow or accepted what they refuse (*Fixed*), makes XPath operations faster
+without changing any result (*Performance*), and makes the validation tables of a
+generated module available to a program that reads its schema when it starts
+(*Added*). It removes no public item and changes no signature. Code needs no
+change. A schema needs one if it puts an `xs:enumeration` on a boolean type,
+or uses one global attribute declaration twice in one complex type or
+attribute group: such a schema no longer compiles
+([Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows the
+smallest one of each and what to change). Two narrower cases are refused too
+(*Fixed*: an `xs:redefine` of a QName-valued `fixed` value, and under XSD 1.0
+a simple content value equal to an exclusive date bound). The W3C XSD 1.0
+suite passes 39,461 of 39,510 tests and the XSD 1.1 suite 2,314 of 2,319,
+with the same failures by name as 0.4.0, and the XPath 2.0 tests of XQTS
+8,047 of 8,047; the GAEB DA XML 3.3 and WSDL corpora give the same results.
+
+### Added
+
+- `plan::Plan` (feature `plan-build`): the validation tables of a generated
+  module, built while a program runs, from a compiled `SchemaSet`, for a
+  program that reads its schema at start-up rather than when it is built.
+  `Plan::build(&set)` takes every global element declaration as a root,
+  `Plan::build_for_roots(&set, &[(namespace, local)])` the ones given (`""`
+  for no namespace); both return the plan and a `PlanReport`, which says
+  what the tables leave to the dynamic validator (`uncovered`,
+  `patterns_built`, `patterns_refused`). `plan.check(bytes, &mut scratch)`
+  answers a `Verdict` as a generated module's `check` does: `Valid` only for
+  a document the dynamic validator accepts over the set the plan was built
+  from, `Unknown` for every other, which means "ask the dynamic validator".
+  `PlanError` says why no plan was built: no root given (`NoRoots`), roots
+  that are no global element declaration, named in the order given
+  (`RootNotFound`), or an XSD 1.1 set in a build without `xsd11`
+  (`NeedsXsd11`). A plan holds the tables the generator builds for the same
+  set, so it changes no verdict; it is `Send` and `Sync`, and its `Debug`
+  shows no tables. In 0.4.0 `plan-build` was the generator's plan builder for
+  this crate's tests and not a public API; it still brings the dependency
+  `regex-automata`. In a release build, building the plan took 2.5 ms for
+  FatturaPA 1.2, 15 ms for UBL 2.1 Invoice and 153 ms for NF-e 4.00, and the
+  plan had paid for itself after 79 to 624 documents the size of an invoice,
+  or 2 to 9 large ones ([Generated
+  Validation](doc/GENERATED_VALIDATION.md#a-plan-built-at-start-up), "What a
+  plan costs", has the figures and how they were taken).
+- `DomNavigator::is_nilled`, a provided method: the XDM nilled property of the
+  current node alone (XDM 1.0 §5.8, `dm:nilled`). Its default is
+  `matches!(self.typed_value(), TypedValue::Nilled)`, the read the XPath
+  engine made before, so a navigator outside this crate answers as before and
+  needs no change. `BufferDocNavigator` answers it from the node's nil flag
+  (see *Performance*); `RoXmlNavigator` keeps the default.
+
+### Changed
+
+- `facet_applicable("boolean", "enumeration")` and
+  `facet_applicable_for_type(FacetKind::Enumeration, XmlTypeCode::Boolean)`
+  answer `FacetApplicability::NotApplicable` (they answered `Applicable`);
+  see *Fixed*. Every other answer of the two functions is unchanged.
+- The `ct-props-correct` and `ag-props-correct` messages for two attribute
+  uses of one name say "two attribute uses with the same expanded name 'g'"
+  (they said "two distinct attribute declarations with the same expanded
+  name"), since the two may now be uses of one declaration (see *Fixed*); the
+  error codes and clause references are unchanged. The `src-redefine.7.2.2`
+  error for a redefined attribute group whose `fixed` value differs from the
+  original's says "attribute 'a' changes the base 'fixed="1"' value to '2'";
+  a redefinition that drops the value or relaxes it to a `default` keeps the
+  message "relaxes or removes the base 'fixed="…"' value constraint".
+
+### Fixed
+
+- An `xs:enumeration` facet on `xs:boolean`, on a simple type derived from
+  it, or on a `<simpleContent>` restriction whose content type is boolean
+  compiled, under XSD 1.0 and 1.1. Datatypes §4.1.5, Applicable Facets, gives
+  the `boolean` row "pattern, whiteSpace, assertions", and §3.3.2.3:
+  "Datatypes derived by restriction from boolean may also specify values for
+  the following ·constraining facets·: pattern assertions"; XSD 1.0's
+  `boolean` takes `pattern` and `whiteSpace`. **Such a schema no longer
+  compiles**: it is refused with `cos-applicable-facets` ("Atomic type 't'
+  has inapplicable facet(s) for primitive 'boolean': enumeration"). A list of
+  `xs:boolean` and a union with a boolean member keep their `enumeration`.
+  No document's verdict changes under a schema that still compiles.
+  [Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows what to
+  write instead.
+- Two `<xs:attribute ref>` to one global attribute declaration in one complex
+  type's attribute uses — in the type twice, in the type and an attribute
+  group it references, in two such groups, in a base type and its extension,
+  and under XSD 1.1 in the type and the schema's `defaultAttributes` group —
+  or twice in one attribute group, were taken as one use: the first was kept
+  and the other dropped unchecked, so a `use="required"` or a `fixed` value
+  of the dropped one was lost depending on order. Structures §3.2.2: such an
+  `<attribute>` "maps to an Attribute Use component"; §3.4.2.5: the
+  {attribute uses} of a complex type are "a union of sets of attribute uses";
+  §3.4.6.1 clause 4 and §3.6.6 clause 2: "No two distinct members of the
+  {attribute uses} have {attribute declaration}s with the same expanded
+  name." **Such a schema no longer compiles**, also when the two uses are
+  identical: it is refused with `ct-props-correct` or `ag-props-correct`,
+  under XSD 1.0 and 1.1. One attribute group reached along several paths
+  still contributes its uses once, and a restriction may restate a use of its
+  base. [Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows
+  what to change.
+- An attribute of the XML Schema instance namespace other than `xsi:type`,
+  `xsi:nil`, `xsi:schemaLocation` and `xsi:noNamespaceSchemaLocation`, taken
+  by an attribute wildcard (`lax`, `strict` or `skip`), was handed to
+  identity-constraint field matching twice, so a field `@*` or `@xsi:bogus`
+  reported that it "matches more than one node"
+  (`cvc-identity-constraint.4.2.1`): with `<xs:anyAttribute
+  namespace="##other"/>` on `a`'s type, `xs:unique` on `@xsi:bogus` refused
+  `<r><a xsi:bogus="1"/></r>`. Structures §3.11.4, Identity-constraint
+  Satisfied clause 3 (clause 4.2.1 in XSD 1.0): F "evaluates … to a sequence
+  of nodes S. S contains zero or more ·skipped· nodes, at most one node whose
+  ·governing· type definition is either a simple type definition or a
+  complex type definition with {variety} simple, and no other nodes." Such an
+  attribute is one node now, under XSD 1.0 and 1.1, and such documents are
+  valid; beside another attribute, `@*` still selects two nodes.
+- Under XSD 1.1, an abstract member of a substitution group whose head a
+  complex type's content model declares, taken by the type's open content
+  (`<xs:openContent>` or `<xs:defaultOpenContent>`), was governed by its
+  abstract global declaration and refused (`cvc-elt.2`): with `mab`
+  abstract, of type `M`, in `h`'s group, and `r`'s type declaring `h`,
+  `<r><h/><mab x="1"/></r>` was invalid. A member that is not abstract was
+  already governed by its ·locally declared type·. Structures 1.1 §3.8.6.3:
+  "A list of particles implicitly contains an element declaration if and only
+  if a member of the list contains that element declaration in its
+  ·substitution group·"; §3.3.6.4: "An element declaration is in the
+  substitution group of HEAD if and only if it is ·substitutable· for HEAD",
+  with no {abstract} condition; so the member's type is its ·locally declared
+  type· (§3.4.4.1 clause 2) and its global declaration does not govern it
+  (§3.3.4.6 clause 4.3). Such documents are now valid, in the validator and
+  in the generated tables. An abstract member that a wildcard particle takes
+  is still refused: its global declaration governs it there. XSD 1.0 is
+  unchanged.
+- Under XSD 1.1, a wildcard with `notQName="##definedSibling"` refused the
+  name of every declared member of the substitution group of an element its
+  content model declares, also of a member that is not substitutable for the
+  head: one that the head's `block`, the head type's `block`, or a `block` on
+  a type between the member's type and the head's keeps out of the group.
+  With `h` of type `TB`, `TE` extending `TB` with `block="extension"`, and
+  `m_tee` of a type extending `TE` in `h`'s group, `<w><h/><m_tee/></w>` under
+  a sequence of `h` and a `lax` wildcard with `##definedSibling` was invalid.
+  Structures 1.1 §3.10.4.1, Item Valid (Wildcard) clause 3: the expanded
+  name "does not ·match· any element declaration ·contained· in the content
+  model of T, whether ·directly·, ·indirectly·, or ·implicitly·"; §3.8.6.3
+  and §3.3.6.4 (above) and Substitution Group OK (Transitive), §3.3.6.3
+  clauses 2.1 and 2.3, decide which members are in the group. A member that
+  is not substitutable is now taken by such a wildcard, also by an open
+  content's; abstract members that are substitutable stay excluded. Such
+  documents are now valid. XSD 1.0 has no `##definedSibling`.
+- `xs:redefine` of an attribute group compared a `fixed` value of the
+  redefining group with the original's as text, under XSD 1.0 and 1.1. It
+  refused redefinitions that keep the value: an `xs:int` `fixed="1"` written
+  `fixed="01"`, an `xs:QName` `p:x` written `q:x` with `p` and `q` bound to
+  one namespace, an `xs:token` `x` written `" x"`; and it accepted one that
+  changes it: an `xs:QName` `p:x` written `p:x` with `p` bound to another
+  namespace in the redefining document. Structures 1.1 §4.2.3, clause 7.2.2
+  of the redefinition constraints, judges the two groups as a complex type
+  restriction and its base (§3.4.6.3 clause 3), where a use subsumes another
+  when "5.2.2 SVC.{variety} = fixed and SVC.{value} is equal or identical to
+  GVC.{value}." The values are now compared as a complex type restriction
+  already compared them: in the original use's type, each literal read with
+  the namespace bindings where it is written. The first three schemas now
+  compile; the last one is refused (`src-redefine.7.2.2`). A redefinition
+  that drops the value or relaxes it to a `default` is refused as before.
+- Under XSD 1.0, a complex type with simple content compared date/time values
+  in the XSD 1.1 year count, where `-0001` is 2 BCE, in two places. A
+  `<simpleContent>` restriction refused an `enumeration` or a restated
+  `fixed` bounding facet equal to its base's across the 1 BCE / 1 CE
+  boundary (`-0001-12-31T23:00:00-01:00` and `0001-01-01T00:00:00Z`) with
+  `cos-st-restricts`. And a simple content value was checked against the
+  restriction's bounds and enumeration in that count: a value equal in XSD 1.0
+  to an enumeration value or an inclusive bound was refused, and one equal to
+  an exclusive bound accepted. XML Schema 1.0 Part 2 §3.2.7: "There is no
+  year 0, and '0000' is not a valid lexical representation. '-0001' is the
+  lexical representation of the year 1 Before Common Era", so the two values
+  above are one. Both are now read in the XSD 1.0 count, as a simple type's
+  facets and values already were: such schemas compile,
+  and such values are valid, except the one equal to an exclusive bound, which
+  is now invalid. XSD 1.1 is unchanged, and list and union simple content
+  already compared in the version's count.
+
+### Performance
+
+- XPath (`xsd11`): `|`, `intersect` and `except` sort their operands once and
+  decide membership in one merge pass, instead of testing every node against
+  every node already taken. In a release build, `count(//row | //cell)` over
+  a document of 600,000 nodes takes 91.9 ms instead of 123,016 ms (150,000
+  nodes: 24.2 ms instead of 6,607 ms), and `count(orders/(@*|node()))` over
+  100,000 children 5.6 ms instead of 2,885 ms. A navigator that answers
+  `XmlNodeOrder::Unknown` for two nodes (none in this crate does) gets the
+  0.4.0 computation. Results are unchanged (XQTS 8,047 of 8,047).
+- XPath (`xsd11`): `fn:distinct-values` finds a value's possible duplicates
+  through a hash index from nine values on, and compares it with those only,
+  by the same comparison as before; shorter sequences, and sequences the
+  index does not model (a collation without a sort key, among others), keep
+  the pairwise loop. In a release build, `count(distinct-values(1 to 20000))`
+  takes 2.4 ms instead of 23,199 ms, and the same over 5,000 distinct strings
+  2.3 ms instead of 1,362 ms. The same values are kept in the same order, and
+  `FOCH0002` is raised where it was. Results are unchanged (XQTS 8,047 of
+  8,047).
+- `BufferDocNavigator::move_to_prev_sibling`, and with it the
+  `preceding-sibling::` axis over a `BufferDocument`, finds the previous
+  sibling from the node layout, in as many steps as the previous sibling's
+  last descendant is deep, instead of walking the siblings from the first
+  one; where the layout does not give it, the walk runs as before. In a
+  release build with `xsd11`,
+  `sum(for $e in /r/e return count($e/preceding-sibling::*))` over 4,000
+  siblings takes 376 ms instead of 42,751 ms, and the same with
+  `preceding-sibling::node()` over 6,000 siblings (elements with an attribute
+  and content three deep, text and comments) 243 ms instead of 46,533 ms.
+  Results are unchanged (XQTS 8,047 of 8,047).
+- An `xs:integer` or `xs:decimal` becomes an `xs:double`, and an `xs:integer`
+  an `xs:decimal`, without writing and parsing its text where a direct
+  conversion gives the same value by construction (an integer that fits 128
+  bits; a decimal with a mantissa of at most 2^53 and a scale of at most 22);
+  every other value goes through its text as before. This is
+  `XmlValue::as_double` and `XmlValue::as_decimal`, and with them XPath's
+  arithmetic and comparisons that promote to `xs:double` and its numeric
+  predicates. In a release build with `xsd11`,
+  `sum(for $i in 1 to 1000000 return $i * 1.5e0)` executes 4.53 billion
+  instructions instead of 5.92 billion,
+  `count((1 to 1000000)[. = 5.0e5])` 5.91 billion instead of 7.22 billion, and
+  `count(for $i in 1 to 300000 return (1, 2, 3)[$i mod 3 + 1])` 9.34 billion
+  instead of 10.06 billion (mean of two runs each). Results are unchanged
+  (XQTS 8,047 of 8,047).
+- XPath (`xsd11`): a path step resolves the names of its name test once, when
+  the step starts, instead of looking them up for every node it tests. Over a
+  document of about 140,000 nodes, with each step run 20 times, in a release
+  build, `/r/g/item/name` executes 1.12 billion instructions instead of 1.22
+  billion and `//item` 2.19 billion instead of 2.26 billion (the whole
+  process, parsing the document included; mean of two runs). Results are
+  unchanged (XQTS 8,047 of 8,047).
+- XPath (`xsd11`): `string-length()` and `normalize-space()` of the context
+  node, the candidate strings of `fn:id` and `fn:idref`, and XPath 1.0
+  `number()` borrow a node's string value where the navigator lends it
+  (`DomNavigator::value_ref`) instead of copying it. Over the same document,
+  each expression run 20 times, in a release build,
+  `sum(//@id/string-length())` executes 2.62 billion instructions instead of
+  2.76 billion (the whole process; mean of two runs). Results are unchanged (XQTS 8,047 of
+  8,047).
+- XPath (`xsd11`): `fn:nilled` and the nilled clause of `element(N, T)` and
+  `schema-element(N)` read the nilled property with `DomNavigator::is_nilled`
+  (see *Added*) instead of computing the element's typed value, which for an
+  element that is not nilled validated its text against its simple type only
+  to answer "not nilled". Over a typed `BufferDocument` of 80,000 elements,
+  each step run 20 times, in a release build,
+  `count(//element(*, xs:decimal))` executes 4.52 billion instructions
+  instead of 7.07 billion, `count(//schema-element(v))` 4.06 billion instead
+  of 5.23 billion and `count(//*[nilled(.)])` 8.09 billion instead of 10.81
+  billion (the whole process, building and validating the document included;
+  mean of two runs). Results are unchanged (XQTS 8,047 of 8,047).
+
 ## [0.4.0] - 2026-12-05
 
 This release raises the minimum supported Rust version, moves to
