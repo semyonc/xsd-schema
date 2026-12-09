@@ -929,6 +929,16 @@ impl<N: DomNavigator> EvalState<N> {
         self.variables.ensure_len(var_count);
     }
 
+    /// How many variable slots the store has.
+    pub(crate) fn variable_slots(&self) -> usize {
+        self.variables.len()
+    }
+
+    /// How many compiled regular expressions the regex cache holds.
+    pub(crate) fn compiled_regexes(&self) -> usize {
+        self.regex_cache.len()
+    }
+
     /// The variable store. Test-only.
     #[cfg(test)]
     pub(crate) fn variables(&self) -> &VarStore<super::functions::XPathValue<N>> {

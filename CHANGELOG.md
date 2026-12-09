@@ -75,8 +75,11 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   variables are cleared after each evaluation, whether it succeeds or fails. A
   session has no lifetime parameter and serves one evaluation at a time: it is
   borrowed mutably, and a host function that evaluates another expression uses
-  a second session. It is `Send` and `Sync` when its navigator is. What a
-  session saves is what a context of its own builds again in every evaluation.
+  a second session. It is `Send` and `Sync` when its navigator is. Its `Debug`
+  shows what it keeps without the values: how many variable slots and
+  compiled regular expressions, the current dateTime and the implicit
+  timezone. What a session saves is what a context of its own builds again in
+  every evaluation.
   Instructions per evaluation in a release build, through one session against
   a context of its own, for small expressions evaluated once per element of a
   document of 10,000 elements: with 200 declared variables of which two are

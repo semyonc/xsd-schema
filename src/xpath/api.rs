@@ -1286,6 +1286,50 @@ impl<N: DomNavigator> Default for XPathSession<N> {
     }
 }
 
+/// What the session keeps, without the values: how many variable slots its
+/// store has, how many compiled regular expressions it holds, the current
+/// dateTime it reports (in UTC; `not read yet` before its first evaluation
+/// if no time was set), and the implicit timezone it starts evaluations with.
+/// After an evaluation that panicked, the session keeps no storage: both
+/// counts are 0 until the next evaluation.
+impl<N: DomNavigator> std::fmt::Debug for XPathSession<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XPathSession")
+            .field("variable_slots", &self.state.variable_slots())
+            .field("compiled_regexes", &self.state.compiled_regexes())
+            .field("current_time", &SessionInstant(self.instant))
+            .field("implicit_timezone", &self.timezone)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A session's instant as its `Debug` shows it.
+struct SessionInstant(Option<Option<HostClock>>);
+
+impl std::fmt::Debug for SessionInstant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => f.write_str("not read yet"),
+            Some(None) => f.write_str("none, no clock"),
+            Some(Some(clock)) => {
+                match super::operators::datetime_from_unix(
+                    clock.seconds,
+                    clock.nanos,
+                    TimezoneOffset(0),
+                ) {
+                    Ok(datetime) => write!(f, "{datetime}"),
+                    // A year beyond the value struct's.
+                    Err(_) => write!(
+                        f,
+                        "{} s and {} ns from 1970-01-01T00:00:00Z",
+                        clock.seconds, clock.nanos
+                    ),
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // TypedEvaluator - For advanced variable binding with known navigator type
 // ============================================================================

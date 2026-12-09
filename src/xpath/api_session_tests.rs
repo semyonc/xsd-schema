@@ -601,6 +601,59 @@ fn the_base_uri_is_the_static_contexts_in_every_evaluation() {
 }
 
 #[test]
+fn a_session_shows_what_it_keeps_as_counts() {
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    let mut session = XPathSession::<Nav>::new();
+    assert_eq!(
+        format!("{session:?}"),
+        "XPathSession { variable_slots: 0, compiled_regexes: 0, \
+         current_time: not read yet, implicit_timezone: None, .. }"
+    );
+
+    let expr = XPathExpr::compile_with_vars(
+        "matches($a, '^x') or matches($b, 'y$') or $c",
+        &ctx,
+        &["a", "b", "c"],
+    )
+    .unwrap();
+    let long = "a value the output leaves out ".repeat(10);
+    session.set_current_time(UNIX_EPOCH + Duration::from_millis(1_000_000_000_250));
+    session.set_implicit_timezone(Some(TimezoneOffset::from_hm(5, 30)));
+    let result = expr
+        .evaluator(&ctx)
+        .with_variable("a", long.as_str())
+        .unwrap()
+        .with_variable("b", "y")
+        .unwrap()
+        .with_variable("c", false)
+        .unwrap()
+        .run_in_session(&mut session, None)
+        .unwrap();
+    assert_eq!(result.as_bool(), Some(true));
+    let shown = format!("{session:?}");
+    assert_eq!(
+        shown,
+        "XPathSession { variable_slots: 3, compiled_regexes: 2, \
+         current_time: 2001-09-09T01:46:40.25Z, implicit_timezone: Some(TimezoneOffset(330)), .. }"
+    );
+    assert!(!shown.contains("leaves out"));
+
+    // An evaluation that panics takes the storage with it.
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        expr.evaluator(&ctx)
+            .run_in_session_with(&mut session, None, |_| {
+                panic!("the setup panics on purpose")
+            })
+    }));
+    assert!(panicked.is_err());
+    assert!(format!("{session:?}").starts_with(
+        "XPathSession { variable_slots: 0, compiled_regexes: 0, \
+         current_time: 2001-09-09T01:46:40.25Z,"
+    ));
+}
+
+#[test]
 fn a_session_compiles_each_regular_expression_once() {
     let names = NameTable::new();
     let ctx = XPathContext::new(&names);
