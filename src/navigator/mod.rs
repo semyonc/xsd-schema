@@ -403,6 +403,62 @@ pub trait DomNavigator: Clone {
 mod tests {
     use super::*;
 
+    /// `RoXmlNavigator::value_ref` is its `value` on every node: elements of
+    /// one text run, of several and of none, the document node, attributes,
+    /// namespace nodes, comments and processing instructions.
+    #[test]
+    fn roxml_value_ref_is_value_on_every_node() {
+        let xml = concat!(
+            "<!--before--><?pi one?>",
+            "<r xmlns='urn:d' xmlns:p='urn:p' k='1'>t1<a x='1' p:y=' 2 '/>t2<!-- c --><?p  d ?>",
+            "<![CDATA[x]]>  <b>in</b> \n<p:c><d>t<e/>u</d></p:c><f/></r><!--after-->",
+        );
+        let doc = ::roxmltree::Document::parse(xml).expect("parse xml");
+        let mut checked = 0;
+        let mut pending = vec![RoXmlNavigator::new(&doc)];
+        while let Some(node) = pending.pop() {
+            let mut cursors = vec![node.clone()];
+            let mut attribute = node.clone();
+            if attribute.move_to_first_attribute() {
+                loop {
+                    cursors.push(attribute.clone());
+                    if !attribute.move_to_next_attribute() {
+                        break;
+                    }
+                }
+            }
+            let mut namespace = node.clone();
+            if namespace.move_to_first_namespace(NamespaceAxisScope::All) {
+                loop {
+                    cursors.push(namespace.clone());
+                    if !namespace.move_to_next_namespace(NamespaceAxisScope::All) {
+                        break;
+                    }
+                }
+            }
+            for nav in cursors {
+                assert_eq!(
+                    nav.value_ref(),
+                    nav.value(),
+                    "{:?} {}",
+                    nav.node_type(),
+                    nav.local_name()
+                );
+                checked += 1;
+            }
+            let mut child = node.clone();
+            if child.move_to_first_child() {
+                loop {
+                    pending.push(child.clone());
+                    if !child.move_to_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(checked > 25, "{checked}");
+    }
+
     #[test]
     fn test_dom_node_type_equality() {
         assert_eq!(DomNodeType::Element, DomNodeType::Element);

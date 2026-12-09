@@ -665,7 +665,7 @@ impl<N: DomNavigator> FunctionEvaluator<N> for XPath10Evaluator {
                             // XPath 1.0 §4.4: the string value read as a
                             // Number, or NaN.
                             crate::xpath::iterator::XmlItem::Node(nav) => {
-                                atomize::xpath10_string_to_number(&nav.value())
+                                atomize::xpath10_string_to_number(&nav.value_ref())
                             }
                             crate::xpath::iterator::XmlItem::Atomic(v) => {
                                 atomize::to_number_xpath10(&v)

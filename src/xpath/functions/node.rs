@@ -12,6 +12,8 @@
 //! - fn:root
 //! - fn:id
 
+use std::borrow::Cow;
+
 use crate::ids::NameId;
 use crate::namespace::qname::QualifiedName;
 use crate::namespace::table::NameTable;
@@ -555,7 +557,7 @@ pub fn idref<N: DomNavigator>(
 /// xs:NCName]`, F&O 1.0 §15.5.3), each once.
 fn collect_idref_candidates<N: DomNavigator>(value: XPathValue<N>) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
-    let mut push = |s: String| {
+    let mut push = |s: &str| {
         let trimmed = s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
         if crate::namespace::is_ncname(trimmed) && !candidates.iter().any(|c| c == trimmed) {
             candidates.push(trimmed.to_string());
@@ -563,10 +565,10 @@ fn collect_idref_candidates<N: DomNavigator>(value: XPathValue<N>) -> Vec<String
     };
     match value {
         XPathValue::Empty => {}
-        XPathValue::Item(item) => push(item_string_value(item)),
+        XPathValue::Item(item) => push(&item_string_value(&item)),
         XPathValue::Sequence(items) => {
-            for item in items {
-                push(item_string_value(item));
+            for item in &items {
+                push(&item_string_value(item));
             }
         }
     }
@@ -597,9 +599,9 @@ fn collect_id_tokens<N: DomNavigator>(value: XPathValue<N>) -> Vec<String> {
     let mut tokens = Vec::new();
     match value {
         XPathValue::Empty => {}
-        XPathValue::Item(item) => push_tokens(&item_string_value(item), &mut tokens),
+        XPathValue::Item(item) => push_tokens(&item_string_value(&item), &mut tokens),
         XPathValue::Sequence(items) => {
-            for item in items {
+            for item in &items {
                 push_tokens(&item_string_value(item), &mut tokens);
             }
         }
@@ -607,11 +609,13 @@ fn collect_id_tokens<N: DomNavigator>(value: XPathValue<N>) -> Vec<String> {
     tokens
 }
 
-/// Get the string value of an XmlItem for ID tokenization.
-fn item_string_value<N: DomNavigator>(item: XmlItem<N>) -> String {
+/// Get the string value of an XmlItem for ID tokenization. The tokens are
+/// copied out of it, so a node's value is borrowed where the navigator can
+/// lend it.
+fn item_string_value<N: DomNavigator>(item: &XmlItem<N>) -> Cow<'_, str> {
     match item {
-        XmlItem::Node(nav) => nav.value(),
-        XmlItem::Atomic(v) => crate::xpath::atomize::string_value(&v),
+        XmlItem::Node(nav) => nav.value_ref(),
+        XmlItem::Atomic(v) => Cow::Owned(crate::xpath::atomize::string_value(v)),
     }
 }
 

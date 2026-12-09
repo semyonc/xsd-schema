@@ -6755,3 +6755,133 @@ mod wave_b_error_tests {
         );
     }
 }
+
+/// Functions that read a node's string value — `string-length()`,
+/// `normalize-space()`, `fn:id`, `fn:idref`, and XPath 1.0 `number()` and
+/// `number(node)` — answer as their forms over `string(.)` do, on every node
+/// of both navigators.
+mod node_value_read_tests {
+    use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::table::NameTable;
+    use crate::navigator::{DomNavigator, RoXmlNavigator};
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::functions::{XPath10Catalog, XPath10Evaluator};
+    use crate::xpath::{XPathContext, XPathMode};
+
+    const DOC: &str = concat!(
+        r#"<r xmlns:p="urn:p"><a xml:id="a1" k=" 12 " n="-.5" p:z="1e3">  x  y  <b>1e3</b>z"#,
+        r#"<!-- c  c --><?pi  d  ?></a><ref>a1  b2</ref><ref t=" b2 "/><b xml:id="b2">abc</b>"#,
+        r#"<num> -7.25 </num><e/></r>"#,
+    );
+
+    const XPATH20: [(&str, &str); 9] = [
+        (
+            "count(//(node() | @* | namespace::*)[string-length() != string-length(string(.))])",
+            "0",
+        ),
+        (
+            "count(//(node() | @* | namespace::*)[normalize-space() != normalize-space(string(.))])",
+            "0",
+        ),
+        ("count(//(node() | @* | namespace::*)) > 30", "true"),
+        (
+            "sum(//(node() | @*)/string-length()) = sum(//(node() | @*)/string-length(string(.)))",
+            "true",
+        ),
+        ("//a/string-length()", "12"),
+        ("//a/normalize-space()", "x y 1e3z"),
+        (
+            "deep-equal(id(//ref | //ref/@t), id(for $r in (//ref | //ref/@t) return string($r)))",
+            "true",
+        ),
+        (
+            "count(idref(//*/@xml:id)) = count(idref(for $a in //*/@xml:id return string($a)))",
+            "true",
+        ),
+        ("string-join(//@*/normalize-space(), '|')", "a1|12|-.5|1e3|b2|b2"),
+    ];
+
+    /// `fn:id` by name, on the buffer navigator only: `RoXmlNavigator` keeps
+    /// the trait's default `find_element_by_id`, which finds no element.
+    const BUFFER_ONLY: [(&str, &str); 2] = [
+        ("string-join(id(//ref)/name(), ',')", "a,b"),
+        ("string-join(id(//ref/@t)/name(), ',')", "b"),
+    ];
+
+    const XPATH10: [(&str, &str); 7] = [
+        (
+            "count(//node()[string(number()) != string(number(string(.)))])",
+            "0",
+        ),
+        (
+            "count(//@*[string(number()) != string(number(string(.)))])",
+            "0",
+        ),
+        (
+            "count(//node()[string(number(.)) != string(number(string(.)))])",
+            "0",
+        ),
+        (
+            "count(//@*[string(number(.)) != string(number(string(.)))])",
+            "0",
+        ),
+        ("number(//a/@k)", "12"),
+        ("number(//a/@n)", "-0.5"),
+        ("number(//num)", "-7.25"),
+    ];
+
+    fn eval<N: DomNavigator>(nav: N, names: &NameTable, expr: &str, xpath10: bool) -> String {
+        let expr = format!("string({expr})");
+        let catalog = XPath10Catalog;
+        let ctx = if xpath10 {
+            XPathContext::new(names)
+                .with_mode(XPathMode::XPath10)
+                .with_function_catalog(&catalog)
+        } else {
+            XPathContext::new(names)
+        };
+        let compiled = XPathExpr::compile(&expr, &ctx).unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let value = compiled
+            .evaluator(&ctx)
+            .run_with_node_and_setup(Some(nav), |e| {
+                if xpath10 {
+                    e.context().set_function_evaluator(Some(&XPath10Evaluator));
+                }
+            })
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let strings: Vec<String> = value
+            .into_vec()
+            .iter()
+            .filter_map(|item| item.to_owned_string())
+            .collect();
+        strings.join(" ")
+    }
+
+    #[test]
+    fn node_string_values_read_as_string_of_the_node() {
+        let names = NameTable::new();
+        let doc = roxmltree::Document::parse(DOC).expect("parse xml");
+        let arena = bumpalo::Bump::new();
+        let buffer =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(DOC.as_bytes())
+                .expect("parse xml");
+        let buffer_root = || BufferDocNavigator::new(&buffer, buffer.root());
+        for (cases, xpath10) in [(&XPATH20[..], false), (&XPATH10[..], true)] {
+            for (expr, want) in cases {
+                let roxml = eval(RoXmlNavigator::new(&doc), &names, expr, xpath10);
+                assert_eq!(roxml, *want, "roxmltree: {expr}");
+                let buffered = eval(buffer_root(), &names, expr, xpath10);
+                assert_eq!(buffered, *want, "buffer: {expr}");
+            }
+        }
+        for (expr, want) in BUFFER_ONLY {
+            assert_eq!(
+                eval(buffer_root(), &names, expr, false),
+                want,
+                "buffer: {expr}"
+            );
+        }
+    }
+}

@@ -2017,6 +2017,76 @@ mod tests {
         }
     }
 
+    /// Every node under and including `nav`'s: attributes and namespace nodes
+    /// too.
+    fn every_node_of<'a>(nav: BufferDocNavigator<'a>) -> Vec<BufferDocNavigator<'a>> {
+        let mut nodes = Vec::new();
+        let mut pending = vec![nav];
+        while let Some(node) = pending.pop() {
+            nodes.push(node.clone());
+            let mut attribute = node.clone();
+            if attribute.move_to_first_attribute() {
+                loop {
+                    nodes.push(attribute.clone());
+                    if !attribute.move_to_next_attribute() {
+                        break;
+                    }
+                }
+            }
+            let mut namespace = node.clone();
+            if namespace.move_to_first_namespace(NamespaceAxisScope::All) {
+                loop {
+                    nodes.push(namespace.clone());
+                    if !namespace.move_to_next_namespace(NamespaceAxisScope::All) {
+                        break;
+                    }
+                }
+            }
+            let mut child = node.clone();
+            if child.move_to_first_child() {
+                loop {
+                    pending.push(child.clone());
+                    if !child.move_to_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+        nodes
+    }
+
+    /// `value_ref` is `value` on every node of every building path's
+    /// documents — elements of one text run, of several and of none, the
+    /// document node, attributes, namespace nodes, comments and processing
+    /// instructions. XPath reads a node's string value through either.
+    #[test]
+    fn value_ref_is_value_on_every_node() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let schema_set = prev_sibling_schema_set();
+        let mut borrowed = 0;
+        let mut checked = 0;
+        for (what, doc) in prev_sibling_documents(&arena, &names, &schema_set) {
+            let doc = doc_ref(&arena, doc);
+            let mut root = doc.create_navigator();
+            root.move_to_root();
+            for nav in every_node_of(root) {
+                let value_ref = nav.value_ref();
+                assert_eq!(
+                    value_ref,
+                    nav.value(),
+                    "{what}: {:?} {}",
+                    nav.node_type(),
+                    nav.local_name()
+                );
+                borrowed += usize::from(matches!(value_ref, Cow::Borrowed(_)));
+                checked += 1;
+            }
+        }
+        assert!(checked > 250, "{checked}");
+        assert!(borrowed * 2 > checked, "{borrowed} of {checked}");
+    }
+
     /// Cursors whose previous-sibling step ends before any walk: an attribute
     /// and a namespace node (virtual parent), a fragment's top node, an
     /// orphan's top; and the walk back over a fragment's top-level trees.
