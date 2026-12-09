@@ -44,7 +44,7 @@ use crate::namespace::qname::QualifiedName;
 
 use super::arena::{AstArena, AstNodeId, SourceSpan};
 use super::bind::bind_node;
-use super::context::{DynamicContext, NameBinder, VarSlotId, XPathContext};
+use super::context::{DynamicContext, EvalState, NameBinder, VarSlotId, XPathContext};
 use super::deps::{analyze, ExprDependencies, FunctionCallRef};
 use super::error::{XPathError, XPathWarning};
 use super::eval::eval_node;
@@ -800,30 +800,54 @@ impl<'expr, 'ctx> XPathEvaluator<'expr, 'ctx> {
         self,
         context_node: Option<N>,
     ) -> Result<XPathValue<N>, XPathError> {
-        // Create dynamic context
-        let mut dyn_ctx = DynamicContext::new(self.static_ctx, self.expr.var_slots);
+        let state = EvalState::fresh(self.expr.var_slots);
+        self.run_core(state, context_node, |_| {}).0
+    }
+
+    /// The one evaluation path of every entry: build a dynamic context around
+    /// `state`, apply this evaluator's settings, the context node, the pending
+    /// variables and `setup`, evaluate, and hand the warnings to the collector.
+    /// Returns the context with the result: an evaluation in a context of its
+    /// own drops it.
+    #[inline]
+    fn run_core<N, F>(
+        self,
+        state: EvalState<N>,
+        context_node: Option<N>,
+        setup: F,
+    ) -> (Result<XPathValue<N>, XPathError>, DynamicContext<'ctx, N>)
+    where
+        N: DomNavigator,
+        F: FnOnce(&mut DynamicContext<'ctx, N>),
+    {
+        let mut dyn_ctx = DynamicContext::from_state(self.static_ctx, state);
         dyn_ctx.set_regex_cache(self.regex_cache);
         if let Some(clock) = self.run_clock {
             dyn_ctx.set_run_clock(clock);
         }
 
-        // Set context node if provided
+        // Set context node if provided (in place: what `with_context_node`
+        // sets, without moving the context)
         if let Some(node) = context_node {
-            dyn_ctx = dyn_ctx.with_context_node(node);
+            dyn_ctx.context_item = Some(XmlItem::Node(node));
+            dyn_ctx.context_position = 1;
+            dyn_ctx.context_size = 1;
         }
 
-        // Set pending variables
+        // Set pending variables (from with_variable calls)
         for (slot, pending) in self.pending_vars {
             let value: XPathValue<N> = pending.into_xpath_value();
             dyn_ctx.set_variable(slot, value);
         }
+
+        setup(&mut dyn_ctx);
 
         // Evaluate the expression
         let result = eval_node(&self.expr.arena, self.expr.root, &mut dyn_ctx);
         if let Some(warnings) = self.warnings {
             warnings.borrow_mut().extend(dyn_ctx.take_warnings());
         }
-        result
+        (result, dyn_ctx)
     }
 
     /// Evaluate and return the result as a boolean.
@@ -955,40 +979,16 @@ impl<'expr, 'ctx> XPathEvaluator<'expr, 'ctx> {
         N: DomNavigator + 'ctx,
         F: for<'d> FnOnce(&mut TypedEvaluator<'expr, 'ctx, 'd, N>),
     {
-        // Create dynamic context
-        let mut dyn_ctx = DynamicContext::new(self.static_ctx, self.expr.var_slots);
-        dyn_ctx.set_regex_cache(self.regex_cache);
-        if let Some(clock) = self.run_clock {
-            dyn_ctx.set_run_clock(clock);
-        }
-
-        // Set context node if provided
-        if let Some(node) = context_node {
-            dyn_ctx = dyn_ctx.with_context_node(node);
-        }
-
-        // Set pending variables (from with_variable calls)
-        for (slot, pending) in self.pending_vars {
-            let value: XPathValue<N> = pending.into_xpath_value();
-            dyn_ctx.set_variable(slot, value);
-        }
-
-        // Create typed evaluator and run setup callback
-        {
-            let mut typed_eval = TypedEvaluator {
-                expr: self.expr,
-                static_ctx: self.static_ctx,
-                dyn_ctx: &mut dyn_ctx,
-            };
-            setup(&mut typed_eval);
-        } // typed_eval dropped here, releasing the borrow
-
-        // Evaluate the expression
-        let result = eval_node(&self.expr.arena, self.expr.root, &mut dyn_ctx);
-        if let Some(warnings) = self.warnings {
-            warnings.borrow_mut().extend(dyn_ctx.take_warnings());
-        }
-        result
+        let state = EvalState::fresh(self.expr.var_slots);
+        let (expr, static_ctx) = (self.expr, self.static_ctx);
+        self.run_core(state, context_node, |dyn_ctx| {
+            setup(&mut TypedEvaluator {
+                expr,
+                static_ctx,
+                dyn_ctx,
+            })
+        })
+        .0
     }
 }
 
@@ -1624,5 +1624,89 @@ mod tests {
         assert_eq!(number("' 2.5e1 '"), 25.0);
         assert_eq!(number("true()"), 1.0);
         assert_eq!(number("false()"), 0.0);
+    }
+
+    #[test]
+    fn test_every_entry_starts_from_a_new_context_with_the_evaluators_settings() {
+        use crate::types::value::TimezoneOffset;
+
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names)
+            .with_implicit_timezone(TimezoneOffset::from_hm(2, 0))
+            .with_base_uri("http://example.com/base/");
+        let expr =
+            XPathExpr::compile_with_vars("concat(name(.), ':', $a)", &ctx, &["a", "b"]).unwrap();
+        let unset = expr.external_vars()[1].slot;
+        let doc = roxmltree::Document::parse("<root><item/></root>").unwrap();
+        let mut nav = RoXmlNavigator::new(&doc);
+        nav.move_to_first_child();
+
+        // What the setup callback sees: the node as the focus, the static
+        // context's timezone and base URI, the evaluator's variable, nothing
+        // else set.
+        let mut seen = 0;
+        let result = expr
+            .evaluator(&ctx)
+            .with_variable("a", 7)
+            .unwrap()
+            .run_with_node_and_setup(Some(nav.clone()), |eval| {
+                let dynamic = eval.context();
+                assert!(matches!(dynamic.context_item, Some(XmlItem::Node(_))));
+                assert_eq!((dynamic.context_position, dynamic.context_size), (1, 1));
+                assert_eq!(
+                    dynamic.implicit_timezone,
+                    Some(TimezoneOffset::from_hm(2, 0))
+                );
+                assert_eq!(
+                    dynamic.base_uri.as_deref(),
+                    Some("http://example.com/base/")
+                );
+                assert!(dynamic.current_datetime.is_none());
+                assert_eq!(dynamic.variables.len(), 2);
+                assert!(dynamic.get_variable(unset).is_none());
+                assert!(dynamic.take_warnings().is_empty());
+                seen += 1;
+            })
+            .unwrap();
+        assert_eq!(seen, 1);
+        assert_eq!(result.to_owned_string().as_deref(), Some("root:7"));
+        let result = expr
+            .evaluator(&ctx)
+            .with_variable("a", 7)
+            .unwrap()
+            .run_with_node(nav)
+            .unwrap();
+        assert_eq!(result.to_owned_string().as_deref(), Some("root:7"));
+
+        // Without a node, no focus.
+        let expr = XPathExpr::compile("string(static-base-uri())", &ctx).unwrap();
+        let result = expr
+            .evaluator(&ctx)
+            .run_with::<RoXmlNavigator<'static>, _>(|eval| {
+                let dynamic = eval.context();
+                assert!(dynamic.context_item.is_none());
+                assert_eq!((dynamic.context_position, dynamic.context_size), (0, 0));
+            })
+            .unwrap();
+        assert_eq!(
+            result.to_owned_string().as_deref(),
+            Some("http://example.com/base/")
+        );
+
+        // `DynamicContext::new` builds the same context.
+        let dynamic = DynamicContext::<RoXmlNavigator<'static>>::new(&ctx, 2);
+        assert!(dynamic.context_item.is_none());
+        assert_eq!((dynamic.context_position, dynamic.context_size), (0, 0));
+        assert_eq!(
+            dynamic.implicit_timezone,
+            Some(TimezoneOffset::from_hm(2, 0))
+        );
+        assert_eq!(
+            dynamic.base_uri.as_deref(),
+            Some("http://example.com/base/")
+        );
+        assert!(dynamic.current_datetime.is_none());
+        assert_eq!(dynamic.variables.len(), 2);
+        assert!(dynamic.get_variable(0).is_none() && dynamic.get_variable(1).is_none());
     }
 }

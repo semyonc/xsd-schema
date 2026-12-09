@@ -798,6 +798,40 @@ impl<V> Default for VarStore<V> {
 // DynamicContext (for eval-time)
 // ============================================================================
 
+/// The part of a [`DynamicContext`] that borrows nothing: the variable store,
+/// the caches and the buffers an evaluation fills. A context is built around
+/// one ([`DynamicContext::from_state`]); everything else it holds (the static
+/// context, the focus, the timezone, the clock, what a host lends) is set
+/// when it is built.
+pub(crate) struct EvalState<N: DomNavigator> {
+    variables: VarStore<super::functions::XPathValue<N>>,
+    compare_cache: crate::xpath::compare_cache::GeneralCompareCache,
+    regex_cache: crate::xpath::regex_cache::RunCache,
+    collation_cache: crate::xpath::collation::CollationCache,
+    warnings: Vec<super::error::XPathWarning>,
+    warned_sites: Vec<WarningSite>,
+    /// Overwritten with the static base URI when a context is built from the
+    /// state; kept so that its allocation can be reused.
+    base_uri: Option<String>,
+}
+
+impl<N: DomNavigator> EvalState<N> {
+    /// The state of a new context: `var_count` unset variable slots, empty
+    /// caches, no warnings.
+    #[inline]
+    pub(crate) fn fresh(var_count: usize) -> Self {
+        Self {
+            variables: VarStore::new(var_count),
+            compare_cache: Default::default(),
+            regex_cache: Default::default(),
+            collation_cache: Default::default(),
+            warnings: Vec::new(),
+            warned_sites: Vec::new(),
+            base_uri: None,
+        }
+    }
+}
+
 /// XPath 2.0 dynamic context for expression evaluation.
 ///
 /// The dynamic context provides runtime information:
@@ -931,6 +965,25 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
     ///
     /// The var_count should be NameBinder::len() after binding.
     pub fn new(static_context: &'a XPathContext<'a>, var_count: usize) -> Self {
+        Self::from_state(static_context, EvalState::fresh(var_count))
+    }
+
+    /// A dynamic context for `static_context` built around `state`: no focus,
+    /// the static context's implicit timezone and base URI, the system clock,
+    /// no function evaluator, extension or lent regex cache. Over a
+    /// [fresh](EvalState::fresh) state it is what [`new`](Self::new) builds.
+    #[inline]
+    pub(crate) fn from_state(static_context: &'a XPathContext<'a>, state: EvalState<N>) -> Self {
+        let EvalState {
+            variables,
+            compare_cache,
+            regex_cache,
+            collation_cache,
+            warnings,
+            warned_sites,
+            mut base_uri,
+        } = state;
+        base_uri.clone_from(&static_context.base_uri);
         Self {
             static_context,
             context_item: None,
@@ -938,18 +991,18 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
             context_size: 0,
             current_datetime: None,
             implicit_timezone: static_context.implicit_timezone,
-            base_uri: static_context.base_uri.clone(),
+            base_uri,
             host_clock: std::cell::OnceCell::new(),
             run_clock: None,
-            variables: VarStore::new(var_count),
+            variables,
             function_evaluator: None,
             extension: None,
-            compare_cache: Default::default(),
-            regex_cache: Default::default(),
+            compare_cache,
+            regex_cache,
             host_regex_cache: None,
-            collation_cache: Default::default(),
-            warnings: Vec::new(),
-            warned_sites: Vec::new(),
+            collation_cache,
+            warnings,
+            warned_sites,
         }
     }
 
