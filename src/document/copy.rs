@@ -840,7 +840,6 @@ impl<'a> BufferDocumentBuilder<'a> {
             self.declare_namespace_on_open_element(decl_prefix, decl_uri)?;
         }
 
-        self.sync_last_attribute();
         let attr_ref = self.attribute(local_name, namespace_uri, &prefix, &value)?;
         if let Some(binding) = binding {
             self.set_node_binding(attr_ref, binding)?;

@@ -480,9 +480,11 @@ impl<'a> BufferDocumentBuilder<'a> {
     }
 
     /// Marks the end of attributes; subsequent content nodes are children.
+    ///
+    /// Until the element's first content node, [`attribute`](Self::attribute)
+    /// still adds an attribute to it, after the ones it has.
     pub fn end_of_attributes(&mut self) {
         self.last_sibling = NULL;
-        self.last_attr = NULL;
     }
 
     /// Accumulates text content; coalesced on the next structural event.
@@ -1188,35 +1190,6 @@ impl<'a> BufferDocumentBuilder<'a> {
             None,
         );
         Ok(())
-    }
-
-    /// Points `last_attr` at the last attribute of the open element, so that a
-    /// further [`attribute`](Self::attribute) chains onto it.
-    ///
-    /// [`end_of_attributes`](Self::end_of_attributes) clears that cursor; a
-    /// host that appends an attribute item after it (perfectly legal as long as
-    /// the element has no children yet) would otherwise orphan the new node.
-    pub(crate) fn sync_last_attribute(&mut self) {
-        if self.last_attr != NULL || !self.has_open_element() {
-            return;
-        }
-        if !self
-            .doc
-            .nodes
-            .get(self.parent)
-            .has_flag(Node::HAS_ATTRIBUTE)
-        {
-            return;
-        }
-        let mut cursor = self.doc.first_child_of(self.parent);
-        loop {
-            let next = self.doc.nodes.get(cursor).next_sibling;
-            if next == NULL || self.doc.nodes.get(next).node_type() != NodeType::Attribute {
-                break;
-            }
-            cursor = next;
-        }
-        self.last_attr = cursor;
     }
 
     /// The open element's attribute with this expanded name, if it has one.
@@ -3808,6 +3781,39 @@ mod tests {
         );
         let doc = builder.finalize().unwrap();
         assert_eq!(serialized(&doc), "<r/>");
+    }
+
+    /// Before content, an attribute is accepted after
+    /// [`end_of_attributes`](BufferDocumentBuilder::end_of_attributes) too,
+    /// and the element has both.
+    #[test]
+    fn an_attribute_after_end_of_attributes_before_content_is_kept() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut builder = make_builder(&arena, &names);
+        builder.start_element("r", "", "", &[]).unwrap();
+        builder.attribute("a", "", "", "1").unwrap();
+        builder.end_of_attributes();
+        builder.attribute("b", "", "", "2").unwrap();
+        builder.text("t");
+        builder.end_element().unwrap();
+        let doc = builder.finalize().unwrap();
+        let mut nav = doc.create_navigator();
+        assert!(nav.move_to_first_child());
+        let mut attributes = Vec::new();
+        let mut attr = nav.clone();
+        if attr.move_to_first_attribute() {
+            loop {
+                attributes.push(attr.local_name().to_string());
+                if !attr.move_to_next_attribute() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(attributes, ["a", "b"]);
+        assert!(nav.move_to_first_child());
+        assert_eq!(nav.node_type(), crate::navigator::DomNodeType::Text);
+        assert_eq!(serialized(&doc), "<r a=\"1\" b=\"2\">t</r>");
     }
 }
 

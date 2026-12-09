@@ -326,6 +326,11 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   attributes into a buffer document twenty times takes 7,260 M instructions
   instead of 7,261 M. [Upgrading to
   0.4](doc/UPGRADING_0_4.md#changes-in-041) shows the smallest call.
+- `BufferDocumentBuilder::attribute` (`xsd11`) after `end_of_attributes`,
+  while the element had no content yet, was accepted but not joined to the
+  element's other attributes: the element did not have it, and navigation
+  found it where the element's content starts. It is now the element's last
+  attribute, as `copy_attribute` already made it.
 
 ### Performance
 
