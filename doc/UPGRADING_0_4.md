@@ -670,3 +670,42 @@ the clause of each.
     BCE / 1 CE (`-0001-12-31T23:00:00-01:00` for `0001-01-01T00:00:00Z`)
     compiles, and a value equal to an enumeration value or an inclusive bound
     there is valid; a value equal to an exclusive bound is now invalid.
+
+One call of the document push API (`xsd11`) is refused too:
+
+- **`BufferDocumentBuilder::attribute` refuses an attribute after content.**
+  An element's attributes come before its content in a buffer document, and
+  its navigation relies on it; 0.4.0 accepted an attribute added after a child
+  element, text, a comment or a processing instruction, and the document then
+  answered wrong or panicked when navigated. The smallest call now refused:
+
+  ```rust
+  # #[cfg(feature = "xsd11")] {
+  use bumpalo::Bump;
+  use xsd_schema::document::{BufferDocumentBuilder, BufferDocumentError, BufferDocumentOptions};
+  use xsd_schema::namespace::NameTable;
+
+  let arena = Bump::new();
+  let names = NameTable::new();
+  let mut builder =
+      BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())?;
+  builder.start_element("r", "", "", &[])?;
+  builder.end_of_attributes();
+  builder.text("t");
+  // accepted by 0.4.0
+  let refused = builder.attribute("k", "", "", "v").unwrap_err();
+  assert!(matches!(refused, BufferDocumentError::AttributeAfterContent { .. }));
+  assert_eq!(
+      refused.to_string(),
+      r#"attribute "k" cannot be added after the element already has content"#,
+  );
+  # }
+  # Ok::<(), Box<dyn std::error::Error>>(())
+  ```
+
+  It fails with `BufferDocumentError::AttributeAfterContent`: "attribute "k"
+  cannot be added after the element already has content". The same holds at
+  document level after the root element. The builder is left as it was. A
+  document read from text, a typed document and `copy_attribute` (which
+  already refused it) are not affected. What to change: add an element's
+  attributes before its content.

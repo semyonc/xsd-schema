@@ -801,7 +801,7 @@ impl<'a> BufferDocumentBuilder<'a> {
                 name: qualified_name(attr),
             });
         }
-        if self.content_state().children_started {
+        if self.has_content() {
             return Err(CopyError::AttributeAfterContent {
                 name: qualified_name(attr),
             });
@@ -948,10 +948,9 @@ impl<'a> BufferDocumentBuilder<'a> {
         if self.content_state().last_atomic {
             self.text(" ");
         }
+        // `text` recorded the content.
         self.text(&text);
-        let state = self.content_state_mut();
-        state.children_started = true;
-        state.last_atomic = true;
+        self.content_state_mut().last_atomic = true;
         Ok(())
     }
 

@@ -14,7 +14,9 @@ function evaluator, is under *Changed*), makes the validation tables of a
 generated module available to a program that reads its schema when it starts,
 and adds a session that keeps the storage of an XPath dynamic context from one
 evaluation to the next (*Added*). It removes no public item and changes no
-signature. Code needs no change. A schema needs one if it puts an
+signature. Code needs no change unless it adds an attribute through
+`BufferDocumentBuilder::attribute` after the element's content, which is now
+refused (*Fixed*). A schema needs one if it puts an
 `xs:enumeration` on a boolean type, uses one global attribute declaration
 twice in one complex type or attribute group, or declares in an extension an
 attribute that its base inherited through a restriction: such a schema no
@@ -309,6 +311,21 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   The crate's TimSort (`xpath::timsort`) no longer panics on a comparator
   that is not a consistent order: the elements come back in an unspecified
   order, each once. Nothing changes with the navigators of this crate.
+- `BufferDocumentBuilder::attribute` (`xsd11`) accepted an attribute once
+  the open element had content (a child element, text, a comment or a
+  processing instruction), or at document level after the root element. The
+  attribute was stored after the content, while navigation finds an
+  element's content after its last attribute, so the document then answered
+  wrong nodes or panicked ("Nul and ChildValue have no DomNodeType
+  equivalent"). An element's attributes come before its content, as
+  `copy_attribute` already required. **Such a call is now refused** with
+  `BufferDocumentError::AttributeAfterContent { name }`, a new variant
+  ("attribute "k" cannot be added after the element already has content"),
+  and the builder is left as it was. A document read from text, a typed
+  document and a copy are not affected; reading 20,000 elements of eight
+  attributes into a buffer document twenty times takes 7,260 M instructions
+  instead of 7,261 M. [Upgrading to
+  0.4](doc/UPGRADING_0_4.md#changes-in-041) shows the smallest call.
 
 ### Performance
 

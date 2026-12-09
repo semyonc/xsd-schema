@@ -55,16 +55,27 @@ struct ElementBuildState {
 /// the container that is currently being filled: whether it already has a
 /// child (an attribute may not follow one) and whether the item appended last
 /// was an atomic value (two adjacent atomic values are separated by a single
-/// space). Both are per-container, so the builder keeps one of these for every
-/// open element plus one for the document level.
+/// space). The second is kept per container, one of these for every open
+/// element plus one for the document level; the first is the builder's
+/// `content_started`, one flag for every level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ContentState {
-    /// A text, element, comment, processing-instruction or atomic item has
-    /// been appended to this container.
-    pub(crate) children_started: bool,
     /// The item appended last was an atomic value, so the next atomic value
     /// needs a separating space.
     pub(crate) last_atomic: bool,
+}
+
+/// The refusal of an attribute after content, with the attribute's
+/// qualified name. Kept out of [`BufferDocumentBuilder::attribute`]'s code.
+#[cold]
+#[inline(never)]
+fn attribute_after_content(local_name: &str, prefix: &str) -> BufferDocumentError {
+    let name = if prefix.is_empty() {
+        local_name.to_owned()
+    } else {
+        format!("{prefix}:{local_name}")
+    };
+    BufferDocumentError::AttributeAfterContent { name }
 }
 
 // ── hash_name ─────────────────────────────────────────────────────────
@@ -91,6 +102,12 @@ pub struct BufferDocumentBuilder<'a> {
     element_stack: Vec<ElementBuildState>,
     /// One entry per open container, the document level first. Never empty.
     content_states: Vec<ContentState>,
+    /// Whether the container being filled (the open element, or the document
+    /// with no element open) has content: a child element, text, a comment, a
+    /// processing instruction or an atomic item. An attribute may not follow
+    /// content. One flag serves every level: an element starts without
+    /// content, and an element that ends is content of its parent.
+    content_started: bool,
     pending_spans: Vec<(u32, usize)>,
     #[allow(dead_code)]
     options: BufferDocumentOptions,
@@ -192,6 +209,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             current_namespace: NsRef::NULL,
             element_stack: Vec::new(),
             content_states: vec![ContentState::default()],
+            content_started: false,
             pending_spans: Vec::new(),
             options,
             xml_id_name: (effective_names.add("id"), xml_uri_id),
@@ -330,6 +348,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             has_attrs: false,
         });
         self.content_states.push(ContentState::default());
+        self.content_started = false;
         self.parent = elem_ref;
         self.last_sibling = NULL;
         self.last_attr = NULL;
@@ -352,6 +371,14 @@ impl<'a> BufferDocumentBuilder<'a> {
     ///
     /// The builder does not look for an attribute of the same name already on
     /// the element: calling this twice with one name makes two attribute nodes.
+    ///
+    /// An element's attributes come before its content: the call is refused
+    /// with [`BufferDocumentError::AttributeAfterContent`] once the open
+    /// element has a child element, text, a comment or a processing
+    /// instruction (with no element open, once the document has one), as
+    /// [`copy_attribute`](Self::copy_attribute) refuses it with
+    /// [`CopyError::AttributeAfterContent`](super::CopyError::AttributeAfterContent).
+    /// A refused call leaves the builder as it was.
     pub fn attribute(
         &mut self,
         local_name: &str,
@@ -359,6 +386,13 @@ impl<'a> BufferDocumentBuilder<'a> {
         prefix: &str,
         value: &str,
     ) -> Result<u32, BufferDocumentError> {
+        // The navigation of the buffer finds an element's content after its
+        // last attribute pair, so an attribute cannot follow content. One
+        // flag test: the reader and the typed builder never get here after
+        // content.
+        if self.has_content() {
+            return Err(attribute_after_content(local_name, prefix));
+        }
         let local_id = self.doc.names.add(local_name);
         let uri_id = self.doc.names.add(ns_uri);
         let prefix_id = self.doc.names.add(prefix);
@@ -722,6 +756,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         if self.content_states.len() > 1 {
             self.content_states.pop();
         }
+        self.content_started = true;
 
         // If element has namespace declarations, restore previous scope
         let elem_node = self.doc.nodes.get(self.parent);
@@ -1059,9 +1094,15 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// attribute may no longer follow, and an atomic run is broken.
     #[inline]
     fn note_child_appended(&mut self) {
-        let state = self.content_state_mut();
-        state.children_started = true;
-        state.last_atomic = false;
+        self.content_started = true;
+        self.content_state_mut().last_atomic = false;
+    }
+
+    /// Whether the container being filled already has content, so that an
+    /// attribute may no longer be added to it.
+    #[inline]
+    pub(crate) fn has_content(&self) -> bool {
+        self.content_started
     }
 
     /// Whether an element is open, i.e. whether content is being added to an
@@ -1115,7 +1156,7 @@ impl<'a> BufferDocumentBuilder<'a> {
     ) -> Result<(), BufferDocumentError> {
         debug_assert!(self.has_open_element(), "no element is open");
         debug_assert!(
-            !self.content_state().children_started,
+            !self.has_content(),
             "a child was already added to this element"
         );
         let elem_ref = self.parent;
@@ -3670,6 +3711,103 @@ mod tests {
         let doc = builder.finalize().unwrap();
         assert_eq!(doc.get_element_by_id("doc"), None);
         assert_eq!(doc.get_element_by_id("txt"), None);
+    }
+
+    // ── An attribute after content ────────────────────────────────────
+
+    /// The message of a refused [`attribute`](BufferDocumentBuilder::attribute).
+    fn refusal(result: Result<u32, BufferDocumentError>) -> String {
+        let error = result.expect_err("an attribute after content is refused");
+        assert!(
+            matches!(error, BufferDocumentError::AttributeAfterContent { .. }),
+            "{error:?}"
+        );
+        error.to_string()
+    }
+
+    fn serialized(doc: &BufferDocument<'_>) -> String {
+        crate::document::serialize::to_string(&doc.create_navigator(), &Default::default()).unwrap()
+    }
+
+    /// An element's attributes come right after it in the node array, before
+    /// its content, and navigation relies on it; an attribute after a child
+    /// element is refused, and the builder goes on as if it had not been
+    /// asked.
+    #[test]
+    fn an_attribute_after_a_child_element_is_refused() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut builder = make_builder(&arena, &names);
+        builder.start_element("r", "", "", &[]).unwrap();
+        builder.end_of_attributes();
+        builder.start_element("c", "", "", &[]).unwrap();
+        builder.end_of_attributes();
+        builder.end_element().unwrap();
+        assert_eq!(
+            refusal(builder.attribute("k", "", "", "v")),
+            "attribute \"k\" cannot be added after the element already has content"
+        );
+        builder.end_element().unwrap();
+        let doc = builder.finalize().unwrap();
+
+        let mut nav = doc.create_navigator();
+        assert!(nav.move_to_first_child());
+        assert_eq!(nav.local_name(), "r");
+        assert!(!nav.move_to_first_attribute());
+        assert!(nav.move_to_first_child());
+        assert_eq!(nav.node_type(), crate::navigator::DomNodeType::Element);
+        assert_eq!(nav.local_name(), "c");
+        assert_eq!(serialized(&doc), "<r><c/></r>");
+    }
+
+    /// Text, a comment and a processing instruction are content too; the
+    /// text is still in the builder's buffer when the attribute comes. The
+    /// name in the message is the qualified name.
+    #[test]
+    fn an_attribute_after_text_a_comment_or_a_processing_instruction_is_refused() {
+        type Content = fn(&mut BufferDocumentBuilder<'_>);
+        let contents: [(Content, &str); 3] = [
+            (|b| b.text("t"), "<r>t</r>"),
+            (|b| b.comment("c").unwrap(), "<r><!--c--></r>"),
+            (
+                |b| b.processing_instruction("p", "d").unwrap(),
+                "<r><?p d?></r>",
+            ),
+        ];
+        for (content, want) in contents {
+            let arena = Bump::new();
+            let names = NameTable::new();
+            let mut builder = make_builder(&arena, &names);
+            builder.start_element("r", "", "", &[]).unwrap();
+            builder.attribute("a", "", "", "1").unwrap();
+            builder.end_of_attributes();
+            content(&mut builder);
+            assert_eq!(
+                refusal(builder.attribute("k", "urn:x", "p", "v")),
+                "attribute \"p:k\" cannot be added after the element already has content"
+            );
+            builder.end_element().unwrap();
+            let doc = builder.finalize().unwrap();
+            assert_eq!(serialized(&doc), want.replace("<r>", "<r a=\"1\">"));
+        }
+    }
+
+    /// At document level, an attribute after the root element is refused
+    /// for the same reason.
+    #[test]
+    fn an_attribute_at_document_level_after_content_is_refused() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut builder = make_builder(&arena, &names);
+        builder.start_element("r", "", "", &[]).unwrap();
+        builder.end_of_attributes();
+        builder.end_element().unwrap();
+        assert_eq!(
+            refusal(builder.attribute("k", "", "", "v")),
+            "attribute \"k\" cannot be added after the element already has content"
+        );
+        let doc = builder.finalize().unwrap();
+        assert_eq!(serialized(&doc), "<r/>");
     }
 }
 
