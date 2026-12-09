@@ -329,10 +329,11 @@ impl<N: DomNavigator> IComparer<XmlItem<N>> for XPathComparer {
                     XmlNodeOrder::After => Ordering::Greater,
                     XmlNodeOrder::Same => Ordering::Equal,
                     XmlNodeOrder::Unknown => {
-                        // Different documents - compare by some stable ordering
-                        // In C#, this compares hash codes of document roots.
-                        // For now, we treat unknown as equal to maintain stability.
-                        // This could be enhanced to use document identifiers if available.
+                        // The navigator cannot order the two nodes (nodes of
+                        // trees it does not order): this comparer takes them
+                        // as equal. The engine's own document-order sorts
+                        // order such trees themselves (see
+                        // `DomNavigator::compare_position`).
                         Ordering::Equal
                     }
                 }

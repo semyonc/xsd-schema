@@ -15,8 +15,9 @@ use crate::ids::NameId;
 use crate::types::value::{XmlAtomicValue, XmlValue, XmlValueKind};
 use crate::types::XmlTypeCode;
 
+use super::document_order::{sort_in_document_order, TreeOrder};
 use super::error::XPathError;
-use super::item_set::{ItemSet, XPathComparer, XPathEqualityComparer};
+use super::item_set::{ItemSet, XPathEqualityComparer};
 use super::iterator::XmlItem;
 use super::timsort::TimSort;
 use super::{DomNavigator, XmlNodeOrder};
@@ -39,12 +40,27 @@ use super::{DomNavigator, XmlNodeOrder};
 /// The operands are concatenated and sorted once (`O(n log n)`); a duplicate
 /// is then found next to the node it repeats.
 ///
+/// Nodes of trees the navigator cannot order against each other
+/// ([`XmlNodeOrder::Unknown`]) are ordered tree by tree, the trees in the
+/// order of their first node in the operands (see
+/// [`DomNavigator::compare_position`]).
+///
 /// # Errors
 ///
 /// Returns XPTY0004 if either sequence contains non-node items.
 pub fn union_nodes<N: DomNavigator + Clone>(
     left: Vec<XmlItem<N>>,
     right: Vec<XmlItem<N>>,
+) -> Result<Vec<XmlItem<N>>, XPathError> {
+    union_with_tree_order(left, right, &mut TreeOrder::default())
+}
+
+/// [`union_nodes`], with the trees the navigator cannot order taking their
+/// places in `trees`, the order of an evaluation's trees.
+pub(crate) fn union_with_tree_order<N: DomNavigator>(
+    left: Vec<XmlItem<N>>,
+    right: Vec<XmlItem<N>>,
+    trees: &mut TreeOrder<N>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
     require_nodes(&left)?;
     require_nodes(&right)?;
@@ -57,7 +73,7 @@ pub fn union_nodes<N: DomNavigator + Clone>(
     };
     Ok(match kept {
         Some(kept) => take(items, &kept),
-        None => pairwise_distinct_sorted(items),
+        None => pairwise_distinct_sorted(items, trees),
     })
 }
 
@@ -71,7 +87,8 @@ pub fn union_nodes<N: DomNavigator + Clone>(
 /// in document order.
 ///
 /// Both operands are sorted once and compared in one merge pass
-/// (`O(n log n + m log m)`).
+/// (`O(n log n + m log m)`). Nodes of trees the navigator cannot order are
+/// ordered as by [`union_nodes`].
 ///
 /// # Errors
 ///
@@ -80,9 +97,19 @@ pub fn intersect_nodes<N: DomNavigator + Clone>(
     left: Vec<XmlItem<N>>,
     right: Vec<XmlItem<N>>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
+    intersect_with_tree_order(left, right, &mut TreeOrder::default())
+}
+
+/// [`intersect_nodes`], with the trees the navigator cannot order taking
+/// their places in `trees`, the order of an evaluation's trees.
+pub(crate) fn intersect_with_tree_order<N: DomNavigator>(
+    left: Vec<XmlItem<N>>,
+    right: Vec<XmlItem<N>>,
+    trees: &mut TreeOrder<N>,
+) -> Result<Vec<XmlItem<N>>, XPathError> {
     require_nodes(&left)?;
     require_nodes(&right)?;
-    Ok(filter_by_membership(left, &right, true))
+    Ok(filter_by_membership(left, &right, true, trees))
 }
 
 /// Compute the difference of two node sequences (left except right).
@@ -95,7 +122,8 @@ pub fn intersect_nodes<N: DomNavigator + Clone>(
 /// but not in the second operand, in document order.
 ///
 /// Both operands are sorted once and compared in one merge pass
-/// (`O(n log n + m log m)`).
+/// (`O(n log n + m log m)`). Nodes of trees the navigator cannot order are
+/// ordered as by [`union_nodes`].
 ///
 /// # Errors
 ///
@@ -104,9 +132,19 @@ pub fn except_nodes<N: DomNavigator + Clone>(
     left: Vec<XmlItem<N>>,
     right: Vec<XmlItem<N>>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
+    except_with_tree_order(left, right, &mut TreeOrder::default())
+}
+
+/// [`except_nodes`], with the trees the navigator cannot order taking their
+/// places in `trees`, the order of an evaluation's trees.
+pub(crate) fn except_with_tree_order<N: DomNavigator>(
+    left: Vec<XmlItem<N>>,
+    right: Vec<XmlItem<N>>,
+    trees: &mut TreeOrder<N>,
+) -> Result<Vec<XmlItem<N>>, XPathError> {
     require_nodes(&left)?;
     require_nodes(&right)?;
-    Ok(filter_by_membership(left, &right, false))
+    Ok(filter_by_membership(left, &right, false, trees))
 }
 
 /// XPath 2.0 §3.3.3: the operands of `|`, `intersect` and `except` are node
@@ -136,10 +174,9 @@ fn node_of<N: DomNavigator>(item: &XmlItem<N>) -> &N {
 ///
 /// A navigator may answer `XmlNodeOrder::Unknown` for two nodes it cannot
 /// order (neither navigator of this crate does; both order whole trees).
-/// Its order is then not a total order: sorting the operands with it could
-/// meet a comparison the TimSort refuses, with a panic, on input the
-/// pairwise path never sorts. Such operands take the pairwise path, before
-/// any sort, and their result stays what it was.
+/// Its order is then not a total order. Such operands take the pairwise
+/// path, before any sort here; its sort ([`sort_in_document_order`]) orders
+/// those trees itself.
 fn orderable<N: DomNavigator>(operands: &[&[XmlItem<N>]]) -> bool {
     let mut nodes = operands.iter().flat_map(|items| items.iter()).map(node_of);
     match nodes.next() {
@@ -151,8 +188,9 @@ fn orderable<N: DomNavigator>(operands: &[&[XmlItem<N>]]) -> bool {
 /// The document order of `items`, as indices into it.
 ///
 /// The sort is the crate's stable TimSort with the comparison of
-/// [`XPathComparer`], the one the pairwise path below sorts with, so nodes
-/// that compare `Same` keep their input order. `None` when the navigator
+/// [`XPathComparer`](super::item_set::XPathComparer), so nodes that compare
+/// `Same` keep their input order.
+/// `None` when the navigator
 /// still answers `XmlNodeOrder::Unknown` for some pair (after
 /// [`orderable`], only a navigator that orders each node against the first
 /// but not every two others): the caller then takes the pairwise path.
@@ -227,6 +265,7 @@ fn filter_by_membership<N: DomNavigator>(
     left: Vec<XmlItem<N>>,
     right: &[XmlItem<N>],
     keep_members: bool,
+    trees: &mut TreeOrder<N>,
 ) -> Vec<XmlItem<N>> {
     let sorted = if orderable(&[&left, right]) {
         document_order(&left).zip(document_order(right))
@@ -244,6 +283,7 @@ fn filter_by_membership<N: DomNavigator>(
             pairwise_distinct_sorted(
                 left.into_iter()
                     .filter(|item| right.iter().any(|r| eq.equals(item, r)) == keep_members),
+                trees,
             )
         }
     }
@@ -299,13 +339,16 @@ fn merge_membership<N: DomNavigator>(
 }
 
 /// §3.3.3 taken literally: every node tested against every node already
-/// kept (the first occurrence stays), then one stable sort by
-/// [`XPathComparer`]. This is how the three operators were computed up to
+/// kept (the first occurrence stays), then one stable document-order sort
+/// ([`sort_in_document_order`]), which places the trees the navigator cannot
+/// order in `trees`. This is how the three operators were computed up to
 /// 0.4.0, in `O(n²)`; it is kept only for a navigator that cannot order
-/// every pair of nodes, so that the result for such a navigator does not
-/// change either.
+/// every pair of nodes, so kept out of the operators' code.
+#[cold]
+#[inline(never)]
 fn pairwise_distinct_sorted<N: DomNavigator>(
     items: impl IntoIterator<Item = XmlItem<N>>,
+    trees: &mut TreeOrder<N>,
 ) -> Vec<XmlItem<N>> {
     let eq = XPathEqualityComparer::new();
     let mut result: ItemSet<XmlItem<N>> = ItemSet::new();
@@ -314,7 +357,7 @@ fn pairwise_distinct_sorted<N: DomNavigator>(
             result.add(item);
         }
     }
-    result.sort_with(&XPathComparer::new());
+    sort_in_document_order(result.as_mut_slice(), trees);
     result.into_iter().collect()
 }
 
@@ -724,8 +767,9 @@ mod tests {
     use crate::namespace::NameTable;
     use crate::navigator::RoXmlNavigator;
     use crate::xpath::api::XPathExpr;
+    use crate::xpath::item_set::XPathComparer;
     use crate::xpath::timsort::timsort_slice_with_comparer;
-    use crate::xpath::XPathContext;
+    use crate::xpath::{XPathContext, XPathValue};
     use bumpalo::Bump;
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -756,6 +800,18 @@ mod tests {
         left: Vec<XmlItem<N>>,
         right: Vec<XmlItem<N>>,
     ) -> Vec<XmlItem<N>> {
+        let mut kept = kept_pairwise(op, left, right);
+        timsort_slice_with_comparer(&mut kept, &XPathComparer::new());
+        kept
+    }
+
+    /// The nodes of the result of `op` before its sort: pairwise identity,
+    /// first occurrence kept, in the order of the operands.
+    fn kept_pairwise<N: DomNavigator>(
+        op: NodeOp,
+        left: Vec<XmlItem<N>>,
+        right: Vec<XmlItem<N>>,
+    ) -> Vec<XmlItem<N>> {
         let same = |a: &XmlItem<N>, b: &XmlItem<N>| XPathEqualityComparer::new().equals(a, b);
         let mut kept: Vec<XmlItem<N>> = Vec::new();
         let candidates: Vec<XmlItem<N>> = match op {
@@ -770,7 +826,6 @@ mod tests {
                 kept.push(item);
             }
         }
-        timsort_slice_with_comparer(&mut kept, &XPathComparer::new());
         kept
     }
 
@@ -896,7 +951,8 @@ mod tests {
 
     /// A host navigator that cannot order nodes of two different trees: it
     /// answers `XmlNodeOrder::Unknown` for them (neither navigator of this
-    /// crate does). `tree` names the document.
+    /// crate does), except that it puts tree 2 before tree 3. `tree` names
+    /// the document.
     #[derive(Clone)]
     struct Unordered<'a> {
         nav: crate::document::BufferDocNavigator<'a>,
@@ -908,10 +964,11 @@ mod tests {
             self.tree == other.tree && self.nav.is_same_position(&other.nav)
         }
         fn compare_position(&self, other: &Self) -> XmlNodeOrder {
-            if self.tree == other.tree {
-                self.nav.compare_position(&other.nav)
-            } else {
-                XmlNodeOrder::Unknown
+            match (self.tree, other.tree) {
+                (this, that) if this == that => self.nav.compare_position(&other.nav),
+                (2, 3) => XmlNodeOrder::Before,
+                (3, 2) => XmlNodeOrder::After,
+                _ => XmlNodeOrder::Unknown,
             }
         }
         fn move_to(&mut self, other: &Self) -> bool {
@@ -981,38 +1038,76 @@ mod tests {
         }
     }
 
-    /// The outcome of `f`: its value, or `None` when it panicked.
-    fn outcome<T>(f: impl FnOnce() -> T) -> Option<T> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+    /// The `Unordered` navigator of an item.
+    fn unordered<'i, 'd>(item: &'i XmlItem<Unordered<'d>>) -> &'i Unordered<'d> {
+        match item {
+            XmlItem::Node(node) => node,
+            XmlItem::Atomic(_) => unreachable!("nodes only"),
+        }
     }
 
-    /// For a navigator that answers `Unknown`, the operators keep the outcome
-    /// they had up to 0.4.0 exactly, order included: the reference is that
-    /// computation, and they fall back to it. That computation's sort can
-    /// refuse such a navigator's order with a panic; the operators must then
-    /// panic too, and only then.
-    #[test]
-    fn node_set_operations_for_a_navigator_that_cannot_order_two_trees() {
-        let arena = Bump::new();
-        let names = NameTable::new();
-        let doc_a = BufferDocument::from_reader_default(MIXED.as_bytes(), &arena, &names).unwrap();
-        let doc_b = BufferDocument::from_reader_default(MIXED.as_bytes(), &arena, &names).unwrap();
-        fn every_node<'d>(
-            names: &NameTable,
-            doc: &'d BufferDocument<'_>,
-            tree: u8,
-        ) -> Vec<XmlItem<Unordered<'d>>> {
+    /// `items` in the order expected for nodes of trees the navigator cannot
+    /// order: the trees in `trees` order (each tree not in it after them, in
+    /// the order of its first node in `items`), each tree's nodes in document
+    /// order. Nodes at the same position keep their order.
+    fn by_tree<'d>(
+        mut items: Vec<XmlItem<Unordered<'d>>>,
+        trees: &[u8],
+    ) -> Vec<XmlItem<Unordered<'d>>> {
+        let mut trees = trees.to_vec();
+        for item in &items {
+            if !trees.contains(&unordered(item).tree) {
+                trees.push(unordered(item).tree);
+            }
+        }
+        let rank = |tree: u8| trees.iter().position(|&t| t == tree).expect("listed above");
+        items.sort_by(|x, y| {
+            let (x, y) = (unordered(x), unordered(y));
+            rank(x.tree)
+                .cmp(&rank(y.tree))
+                .then_with(|| match x.nav.compare_position(&y.nav) {
+                    XmlNodeOrder::Before => Ordering::Less,
+                    XmlNodeOrder::After => Ordering::Greater,
+                    XmlNodeOrder::Same | XmlNodeOrder::Unknown => Ordering::Equal,
+                })
+        });
+        items
+    }
+
+    /// The nodes of each of two documents through `Unordered` (trees 0 and
+    /// 1), every node of each.
+    fn unordered_documents<'d>(
+        names: &NameTable,
+        doc_a: &'d BufferDocument<'_>,
+        doc_b: &'d BufferDocument<'_>,
+    ) -> (Vec<XmlItem<Unordered<'d>>>, Vec<XmlItem<Unordered<'d>>>) {
+        let every_node = |doc: &'d BufferDocument<'_>, tree: u8| {
             let nav = Unordered {
                 nav: doc.create_navigator(),
                 tree,
             };
             nodes_of(names, nav, EVERY_NODE)
-        }
-        let (a, b) = (every_node(&names, &doc_a, 0), every_node(&names, &doc_b, 1));
+        };
+        (every_node(doc_a, 0), every_node(doc_b, 1))
+    }
+
+    /// XPath 2.0 §2.4.1: "The relative order of nodes in distinct trees is
+    /// stable but implementation-dependent". For a navigator that cannot
+    /// order two trees, each operator orders them by the first node of each
+    /// among the nodes it keeps, and each tree's nodes in document order. The
+    /// operands are large enough for the sort to merge runs, where a sort that
+    /// took such a pair as equal could stop with a panic.
+    #[test]
+    fn node_set_operations_order_the_trees_a_navigator_cannot_order() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let doc_a = BufferDocument::from_reader_default(MIXED.as_bytes(), &arena, &names).unwrap();
+        let doc_b = BufferDocument::from_reader_default(MIXED.as_bytes(), &arena, &names).unwrap();
+        let (a, b) = unordered_documents(&names, &doc_a, &doc_b);
 
         // One tree: every pair can be ordered, the merge path is taken.
         differential(&a, 4, 100);
-        // Two trees, mixed in the operands: the navigator cannot order them.
+        // Two trees, mixed in the operands.
         let mut both = a.clone();
         both.extend(b.iter().cloned());
         let mut rng = Lcg(5);
@@ -1022,18 +1117,9 @@ mod tests {
             let left = rng.draw(&both, left_len);
             let right = rng.draw(&both, right_len);
             for op in NODE_OPS {
-                let got = outcome(|| apply(op, left.clone(), right.clone()).expect("nodes only"));
-                let want = outcome(|| reference(op, left.clone(), right.clone()));
-                match (got, want) {
-                    (Some(got), Some(want)) => {
-                        assert_same_nodes(&got, &want, &format!("{op:?}, round {round}"))
-                    }
-                    (None, None) => {}
-                    (got, _) => panic!(
-                        "{op:?}, round {round}: {} now, the other way up to 0.4.0",
-                        if got.is_some() { "a result" } else { "a panic" }
-                    ),
-                }
+                let got = apply(op, left.clone(), right.clone()).expect("nodes only");
+                let want = by_tree(kept_pairwise(op, left.clone(), right.clone()), &[]);
+                assert_same_nodes(&got, &want, &format!("{op:?}, round {round}"));
             }
         }
         // One tree per operand: each sort is total, the merge meets `Unknown`.
@@ -1045,10 +1131,134 @@ mod tests {
                 let got = apply(op, left.clone(), right.clone()).unwrap();
                 assert_same_nodes(
                     &got,
-                    &reference(op, left, right),
+                    &by_tree(kept_pairwise(op, left, right), &[]),
                     &format!("{op:?}, one tree per operand"),
                 );
             }
+        }
+    }
+
+    /// Evaluate `expr` with `$a` and `$b` bound to `a` and `b`.
+    fn evaluate_with<'d>(
+        names: &NameTable,
+        expr: &str,
+        a: &[XmlItem<Unordered<'d>>],
+        b: &[XmlItem<Unordered<'d>>],
+    ) -> Vec<XmlItem<Unordered<'d>>> {
+        let ctx = XPathContext::new(names);
+        let compiled = XPathExpr::compile_with_vars(expr, &ctx, &["a", "b"])
+            .unwrap_or_else(|e| panic!("compile `{expr}`: {e}"));
+        compiled
+            .evaluator(&ctx)
+            .run_with_node_and_setup(None, |ev| {
+                ev.set_variable_by_name("a", XPathValue::from_sequence(a.to_vec()))
+                    .unwrap();
+                ev.set_variable_by_name("b", XPathValue::from_sequence(b.to_vec()))
+                    .unwrap();
+            })
+            .unwrap_or_else(|e| panic!("evaluate `{expr}`: {e}"))
+            .into_vec()
+    }
+
+    /// The path-step sort, for a navigator that cannot order two trees, orders
+    /// them as the operators do: by the first node of each in the step's
+    /// result, each tree's nodes in document order, duplicates removed.
+    #[test]
+    fn a_path_orders_the_trees_a_navigator_cannot_order() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let doc_a = BufferDocument::from_reader_default(MIXED.as_bytes(), &arena, &names).unwrap();
+        let doc_b = BufferDocument::from_reader_default(MIXED.as_bytes(), &arena, &names).unwrap();
+        let (a, b) = unordered_documents(&names, &doc_a, &doc_b);
+        let mut both = a.clone();
+        both.extend(b.iter().cloned());
+        let mut rng = Lcg(7);
+        for round in 0..50 {
+            let len = rng.below(2 * both.len() + 1);
+            let nodes = rng.draw(&both, len);
+            let distinct = kept_pairwise(NodeOp::Union, nodes.clone(), Vec::new());
+            let want = by_tree(distinct, &[]);
+            // An axis step, and a step that is not one.
+            for expr in ["$a/self::node()", "$a/(.)"] {
+                let got = evaluate_with(&names, expr, &nodes, &[]);
+                assert_same_nodes(&got, &want, &format!("`{expr}`, round {round}"));
+            }
+        }
+    }
+
+    /// §2.4.1: document order "is stable, which means that the relative order
+    /// of two nodes will not change during the processing of a given
+    /// expression". The order of two trees the navigator cannot order is the
+    /// one the evaluation's first sort that meets them gives, in every later
+    /// sort of that evaluation, whatever order their nodes come in there.
+    #[test]
+    fn the_order_of_trees_a_navigator_cannot_order_holds_for_an_evaluation() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let doc_a = BufferDocument::from_reader_default(MIXED.as_bytes(), &arena, &names).unwrap();
+        let doc_b = BufferDocument::from_reader_default(MIXED.as_bytes(), &arena, &names).unwrap();
+        let (a, b) = unordered_documents(&names, &doc_a, &doc_b);
+        let a_sorted = by_tree(a.clone(), &[]);
+        let b_sorted = by_tree(b.clone(), &[]);
+        let b_then_a: Vec<_> = b_sorted.iter().chain(&a_sorted).cloned().collect();
+        let a_then_b: Vec<_> = a_sorted.iter().chain(&b_sorted).cloned().collect();
+        for (expr, first) in [
+            ("($b | $a), ($a | $b)", &b_then_a),
+            ("($a | $b), ($b | $a)", &a_then_b),
+            ("($b, $a)/self::node(), ($a | $b)", &b_then_a),
+            ("($a, $b)/self::node(), ($b, $a)/self::node()", &a_then_b),
+            (
+                "($b | $a) intersect ($a, $b), ($a | $b) except ()",
+                &b_then_a,
+            ),
+        ] {
+            let got = evaluate_with(&names, expr, &a, &b);
+            let twice: Vec<_> = first.iter().chain(first).cloned().collect();
+            assert_same_nodes(&got, &twice, &format!("`{expr}`"));
+        }
+    }
+
+    /// The engine places a tree the navigator cannot order before a tree the
+    /// navigator puts after it: here the navigator puts tree 2 before tree 3
+    /// and orders neither against tree 0. Met in the order 3, 0, 2, the trees
+    /// take the order 2, 3, 0, so that every sort of the evaluation agrees
+    /// with the navigator where it answers, including one that meets trees 2
+    /// and 3 only.
+    #[test]
+    fn a_tree_order_keeps_the_order_the_navigator_gives_two_trees() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let docs: Vec<_> = (0..3)
+            .map(|_| BufferDocument::from_reader_default(MIXED.as_bytes(), &arena, &names).unwrap())
+            .collect();
+        fn nodes_of_tree<'d>(
+            names: &NameTable,
+            doc: &'d BufferDocument<'_>,
+            tree: u8,
+        ) -> Vec<XmlItem<Unordered<'d>>> {
+            let nav = Unordered {
+                nav: doc.create_navigator(),
+                tree,
+            };
+            nodes_of(names, nav, EVERY_NODE)
+        }
+        let (zero, two, three) = (
+            nodes_of_tree(&names, &docs[0], 0),
+            nodes_of_tree(&names, &docs[1], 2),
+            nodes_of_tree(&names, &docs[2], 3),
+        );
+        let mut met: Vec<_> = three.clone();
+        met.extend(zero.iter().cloned());
+        met.extend(two.iter().cloned());
+        let want = by_tree(met.clone(), &[2, 3, 0]);
+        for expr in ["$a/self::node()", "$a | ()", "$a/self::node(), ($b | $a)"] {
+            let got = evaluate_with(&names, expr, &met, &three);
+            let want: Vec<_> = if expr.contains(',') {
+                want.iter().chain(&want).cloned().collect()
+            } else {
+                want.clone()
+            };
+            assert_same_nodes(&got, &want, &format!("`{expr}`"));
         }
     }
 

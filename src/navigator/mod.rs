@@ -108,7 +108,8 @@ pub enum XmlNodeOrder {
     After,
     /// Nodes are the same position
     Same,
-    /// Order cannot be determined (different documents)
+    /// Order cannot be determined: the nodes are in two trees the navigator
+    /// does not order (see [`DomNavigator::compare_position`])
     Unknown,
 }
 
@@ -148,6 +149,25 @@ pub trait DomNavigator: Clone {
     fn is_same_position(&self, other: &Self) -> bool;
 
     /// Compare document order of this position with another
+    ///
+    /// For two nodes of one tree the answer is `Before`, `After` or `Same`.
+    /// For nodes of two trees, a navigator that can order the trees answers
+    /// `Before` or `After`, for every pair of their nodes alike (XPath 2.0
+    /// §2.4.1: all the nodes of one tree are before all the nodes of the
+    /// other); both navigators of this crate do. A navigator that cannot
+    /// answers [`XmlNodeOrder::Unknown`].
+    ///
+    /// The XPath engine then orders such trees itself, wherever it sorts
+    /// nodes in document order (path steps, `|`, `intersect`, `except`): one
+    /// tree's nodes after another's, each tree in the navigator's document
+    /// order. An evaluation places a tree the first time it sorts its nodes
+    /// together with a pair the navigator cannot order: after the trees
+    /// already placed (or before the first one whose root the navigator puts
+    /// after its root), in the order of the trees' first nodes in that
+    /// sort's input. A tree keeps its place for the rest of the evaluation,
+    /// so the order of two trees does not change during it. The operators
+    /// `<<` and `>>` are false for a pair the navigator answers `Unknown`
+    /// for.
     fn compare_position(&self, other: &Self) -> XmlNodeOrder;
 
     /// Move this navigator to the position of another

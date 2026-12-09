@@ -1059,6 +1059,12 @@ pub struct DynamicContext<'a, N: DomNavigator> {
     warnings: Vec<super::error::XPathWarning>,
     /// The sites that have warned in this evaluation: each warns once.
     warned_sites: Vec<WarningSite>,
+    /// The order of the trees whose nodes the navigator does not order
+    /// against each other, as this evaluation's document-order sorts place
+    /// them; see [`document_order`](crate::xpath::document_order). Empty and
+    /// allocation-free unless the navigator answers
+    /// [`XmlNodeOrder::Unknown`](crate::navigator::XmlNodeOrder::Unknown).
+    pub(crate) tree_order: crate::xpath::document_order::TreeOrder<N>,
 }
 
 /// Where a warning came from, so that it is raised once per evaluation and
@@ -1118,6 +1124,7 @@ impl<'a, N: DomNavigator> DynamicContext<'a, N> {
             collation_cache: Default::default(),
             warnings,
             warned_sites,
+            tree_order: Default::default(),
         }
     }
 

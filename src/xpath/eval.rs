@@ -33,6 +33,7 @@ use crate::xpath::axis_iterators::{
 };
 use crate::xpath::cast::occurrence_allows_count;
 use crate::xpath::context::{DynamicContext, XPathContext};
+use crate::xpath::document_order::TreeOrder;
 use crate::xpath::error::XPathError;
 use crate::xpath::functions::{
     atomize_sequence, atomize_to_double, atomize_to_single_opt, effective_boolean_value,
@@ -51,7 +52,9 @@ use crate::xpath::operators::{
     general_lt_iter_collated, general_ne_iter_collated,
 };
 use crate::xpath::schema_cast::{cast_value, resolve_cast_target, CastTarget};
-use crate::xpath::sequence_ops::{except_nodes, intersect_nodes, union_nodes};
+use crate::xpath::sequence_ops::{
+    except_with_tree_order, intersect_with_tree_order, union_with_tree_order,
+};
 use crate::xpath::DomNodeType;
 use crate::xpath::{DomNavigator, XPathMode};
 
@@ -586,10 +589,13 @@ pub fn eval_node<N: DomNavigator>(
                     let left_vec = left_val.into_vec();
                     let right_vec = right_val.into_vec();
 
+                    let trees = &mut ctx.tree_order;
                     let result = match bin_op.kind {
-                        BinaryOpKind::Union => union_nodes(left_vec, right_vec)?,
-                        BinaryOpKind::Intersect => intersect_nodes(left_vec, right_vec)?,
-                        BinaryOpKind::Except => except_nodes(left_vec, right_vec)?,
+                        BinaryOpKind::Union => union_with_tree_order(left_vec, right_vec, trees)?,
+                        BinaryOpKind::Intersect => {
+                            intersect_with_tree_order(left_vec, right_vec, trees)?
+                        }
+                        BinaryOpKind::Except => except_with_tree_order(left_vec, right_vec, trees)?,
                         _ => unreachable!(),
                     };
                     Ok(XPathValue::from_sequence(result))
@@ -1350,7 +1356,7 @@ fn eval_path_expr<N: DomNavigator>(
                 let already_ordered = axis_step_keeps_document_order(axis, shape);
                 let items = eval_axis_step(arena, path_step, current_nodes, ctx)?;
                 let sorted = if normalize && !already_ordered {
-                    sort_document_order(items)?
+                    sort_document_order(items, &mut ctx.tree_order)?
                 } else {
                     items
                 };
@@ -1369,7 +1375,7 @@ fn eval_path_expr<N: DomNavigator>(
                 // E1, at its position in E1, with E1's size (§2.1.2).
                 let items = eval_expr_step(arena, step_id, current_nodes, ctx)?;
                 shape = SequenceShape::UNKNOWN;
-                combine_expr_step_results(items, normalize)?
+                combine_expr_step_results(items, normalize, &mut ctx.tree_order)?
             }
         };
 
@@ -1470,12 +1476,13 @@ fn axis_step_result_shape(axis: Axis, input: SequenceShape, normalized: bool) ->
 /// A sequence of fewer than two items is returned untouched.
 fn sort_document_order<N: DomNavigator>(
     items: Vec<XmlItem<N>>,
+    trees: &mut TreeOrder<N>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
     if items.len() < 2 {
         return Ok(items);
     }
     let iter = VecNodeIterator::new(items);
-    let mut doc_order_iter = DocumentOrderNodeIterator::new(iter)?;
+    let mut doc_order_iter = DocumentOrderNodeIterator::in_tree_order(iter, trees)?;
     collect_iterator(&mut doc_order_iter)
 }
 
@@ -1487,6 +1494,7 @@ fn sort_document_order<N: DomNavigator>(
 fn combine_expr_step_results<N: DomNavigator>(
     items: Vec<XmlItem<N>>,
     normalize: bool,
+    trees: &mut TreeOrder<N>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
     let mut has_node = false;
     let mut has_atomic = false;
@@ -1500,7 +1508,7 @@ fn combine_expr_step_results<N: DomNavigator>(
         return Err(XPathError::XPTY0018);
     }
     if has_node && normalize {
-        return sort_document_order(items);
+        return sort_document_order(items, trees);
     }
     Ok(items)
 }

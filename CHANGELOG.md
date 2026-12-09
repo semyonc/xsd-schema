@@ -292,6 +292,24 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   unchanged, and list and union simple content already compared in the
   version's count.
 
+- XPath: for a navigator whose `DomNavigator::compare_position` answers
+  `XmlNodeOrder::Unknown` for nodes of two trees (neither navigator of this
+  crate does), a document-order sort of more than 31 nodes (a path step, `|`,
+  `intersect`, `except`) could stop with a panic, "Comparison method violates
+  its general contract!", and a path step could keep a node twice. XPath 2.0
+  §2.4.1: "The relative order of nodes in distinct trees is stable but
+  implementation-dependent", all the nodes of one tree before all the nodes
+  of the other, and document order "will not change during the processing of
+  a given expression". The engine now orders such trees itself: each tree's
+  nodes together, in the navigator's order, and the trees in the order in
+  which the evaluation's sorts first meet them, kept for the whole
+  evaluation (a tree is placed before one the navigator puts after it).
+  `union_nodes`, `intersect_nodes` and `except_nodes` order them by their
+  first node in the operands. The rustdoc of `compare_position` says this.
+  The crate's TimSort (`xpath::timsort`) no longer panics on a comparator
+  that is not a consistent order: the elements come back in an unspecified
+  order, each once. Nothing changes with the navigators of this crate.
+
 ### Performance
 
 Figures compare 0.4.0 with this release in a release build with `xsd11`, on
@@ -306,7 +324,8 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   takes 86 ms instead of 120,790 ms (150,000 nodes: 21 ms instead of 6,571
   ms), and `count(orders/(@*|node()))` over 100,000 children 5.3 ms instead of
   2,860 ms. A navigator that answers `XmlNodeOrder::Unknown` for two nodes
-  (none in this crate does) gets the 0.4.0 computation.
+  (none in this crate does) gets the 0.4.0 computation, with its trees in the
+  order *Fixed* describes.
 - XPath: `fn:distinct-values` finds a value's possible duplicates through a
   hash index from nine values on, and compares it with those only, by the same
   comparison as before; shorter sequences, and sequences the index does not
