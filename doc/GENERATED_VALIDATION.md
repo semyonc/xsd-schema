@@ -772,17 +772,19 @@ the set was compiled 22 times and each plan built 11 times, each time over a
 freshly compiled set; `check` and the dynamic validator (a `SchemaValidator`
 made once, then a run per document, as in the example) ran in 9 batches of at
 least 150 ms each, after three warm-up calls. The heap rows come from a
-counting allocator: what dropping the plan or the set frees, and the highest
-the heap rose above its level when the first build over the set started. That
-build also leaves in the set the facets it computed for the simple types (0.89
-MB for NF-e), which the dynamic validator computes and keeps too as it meets
-them. A plan has paid for itself after the build divided by what each document
-saves (the dynamic validator less `check`), rounded up: one end of a range
-from the median times, the other from instruction counts (`/usr/bin/time -l`,
-the difference between a process that runs the operation a number of times and
-one that runs it none), which decide where two times are within a few percent.
-`Plan::build`, every global element, costs the same as `build_for_roots` for
-these schemas (within 1 % of instructions) and its plan answers as fast.
+counting allocator: what dropping the plan frees, how much the heap grew while
+the set was compiled, and the highest the heap rose above its level when the
+first build over the set started. That build also leaves in the set the facets
+it computed for the simple types (0.89 MB for NF-e, whose set then holds 16.1
+MB; 0.16 MB for FatturaPA, whose set then holds 1.65 MB), which the dynamic
+validator computes and keeps too as it meets them. A plan has paid for itself
+after the build divided by what each document saves (the dynamic validator
+less `check`), rounded up: one end of a range from the median times, the other
+from instruction counts (`/usr/bin/time -l`, the difference between a process
+that runs the operation a number of times and one that runs it none), which
+decide where two times are within a few percent. `Plan::build`, every global
+element, costs the same as `build_for_roots` for these schemas (within 1 % of
+instructions) and its plan answers as fast.
 
 So a plan of one of these schemas has paid for itself after about a hundred
 documents the size of an invoice, or some 600 for NF-e, whose build takes more
