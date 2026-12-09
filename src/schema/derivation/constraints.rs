@@ -797,7 +797,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
     let mut level_uses: Vec<EffectiveAttributeUse> = Vec::new();
     let mut by_name: HashMap<(Option<NameId>, NameId), ()> = HashMap::new();
 
-    // ct-props-correct clause 4 is XSD 1.0-only. Hoist the `xs:ID` builtin
+    // ct-props-correct clause 5 is XSD 1.0-only. Hoist the `xs:ID` builtin
     // lookup out of the per-complex-type loop; it's an arena-backed constant
     // for the lifetime of the schema set.
     let id_key_for_xsd10 = if schema_set.is_xsd10() {
@@ -852,7 +852,9 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
             }
         }
 
-        // ct-props-correct clause 4 (XSD 1.0 only): "Two distinct members of
+        // ct-props-correct clause 5 (XSD 1.0 only; the number of Xerces-J's
+        // message key `ct-props-correct.5`, the 1.0 text not being in this
+        // repository): "Two distinct members of
         // the {attribute uses} must not have {type definition}s which are
         // both `xs:ID` or are derived from `xs:ID`." XSD 1.1 dropped this
         // constraint — see saxon's id001 test which explicitly documents
@@ -875,7 +877,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
                     "ct-props-correct",
                     format!(
                         "Complex type '{}': attributes '{}' and '{}' both have \
-                         xs:ID-derived types (ct-props-correct clause 4; XSD 1.0 only)",
+                         xs:ID-derived types (ct-props-correct clause 5; XSD 1.0 only)",
                         type_name, first_name, second_name,
                     ),
                     location,

@@ -158,6 +158,12 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   may have. A restriction that states or prohibits the attribute keeps its
   base's use out, as before. [Upgrading to
   0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows what to change.
+- Under XSD 1.0, the error for two attribute uses with `xs:ID` types in one
+  complex type cited `ct-props-correct` clause 4, the clause on two uses with
+  one expanded name; it now cites clause 5, the one-`xs:ID` rule of XSD 1.0
+  ("Complex type '{urn:t}D': attributes 'j' and 'i' both have xs:ID-derived
+  types (ct-props-correct clause 5; XSD 1.0 only)"). The error code,
+  `ct-props-correct`, is unchanged.
 - An attribute of the XML Schema instance namespace other than `xsi:type`,
   `xsi:nil`, `xsi:schemaLocation` and `xsi:noNamespaceSchemaLocation`, taken
   by a `lax` or `skip` attribute wildcard, was handed to identity-constraint
