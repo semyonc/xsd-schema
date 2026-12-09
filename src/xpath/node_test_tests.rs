@@ -1493,6 +1493,34 @@ fn schema_element_test_with_complex_declared_types() {
     );
 }
 
+/// The element tests and `fn:nilled` read one property, the nilled property
+/// (XPath 2.0 §2.5.4.3, §2.5.4.4; F&O 1.0 §2.2): on every element of both
+/// typed fixtures — nilled and not, of simple and of complex types —
+/// `element(*, xs:anyType)` matches exactly the elements that are not nilled,
+/// `element(*, xs:anyType?)` every element, and `fn:nilled` answers the empty
+/// sequence on every other node.
+#[test]
+fn the_element_tests_and_fn_nilled_read_one_nilled_property() {
+    let exprs = [
+        "string-join(//*[nilled(.)]/local-name(), ' ')",
+        "every $e in //* satisfies (($e instance of element(*, xs:anyType)) = not(nilled($e)))",
+        "every $e in //* satisfies ($e instance of element(*, xs:anyType?))",
+        "count(//*) - count(//element(*, xs:anyType)) = count(//*[nilled(.)])",
+        "count(//element(*, xs:anyType?)) = count(//*)",
+        "count((/, //(@* | namespace::* | text() | comment()))/nilled(.))",
+        "count(//(@* | namespace::*))",
+    ];
+    let complex = complex_type_fixture(&exprs);
+    assert_eq!(complex[..6], ["b e m", "true", "true", "true", "true", "0"]);
+    assert_ne!(
+        complex[6], "0",
+        "attributes and namespace nodes were tested"
+    );
+    let simple = schema_test_fixture(&exprs);
+    assert_eq!(simple[..6], ["maybe", "true", "true", "true", "true", "0"]);
+    assert_ne!(simple[6], "0", "attributes and namespace nodes were tested");
+}
+
 /// §2.5.4.4: "If the ElementName specified in the SchemaElementTest is not
 /// found in the in-scope element declarations, a static error is raised
 /// [err:XPST0008]." §2.5.4.6 the same for attributes. Static: raised when the

@@ -1260,8 +1260,7 @@ impl<'a> DomNavigator for BufferDocNavigator<'a> {
         if self.is_on_namespace() {
             return TypedValue::Untyped;
         }
-        let node = self.node();
-        if node.has_flag(Node::IS_NIL) {
+        if self.is_nilled() {
             return TypedValue::Nilled;
         }
         let binding = match self.schema_binding() {
@@ -1321,6 +1320,15 @@ impl<'a> DomNavigator for BufferDocNavigator<'a> {
             Ok(r) => TypedValue::Value(self.resolve_qname_typed_value(r.typed_value)),
             Err(_) => TypedValue::Untyped,
         }
+    }
+
+    /// The node's `IS_NIL` flag, which the typed builder sets on an element it
+    /// found nilled and a copy that preserves annotations replays; the typed
+    /// value answers [`TypedValue::Nilled`] from the same flag. The namespace
+    /// cursor keeps `current` on the owning element, so it is rejected
+    /// explicitly.
+    fn is_nilled(&self) -> bool {
+        !self.is_on_namespace() && self.node().has_flag(Node::IS_NIL)
     }
 
     /// The is-idrefs property (XDM 1.0 §5.6): set on an element or attribute
@@ -2085,6 +2093,116 @@ mod tests {
         }
         assert!(checked > 250, "{checked}");
         assert!(borrowed * 2 > checked, "{borrowed} of {checked}");
+    }
+
+    /// A schema with nillable elements of a simple and of a complex type.
+    const NILLABLE_SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="c">
+        <xs:sequence><xs:element name="v" type="xs:string" minOccurs="0"/></xs:sequence>
+        <xs:attribute name="k" type="xs:integer"/>
+      </xs:complexType>
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="i" type="xs:integer" nillable="true" maxOccurs="unbounded"/>
+        <xs:element name="c" type="c" nillable="true" maxOccurs="unbounded"/>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#;
+
+    /// Two nilled elements, `i[2]` and `c[2]`, each declaring the namespace
+    /// itself, so that their namespace nodes sit on a nilled element; and one
+    /// `xsi:nil="false"`.
+    const NILLABLE_INSTANCE: &str = concat!(
+        r#"<r><i>1</i><i xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/>"#,
+        r#"<i xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="false">2</i>"#,
+        r#"<c k="3"><v>t</v></c>"#,
+        r#"<c xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true" k="4"/></r>"#,
+    );
+
+    /// `is_nilled` is `typed_value() == Nilled` on every node — elements, the
+    /// document node, attributes, namespace nodes (whose cursor sits on the
+    /// owning element: on a nilled one too), text, comments — of the typed
+    /// document, of its copies that keep and that strip annotations, and of
+    /// P9's documents from every building path.
+    #[test]
+    fn is_nilled_is_the_typed_value_nilled_on_every_node() {
+        use crate::document::{
+            Annotations, BufferDocumentBuilder, BufferDocumentOptions, CopyOptions,
+        };
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut schema_set = SchemaSet::new();
+        crate::pipeline::load_and_process_schema(
+            NILLABLE_SCHEMA.as_bytes(),
+            "nillable.xsd",
+            &mut schema_set,
+            None,
+        )
+        .unwrap();
+        let typed = crate::document::build_typed_document(
+            NILLABLE_INSTANCE.as_bytes(),
+            &arena,
+            &schema_set,
+            BufferDocumentOptions::default(),
+        )
+        .unwrap();
+        let copy = |annotations| {
+            let mut root = typed.create_navigator();
+            assert!(root.move_to_first_child());
+            let mut builder = BufferDocumentBuilder::new(
+                &arena,
+                &names,
+                Some(&schema_set),
+                BufferDocumentOptions::default(),
+            )
+            .unwrap();
+            let options = CopyOptions {
+                annotations,
+                ..CopyOptions::default()
+            };
+            builder.copy_subtree(&root, options).unwrap();
+            builder.finalize().unwrap()
+        };
+        let mut docs = vec![
+            (
+                "copy keeping annotations".to_string(),
+                copy(Annotations::Preserve),
+                2,
+            ),
+            (
+                "copy stripping annotations".to_string(),
+                copy(Annotations::Strip),
+                0,
+            ),
+        ];
+        let p9_schema_set = prev_sibling_schema_set();
+        for (what, doc) in prev_sibling_documents(&arena, &names, &p9_schema_set) {
+            docs.push((what, doc, 0));
+        }
+        docs.push(("typed".to_string(), typed, 2));
+
+        let mut namespaces_of_nilled = 0;
+        for (what, doc, want_nilled) in docs {
+            let doc = doc_ref(&arena, doc);
+            let mut root = doc.create_navigator();
+            root.move_to_root();
+            let mut nilled = 0;
+            for nav in every_node_of(root) {
+                assert_eq!(
+                    nav.is_nilled(),
+                    matches!(nav.typed_value(), TypedValue::Nilled),
+                    "{what}: {:?} {}",
+                    nav.node_type(),
+                    nav.local_name()
+                );
+                nilled += usize::from(nav.is_nilled());
+                if nav.node_type() == DomNodeType::Namespace {
+                    let mut owner = nav.clone();
+                    assert!(owner.move_to_parent());
+                    namespaces_of_nilled += usize::from(owner.is_nilled());
+                }
+            }
+            assert_eq!(nilled, want_nilled, "{what}");
+        }
+        assert!(namespaces_of_nilled >= 4, "{namespaces_of_nilled}");
     }
 
     /// Cursors whose previous-sibling step ends before any walk: an attribute

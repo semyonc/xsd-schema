@@ -304,6 +304,21 @@ pub trait DomNavigator: Clone {
     /// nodes, nilled elements, and element-only complex content.
     fn typed_value(&self) -> TypedValue;
 
+    /// The XDM nilled property of the current node (XDM 1.0 §5.8,
+    /// `dm:nilled`): whether it is an element that schema validation found
+    /// nilled. `false` for every other node, and for every node of a tree
+    /// that was never validated.
+    ///
+    /// The answer is always `matches!(self.typed_value(), TypedValue::Nilled)`,
+    /// which is the default implementation. A navigator that holds the
+    /// property apart from the typed value overrides it, so that a reader of
+    /// the property alone — `fn:nilled`, and the nilled clause of the
+    /// `element(N, T)` and `schema-element(N)` tests — does not compute the
+    /// typed value.
+    fn is_nilled(&self) -> bool {
+        matches!(self.typed_value(), TypedValue::Nilled)
+    }
+
     /// The XDM is-idrefs property of the current node (XDM 1.0 §5.6):
     /// whether it is an element or attribute whose typed value holds an
     /// `xs:IDREF` / `xs:IDREFS` (or derived) atomic value (§6.2.4, §6.3.4).
@@ -402,6 +417,50 @@ pub trait DomNavigator: Clone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `RoXmlNavigator` keeps the default `is_nilled`: a tree that was never
+    /// validated has no nilled element, whatever `xsi:nil` says. The document
+    /// node, `r`, `e` and `f` with their `xsi:nil`, the text and the comment:
+    /// eight nodes.
+    #[test]
+    fn roxml_is_nilled_is_false_on_every_node() {
+        let xml = concat!(
+            "<r xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'>",
+            "<e xsi:nil='true'/><f xsi:nil='1'>t</f><!--c--></r>",
+        );
+        let doc = ::roxmltree::Document::parse(xml).expect("parse xml");
+        let mut checked = 0;
+        let mut pending = vec![RoXmlNavigator::new(&doc)];
+        while let Some(node) = pending.pop() {
+            assert!(
+                !node.is_nilled(),
+                "{:?} {}",
+                node.node_type(),
+                node.local_name()
+            );
+            let mut attribute = node.clone();
+            if attribute.move_to_first_attribute() {
+                loop {
+                    assert!(!attribute.is_nilled(), "@{}", attribute.local_name());
+                    checked += 1;
+                    if !attribute.move_to_next_attribute() {
+                        break;
+                    }
+                }
+            }
+            checked += 1;
+            let mut child = node.clone();
+            if child.move_to_first_child() {
+                loop {
+                    pending.push(child.clone());
+                    if !child.move_to_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 8);
+    }
 
     /// `RoXmlNavigator::value_ref` is its `value` on every node: elements of
     /// one text run, of several and of none, the document node, attributes,

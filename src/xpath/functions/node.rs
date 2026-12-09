@@ -22,7 +22,7 @@ use crate::types::XmlTypeCode;
 use crate::xpath::context::DynamicContext;
 use crate::xpath::error::XPathError;
 use crate::xpath::iterator::XmlItem;
-use crate::xpath::{DomNavigator, DomNodeType, TypedValue};
+use crate::xpath::{DomNavigator, DomNodeType};
 
 use super::{atomize_to_string_opt, materialize, XPathValue};
 
@@ -199,12 +199,10 @@ pub fn nilled<N: DomNavigator>(
         // "nilled" is the post-schema-validation property of the same name,
         // not the presence of an `xsi:nil` attribute: an element that was
         // never validated against a schema is not nilled, whatever attributes
-        // it carries. The navigator reports the property through
-        // `TypedValue::Nilled`, which only a validated nilled element has.
-        DomNodeType::Element => Ok(XPathValue::boolean(matches!(
-            node.typed_value(),
-            TypedValue::Nilled
-        ))),
+        // it carries. The navigator reports the property through `is_nilled`
+        // (the same answer as `TypedValue::Nilled`, which only a validated
+        // nilled element has), without computing the typed value.
+        DomNodeType::Element => Ok(XPathValue::boolean(node.is_nilled())),
         _ => Ok(XPathValue::Empty),
     }
 }

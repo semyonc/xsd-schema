@@ -302,7 +302,7 @@ fn element_type_matches<N: DomNavigator>(
     let Some(type_test) = type_test else {
         return true;
     };
-    if !nillable && matches!(nav.typed_value(), crate::xpath::TypedValue::Nilled) {
+    if !nillable && nav.is_nilled() {
         return false;
     }
     derives_from_type_test(nav, type_test, true, ctx)
@@ -690,7 +690,7 @@ pub(crate) fn matches_schema_element<N: DomNavigator>(
     }
 
     // Clause 3: only a nillable declaration accepts a nilled candidate.
-    if !head.nillable && matches!(nav.typed_value(), crate::xpath::TypedValue::Nilled) {
+    if !head.nillable && nav.is_nilled() {
         return false;
     }
 
