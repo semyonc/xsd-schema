@@ -15,8 +15,10 @@ generated module available to a program that reads its schema when it starts,
 and adds a session that keeps the storage of an XPath dynamic context from one
 evaluation to the next (*Added*). It removes no public item and changes no
 signature. Code needs no change. A schema needs one if it puts an
-`xs:enumeration` on a boolean type, or uses one global attribute declaration
-twice in one complex type or attribute group: such a schema no longer compiles
+`xs:enumeration` on a boolean type, uses one global attribute declaration
+twice in one complex type or attribute group, or declares in an extension an
+attribute that its base inherited through a restriction: such a schema no
+longer compiles
 ([Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows the smallest
 one of each and what to change). Two narrower cases are refused too (*Fixed*:
 an `xs:redefine` that writes a QName `fixed` value with the same text under a
@@ -136,6 +138,25 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   refused with `ct-props-correct` or `ag-props-correct`, under XSD 1.0 and
   1.1. One attribute group reached along several paths still contributes its
   uses once, and a restriction may restate a use of its base. [Upgrading to
+  0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows what to change.
+- An attribute use that a base type inherited through a restriction was not
+  compared with the uses of an extension of it, under XSD 1.0 and 1.1: the
+  check followed the base types only through extensions. With `A` declaring
+  `g`, `B` restricting `A` without stating `g`, and `D` extending `B` with a
+  `g` of its own, `D` compiled, and its `g` replaced the inherited one: `D`
+  could make a required `g` optional or give it another `fixed` value, and an
+  element declared with type `A` accepted `xsi:type="t:D"` without the
+  attribute `A` requires. Structures §3.4.2.4: an extension inherits "the
+  attribute uses in T.{attribute uses}" of its base (clause 3.1), and so does
+  a restriction, "with the exception of those with an {attribute declaration}
+  whose expanded name is" one it states itself or prohibits (clause 3.2);
+  §3.4.6.1 clause 4 (above). **Such a schema no longer compiles**: it is
+  refused with `ct-props-correct`, also with two local declarations of one
+  name, through several restrictions, with the use in an attribute group of
+  the base's base, and with simple content. Under XSD 1.0 an `xs:ID`
+  attribute inherited that way counts toward the one `xs:ID` attribute a type
+  may have. A restriction that states or prohibits the attribute keeps its
+  base's use out, as before. [Upgrading to
   0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows what to change.
 - An attribute of the XML Schema instance namespace other than `xsi:type`,
   `xsi:nil`, `xsi:schemaLocation` and `xsi:noNamespaceSchemaLocation`, taken

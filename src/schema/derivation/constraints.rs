@@ -661,7 +661,10 @@ fn simple_content_ancestor(
 /// one expanded name, and refused. One attribute group reached along several
 /// paths (a diamond, the same group in a base type and its extension, XSD 1.1
 /// circular attribute groups) contributes its uses once: {attribute uses} is
-/// a union of sets (§3.4.2.4). The W3C `attQ011` fixture exercises the
+/// a union of sets (§3.4.2.4). The set includes the uses inherited from every
+/// base type, through restrictions as through extensions, except those a
+/// restriction keeps out by stating or prohibiting their name (§3.4.2.4
+/// clause 3.2). The W3C `attQ011` fixture exercises the
 /// cross-attribute-group case where attribute "foo" appears once via a
 /// global `<attribute ref="x:foo"/>` reference and once via a redefined
 /// `<attributeGroup ref="x:red"/>` whose members include a local
@@ -714,44 +717,74 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
         visiting_groups.remove(&ag_key);
     }
 
+    /// The {attribute uses} of the complex type `ct_key` (§3.4.2.4), its own
+    /// and those it inherits, level by level down the base chain: an
+    /// extension inherits all of its base's (clause 3.1), a restriction all
+    /// but those whose name it states itself, by an `<xs:attribute>` or an
+    /// attribute group (clause 3.2.1), or prohibits (clause 3.2.2). A name a
+    /// restriction keeps out stays out of every level below it.
     fn collect_with_dedup(
         schema_set: &SchemaSet,
-        type_def: &crate::arenas::ComplexTypeDefData,
         ct_key: ComplexTypeKey,
-        depth: usize,
         visiting_groups: &mut HashSet<AttributeGroupKey>,
         seen: &mut HashSet<AttrUseId>,
+        not_inherited: &mut Vec<(Option<NameId>, NameId)>,
+        level_uses: &mut Vec<EffectiveAttributeUse>,
         out: &mut Vec<EffectiveAttributeUse>,
     ) {
-        if depth > schema_set.recursion_bound(50) {
-            return;
-        }
-        for (i, attr_use) in type_def.attributes.iter().enumerate() {
-            let resolved = type_def.resolved_attributes.get(i);
-            if seen.insert(AttrUseId::InlineComplex(ct_key, i)) {
-                if let Some(eau) = resolve_single_attribute_use(schema_set, attr_use, resolved) {
-                    out.push(eau);
+        let any_type = schema_set.any_type_key();
+        not_inherited.clear();
+        let mut level = schema_set
+            .arenas
+            .complex_types
+            .get(ct_key)
+            .map(|def| (ct_key, def));
+        let mut depth = 0;
+        while let Some((key, def)) = level {
+            if depth > schema_set.recursion_bound(50) {
+                break;
+            }
+            level_uses.clear();
+            for (i, attr_use) in def.attributes.iter().enumerate() {
+                let resolved = def.resolved_attributes.get(i);
+                if seen.insert(AttrUseId::InlineComplex(key, i)) {
+                    if let Some(eau) = resolve_single_attribute_use(schema_set, attr_use, resolved)
+                    {
+                        level_uses.push(eau);
+                    }
                 }
             }
-        }
-        for &ag_key in &type_def.resolved_attribute_groups {
-            visiting_groups.clear();
-            walk_attribute_group(schema_set, ag_key, visiting_groups, seen, out);
-        }
-        if type_def.derivation_method == Some(DerivationMethod::Extension) {
-            if let Some(TypeKey::Complex(base_key)) = type_def.resolved_base_type {
-                if let Some(base) = schema_set.arenas.complex_types.get(base_key) {
-                    collect_with_dedup(
-                        schema_set,
-                        base,
-                        base_key,
-                        depth + 1,
-                        visiting_groups,
-                        seen,
-                        out,
-                    );
-                }
+            // The first `children` entries are the `<xs:attribute>` children;
+            // the rest come from attribute groups.
+            let children = level_uses.len();
+            for &ag_key in &def.resolved_attribute_groups {
+                visiting_groups.clear();
+                walk_attribute_group(schema_set, ag_key, visiting_groups, seen, level_uses);
             }
+            let restriction = def.derivation_method != Some(DerivationMethod::Extension);
+            let kept_out_above = not_inherited.len();
+            for (i, eau) in level_uses.drain(..).enumerate() {
+                let name = (eau.target_namespace, eau.name);
+                if not_inherited[..kept_out_above].contains(&name) {
+                    continue;
+                }
+                // A prohibited `<xs:attribute>` child of a restriction keeps
+                // the name out (3.2.2); a prohibited use in a group is none.
+                let prohibited = eau.use_kind == AttributeUseKind::Prohibited;
+                if restriction && (i < children || !prohibited) {
+                    not_inherited.push(name);
+                }
+                out.push(eau);
+            }
+            level = match def.resolved_base_type {
+                Some(TypeKey::Complex(base_key)) if base_key != any_type => schema_set
+                    .arenas
+                    .complex_types
+                    .get(base_key)
+                    .map(|base| (base_key, base)),
+                _ => None,
+            };
+            depth += 1;
         }
     }
 
@@ -760,6 +793,8 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
     let mut seen: HashSet<AttrUseId> = HashSet::new();
     let mut attrs: Vec<EffectiveAttributeUse> = Vec::new();
     let mut visiting_groups: HashSet<AttributeGroupKey> = HashSet::new();
+    let mut not_inherited: Vec<(Option<NameId>, NameId)> = Vec::new();
+    let mut level_uses: Vec<EffectiveAttributeUse> = Vec::new();
     let mut by_name: HashMap<(Option<NameId>, NameId), ()> = HashMap::new();
 
     // ct-props-correct clause 4 is XSD 1.0-only. Hoist the `xs:ID` builtin
@@ -779,11 +814,11 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
         by_name.clear();
         collect_with_dedup(
             schema_set,
-            type_def,
             key,
-            0,
             &mut visiting_groups,
             &mut seen,
+            &mut not_inherited,
+            &mut level_uses,
             &mut attrs,
         );
 

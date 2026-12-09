@@ -530,7 +530,7 @@ where a type says to.
 
 ### Changes in 0.4.1
 
-0.4.1 changes the verdicts below against 0.4.0. Two of them refuse schemas
+0.4.1 changes the verdicts below against 0.4.0. Three of them refuse schemas
 that 0.4.0 compiled in the cases a schema is likely to have (below, with the
 smallest schema of each); two narrower ones, listed with the newly accepted
 cases, refuse a redefinition and an XSD 1.0 value. None of the schemas of the GAEB DA XML 3.3 and WSDL
@@ -594,6 +594,38 @@ XSD 1.0 and 1.1 and in both builds unless it says otherwise; the
   the `defaultAttributes` group sets `defaultAttributesApply="false"`. One
   attribute group reached along several paths, and a use of the base restated
   in a restriction, are not refused.
+- **An extension that declares an attribute its base inherited through a
+  restriction is refused.** A restriction that does not state an attribute of
+  its base inherits it (Structures §3.4.2.4 clause 3.2), so an extension of
+  that restriction that declares the name again has two attribute uses with
+  one name (§3.4.6.1 clause 4); 0.4.0 compared an extension's uses only with
+  those of the bases reached through extensions, and let the extension's use
+  replace the inherited one. The smallest schema now refused:
+
+  ```xml
+  <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+             xmlns:t="urn:t" targetNamespace="urn:t">
+    <xs:attribute name="g"/>
+    <xs:complexType name="A"><xs:attribute ref="t:g"/></xs:complexType>
+    <xs:complexType name="B"><xs:complexContent>
+      <xs:restriction base="t:A"/>
+    </xs:complexContent></xs:complexType>
+    <xs:complexType name="D"><xs:complexContent>
+      <xs:extension base="t:B"><xs:attribute ref="t:g" use="required"/></xs:extension>
+    </xs:complexContent></xs:complexType>
+  </xs:schema>
+  ```
+
+  It fails with `ct-props-correct`: "Complex type '{urn:t}D': two attribute
+  uses with the same expanded name 'g' (ct-props-correct clause 4 /
+  ag-props-correct clause 2)". The same holds with two local declarations of
+  one name, through several restrictions, with the use in an attribute group
+  of the base's base, and with simple content. Under XSD 1.0, an `xs:ID`
+  attribute inherited that way counts toward the one `xs:ID` attribute a type
+  may have ("Complex type '{urn:t}D': attributes 'j' and 'i' both have
+  xs:ID-derived types"). What to change: state the attribute in the
+  restriction, with the `use`, `fixed` or `default` meant (a restriction may
+  make an optional attribute required), and let the extension inherit it.
 - **Newly accepted, and two narrower refusals:**
   - an `xsi:` attribute other than the four built-in ones, taken by a
     `lax` or `skip` attribute wildcard, is one node to an identity-constraint field (`@*`,
