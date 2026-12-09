@@ -1326,7 +1326,13 @@ pub(super) fn validate_simple_content_restriction_facets(
     if !atomic {
         facets.enumeration = None;
     }
-    sc.facets.merge_with_base(&facets, datatype).map_err(|e| {
+    // In the year count of the schema's version, as a simple type restriction
+    // merges (XML Schema 1.0 Part 2 §3.2.7: "There is no year 0 … '-0001' is
+    // the lexical representation of the year 1 Before Common Era").
+    let merged = sc
+        .facets
+        .merge_with_base_in(&facets, datatype, schema_set.is_xsd10());
+    merged.map_err(|e| {
         SchemaError::structural(
             "cos-st-restricts",
             format!(

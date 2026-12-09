@@ -1986,14 +1986,33 @@ fn check_simple_content_facets(
                         .map(|w| w.value)
                         .unwrap_or_else(|| validator.whitespace()),
                 );
-                let xsd10 = if schema_set.is_xsd10() {
+                // XSD 1.0 adjustments, as `validate_atomic_type_with` makes
+                // them: the NaN bounds, else the negative-year bounds and
+                // enumeration, which `check_xsd10_year_facets` then checks in
+                // the 1.0 year count (XSD 1.0 §3.2.7: "'-0001' is the lexical
+                // representation of the year 1 Before Common Era").
+                let is_xsd10 = schema_set.is_xsd10();
+                let year_facets = if is_xsd10 {
+                    xsd10_year_facets(facets, typed.type_code, &normalized)
+                } else {
+                    None
+                };
+                let nan_facets = if is_xsd10 {
                     xsd10_nan_bound_facets(facets, typed.type_code, &normalized)
                 } else {
                     None
                 };
-                validator
-                    .validate_with_facets(lex, xsd10.as_deref().unwrap_or(facets))
+                let checked = nan_facets
+                    .as_deref()
+                    .or(year_facets.as_deref())
+                    .unwrap_or(facets);
+                let mut val = validator
+                    .validate_with_facets(lex, checked)
                     .map_err(|e| errors::from_value_error_default(e, None))?;
+                if year_facets.is_some() {
+                    xsd10_end_of_day_into_year_one(&mut val);
+                    check_xsd10_year_facets(&val, facets, typed.type_code, lex)?;
+                }
             }
             None => facets.validate_string(lex).map_err(facet_error)?,
         },
