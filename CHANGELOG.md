@@ -88,8 +88,10 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   `with_regex_cache` also compiles each pattern once, without a session); with
   no declared variable and no regular expression, 9,685 instead of 9,700, in
   5.7 % more time: such an expression gains nothing from a session. The XPath
-  2.0 tests of XQTS have the same outcomes when every expression is also
-  evaluated twice through a session (7,955 tests in 23 sessions).
+  2.0 tests of XQTS give the same results, compared serialized (an error by
+  its code), when every expression is also evaluated twice through a session
+  at the same instant: 7,955 tests in 23 sessions, 7,368 values and 587
+  errors.
 
 ### Changed
 

@@ -6,9 +6,13 @@
 //!   cargo test --test xqts_xpath -- -s /path/to/XQTS_1_0_2 --all -v
 //!
 //! With `--session`, every expression is also evaluated twice through an
-//! `XPathSession` (one per source document, kept for the whole run), and each
-//! of those results is judged as the result of the evaluation in a context of
-//! its own is; a test whose outcome differs is listed and fails the run.
+//! `XPathSession` (one per source document, kept for the whole run). Each of
+//! those results is compared with the result of the evaluation in a context
+//! of its own, by value (the items serialized, an error by its code), and
+//! judged as that one is; a test whose result or outcome differs is listed
+//! and fails the run. Every evaluation of such a run reports one current
+//! dateTime, the instant the run started: the sessions are given it, and the
+//! evaluation in a context of its own its value.
 
 #[path = "catalog.rs"]
 mod catalog;
@@ -22,15 +26,18 @@ mod prepare;
 use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use catalog::{CatalogConfig, Scenario, XqtsTestCase};
+use xsd_schema::document::{serialize, SerializeOptions};
 use xsd_schema::namespace::context::NamespaceContextSnapshot;
 use xsd_schema::namespace::table::NameTable;
+use xsd_schema::types::value::{DateTimeValue, XmlAtomicValue, XmlValueKind};
 use xsd_schema::xpath::api::{TypedEvaluator, XPathEvaluator, XPathExpr, XPathSession};
 use xsd_schema::xpath::context::XPathContext;
 use xsd_schema::xpath::functions::XPathValue;
-use xsd_schema::xpath::XPathError;
+use xsd_schema::xpath::iterator::XmlItem;
+use xsd_schema::xpath::{DomNavigator, DomNodeType, XPathError};
 use xsd_schema::RoXmlNavigator;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -270,14 +277,76 @@ fn execute_test(
             .get(source_id)
             .map(|&idx| RoXmlNavigator::with_base_uri(&parsed_docs[idx], &doc_paths[idx]))
     };
+    let run_datetime = session_run.as_ref().map(|run| run.datetime.clone());
     let eval_result = evaluator.run_with_node_and_setup(context_nav, |typed_eval| {
+        if let Some(now) = &run_datetime {
+            typed_eval.context().current_datetime = Some(now.clone());
+        }
         bind_inputs(typed_eval, tc, sources, &nav_for, verbose)
     });
+    let value = session_run.is_some().then(|| result_value(&eval_result));
     let outcome = judge(tc, config, start, eval_result, verbose);
-    if let Some(run) = session_run {
-        run.check(tc, config, sources, &compiled, &ctx, &outcome);
+    if let (Some(run), Some(value)) = (session_run, value) {
+        run.check(tc, config, sources, &compiled, &ctx, &outcome, &value);
     }
     outcome
+}
+
+/// The result of an evaluation, for comparing two evaluations of one
+/// expression.
+#[derive(Debug, PartialEq)]
+enum ResultValue {
+    /// Each item on a line: a node serialized (an attribute or a namespace
+    /// node as its name and value), an atomic value as its type and its string
+    /// value.
+    Items(String),
+    /// The error's code.
+    Error(String),
+}
+
+impl ResultValue {
+    /// The value for a message, at most `max` characters of the items.
+    fn shortened(&self, max: usize) -> String {
+        match self {
+            ResultValue::Items(items) => match items.char_indices().nth(max) {
+                Some((at, _)) => format!("{:?}…", &items[..at]),
+                None => format!("{items:?}"),
+            },
+            ResultValue::Error(code) => format!("error {code}"),
+        }
+    }
+}
+
+/// The result of an evaluation, as it is compared.
+fn result_value<N: DomNavigator>(result: &Result<XPathValue<N>, XPathError>) -> ResultValue {
+    let value = match result {
+        Ok(value) => value,
+        Err(e) => {
+            return ResultValue::Error(e.error_code().unwrap_or("without a code").to_string())
+        }
+    };
+    let compact = SerializeOptions {
+        indent: None,
+        ..SerializeOptions::default()
+    };
+    let lines: Vec<String> = value
+        .clone()
+        .into_vec()
+        .iter()
+        .map(|item| match item {
+            XmlItem::Node(node) => match node.node_type() {
+                kind @ (DomNodeType::Attribute | DomNodeType::Namespace) => {
+                    format!("{kind:?} {}=\"{}\"", node.name(), node.value())
+                }
+                kind => serialize::to_string(node, &compact)
+                    .unwrap_or_else(|e| format!("{kind:?} not serialized ({e}): {}", node.value())),
+            },
+            XmlItem::Atomic(atomic) => {
+                format!("{:?} {}", atomic.type_code, atomic.to_string_value())
+            }
+        })
+        .collect();
+    ResultValue::Items(lines.join("\n"))
 }
 
 /// Bind the test case's input-file variables (to the root of their source
@@ -529,20 +598,63 @@ fn judge<'d>(
 
 /// The `--session` check: the source documents parsed once for the whole
 /// run, a session per source document (the test's context document, else its
-/// first input document, else none: `""`), and the tests whose outcome
-/// through a session differs.
-#[derive(Default)]
+/// first input document, else none: `""`), and the tests whose result or
+/// outcome through a session differs.
 struct SessionRun {
+    /// The instant every session of the run reports, and its value as
+    /// `fn:current-dateTime` gives it, for the evaluations in a context of
+    /// their own.
+    instant: SystemTime,
+    datetime: DateTimeValue,
     /// By source id: the parsed document and its path, or `None` if it could
     /// not be read or parsed. Leaked: they live as long as the run.
     docs: HashMap<String, Option<(&'static roxmltree::Document<'static>, String)>>,
     sessions: HashMap<String, XPathSession<RoXmlNavigator<'static>>>,
     /// How many tests were evaluated through a session (twice each).
     checked: usize,
+    /// How many of them gave an error in a context of their own (compared by
+    /// error code), and how many a value (compared serialized).
+    errors: usize,
+    values: usize,
+    /// One line per evaluation through a session whose result or outcome
+    /// differs from the evaluation in a context of its own.
     differences: Vec<String>,
+    /// How many of those differ in outcome too.
+    outcome_differences: usize,
 }
 
 impl SessionRun {
+    /// A run whose evaluations all report the current instant. Its value is
+    /// what a session given that instant answers for `fn:current-dateTime`.
+    fn new(names: &NameTable) -> Self {
+        let instant = SystemTime::now();
+        let ctx = build_xpath_context(names);
+        let mut session = XPathSession::<RoXmlNavigator<'static>>::new();
+        session.set_current_time(instant);
+        let now = XPathExpr::compile("current-dateTime()", &ctx)
+            .and_then(|expr| expr.evaluator(&ctx).run_in_session(&mut session, None))
+            .expect("current-dateTime() evaluates")
+            .into_vec();
+        let datetime = match now.as_slice() {
+            [XmlItem::Atomic(value)] => match &value.value {
+                XmlValueKind::Atomic(XmlAtomicValue::DateTime(datetime)) => datetime.clone(),
+                other => panic!("current-dateTime() gave {other:?}"),
+            },
+            _ => panic!("current-dateTime() gave {} items", now.len()),
+        };
+        SessionRun {
+            instant,
+            datetime,
+            docs: HashMap::new(),
+            sessions: HashMap::new(),
+            checked: 0,
+            errors: 0,
+            values: 0,
+            differences: Vec::new(),
+            outcome_differences: 0,
+        }
+    }
+
     /// The root of the source document `source_id`, parsed on first use.
     fn nav(
         &mut self,
@@ -565,8 +677,10 @@ impl SessionRun {
     }
 
     /// Evaluate the test case's expression twice in the session of its
-    /// document, and judge each result as `alone`, the outcome of the
-    /// evaluation in a context of its own, was judged.
+    /// document, compare each result with `alone_value`, the result of the
+    /// evaluation in a context of its own (see [`result_value`]), and judge it
+    /// as `alone`, that evaluation's outcome, was judged.
+    #[allow(clippy::too_many_arguments)]
     fn check(
         &mut self,
         tc: &XqtsTestCase,
@@ -575,6 +689,7 @@ impl SessionRun {
         compiled: &XPathExpr,
         ctx: &XPathContext<'_>,
         alone: &TestResult,
+        alone_value: &ResultValue,
     ) {
         let mut navs: HashMap<String, RoXmlNavigator<'static>> = HashMap::new();
         for source_id in tc
@@ -596,28 +711,44 @@ impl SessionRun {
             .clone()
             .or_else(|| tc.input_files.first().map(|input| input.source_id.clone()))
             .unwrap_or_default();
-        let session = self.sessions.entry(key.clone()).or_default();
+        let instant = self.instant;
+        let session = self.sessions.entry(key.clone()).or_insert_with(|| {
+            let mut session = XPathSession::new();
+            session.set_current_time(instant);
+            session
+        });
         self.checked += 1;
+        match alone_value {
+            ResultValue::Error(_) => self.errors += 1,
+            ResultValue::Items(_) => self.values += 1,
+        }
         for evaluation in 1..=2 {
             let result = compiled.evaluator(ctx).run_in_session_with(
                 session,
                 context_nav.clone(),
                 |typed_eval| bind_inputs(typed_eval, tc, sources, &nav_for, false),
             );
+            let value = result_value(&result);
             let outcome = judge(tc, config, Instant::now(), result, false);
-            if outcome.outcome != alone.outcome {
-                self.differences.push(format!(
-                    "{} (evaluation {} in the session of '{}'): {:?} through the session \
-                     ({}), {:?} in a context of its own ({})",
-                    tc.name,
-                    evaluation,
-                    key,
-                    outcome.outcome,
-                    outcome.message.as_deref().unwrap_or("-"),
-                    alone.outcome,
-                    alone.message.as_deref().unwrap_or("-"),
-                ));
+            if value == *alone_value && outcome.outcome == alone.outcome {
+                continue;
             }
+            if outcome.outcome != alone.outcome {
+                self.outcome_differences += 1;
+            }
+            self.differences.push(format!(
+                "{} (evaluation {} in the session of '{}'): {:?} through the session \
+                 ({}): {}; {:?} in a context of its own ({}): {}",
+                tc.name,
+                evaluation,
+                key,
+                outcome.outcome,
+                outcome.message.as_deref().unwrap_or("-"),
+                value.shortened(200),
+                alone.outcome,
+                alone.message.as_deref().unwrap_or("-"),
+                alone_value.shortened(200),
+            ));
         }
     }
 }
@@ -747,7 +878,7 @@ fn main() {
 
     let names = NameTable::new();
     let mut results: Vec<TestResult> = Vec::new();
-    let mut session_run = session_mode.then(SessionRun::default);
+    let mut session_run = session_mode.then(|| SessionRun::new(&names));
     let overall_start = Instant::now();
 
     for tc in &tests {
@@ -844,10 +975,14 @@ fn main() {
     if let Some(run) = &session_run {
         session_differences = run.differences.len();
         println!(
-            "\nThrough a session: {} tests evaluated twice each, in {} sessions; {} outcomes differ.",
+            "\nThrough a session: {} tests evaluated twice each, in {} sessions ({} values \
+             compared serialized, {} errors by code); {} results differ, {} of them in outcome.",
             run.checked,
             run.sessions.len(),
-            session_differences
+            run.values,
+            run.errors,
+            session_differences,
+            run.outcome_differences
         );
         for difference in &run.differences {
             println!("  {}", difference);
