@@ -123,6 +123,21 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   `xs:boolean` and a union with a boolean member keep their `enumeration`. No
   document's verdict changes under a schema that still compiles. [Upgrading to
   0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows what to write instead.
+- `TypeValidator::facet_applicable` answered from a list of facet names
+  written in each of the 48 built-in validators, apart from
+  `facet_applicable_for_type`: it answered `true` for `enumeration` on
+  `xs:boolean` (Datatypes §4.1.5, Applicable Facets: "boolean | pattern,
+  whiteSpace, assertions"), `false` for `whiteSpace` and `assertion` on every
+  type, and `true` for the name `whitespace`, which is no facet's. It now
+  has a provided body that answers from `facet_applicable_for_type` for the
+  validator's `type_code()`, by the names `FacetKind::from_name` reads, and
+  the validators no longer write their own. `facet_applicable_for_type` (and
+  `facet_applicable`) now answer §4.1.5 for the built-in list types too: "If
+  {variety} is list, then the applicable facets are assertions, length,
+  minLength, maxLength, pattern, enumeration, and whiteSpace"; for `NMTOKENS`,
+  `IDREFS` and `ENTITIES` they answered `NotApplicable` for `pattern`,
+  `enumeration` and `whiteSpace`. No verdict changes: the schema compiler
+  reads the table for atomic types only.
 - Two `<xs:attribute ref>` to one global attribute declaration in one complex
   type's attribute uses — in the type twice, in the type and an attribute
   group it references, in two such groups, in a base type and its extension,

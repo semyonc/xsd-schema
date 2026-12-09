@@ -2566,6 +2566,14 @@ impl FacetKind {
 }
 
 /// Check if a facet is applicable to a type (using XmlTypeCode)
+///
+/// Datatypes §4.1.5, Applicable Facets: "If {variety} is list, then the
+/// applicable facets are assertions, length, minLength, maxLength, pattern,
+/// enumeration, and whiteSpace. … In all other cases ({variety} is atomic and
+/// {primitive type definition} is not absent), then the applicable facets are
+/// shown in the table below." The built-in list types (`NMTOKENS`, `IDREFS`,
+/// `ENTITIES`) answer the list case, every other built-in type the row of its
+/// primitive.
 pub fn facet_applicable_for_type(facet: FacetKind, type_code: XmlTypeCode) -> FacetApplicability {
     use FacetApplicability::*;
     use FacetKind::*;
@@ -2580,9 +2588,13 @@ pub fn facet_applicable_for_type(facet: FacetKind, type_code: XmlTypeCode) -> Fa
             _ => NotApplicable,
         },
 
-        // Pattern applies to all atomic types
+        // Pattern applies to all atomic types and to lists
         Pattern => {
-            if type_code.is_atomic() || type_code == AnySimpleType || type_code == AnyAtomicType {
+            if type_code.is_atomic()
+                || matches!(type_code, NmTokens | IdRefs | Entities)
+                || type_code == AnySimpleType
+                || type_code == AnyAtomicType
+            {
                 Applicable
             } else {
                 NotApplicable
@@ -2591,11 +2603,12 @@ pub fn facet_applicable_for_type(facet: FacetKind, type_code: XmlTypeCode) -> Fa
 
         // Enumeration applies to all atomic types but boolean (Datatypes
         // §4.1.5, Applicable Facets: "boolean | pattern, whiteSpace,
-        // assertions"; §3.3.2.3).
+        // assertions"; §3.3.2.3), and to lists.
         Enumeration => {
             if type_code == Boolean {
                 NotApplicable
             } else if type_code.is_atomic()
+                || matches!(type_code, NmTokens | IdRefs | Entities)
                 || type_code == AnySimpleType
                 || type_code == AnyAtomicType
             {
@@ -2611,8 +2624,9 @@ pub fn facet_applicable_for_type(facet: FacetKind, type_code: XmlTypeCode) -> Fa
             NormalizedString | Token | Language | NmToken | Name | NCName | Id | IdRef | Entity => {
                 Applicable
             }
-            // All other atomic types can have whitespace
+            // All other atomic types can have whitespace, and lists
             _ if type_code.is_atomic() => Applicable,
+            NmTokens | IdRefs | Entities => Applicable,
             _ => NotApplicable,
         },
 
