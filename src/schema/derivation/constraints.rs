@@ -7,7 +7,7 @@ use super::attributes::{resolve_single_attribute_use, EffectiveAttributeUse};
 use super::complex::effective_simple_content_type_key;
 use super::format_type_name;
 use crate::error::{SchemaError, SchemaResult};
-use crate::ids::{AttributeGroupKey, AttributeKey, ComplexTypeKey, ElementKey, NameId, TypeKey};
+use crate::ids::{AttributeGroupKey, ComplexTypeKey, ElementKey, NameId, TypeKey};
 use crate::parser::frames::{AttributeUseKind, DerivationMethod};
 use crate::parser::location::SourceRef;
 use crate::schema::SchemaSet;
@@ -654,28 +654,27 @@ fn simple_content_ancestor(
 /// `(target_namespace, name)`. Two distinct attribute declarations with the
 /// same expanded name are forbidden by both XSD 1.0 and XSD 1.1.
 ///
-/// The check is keyed by *declaration identity*, not by `(name, namespace)`,
-/// so reaching the same declaration along multiple paths (including XSD 1.1
-/// circular attribute groups) does not produce a false positive — only
-/// genuinely distinct declarations that happen to share an expanded name
-/// are flagged. The W3C `attQ011` fixture exercises the cross-attribute-
-/// group case where attribute "foo" appears once via a global
-/// `<attribute ref="x:foo"/>` reference and once via a redefined
+/// The uses are collected by *attribute use identity* — where the
+/// `<xs:attribute>` is written — for a reference as for a local declaration:
+/// an `<xs:attribute ref>` "maps to an Attribute Use component" of its own
+/// (§3.2.2), so two references to one global declaration are two uses with
+/// one expanded name, and refused. One attribute group reached along several
+/// paths (a diamond, the same group in a base type and its extension, XSD 1.1
+/// circular attribute groups) contributes its uses once: {attribute uses} is
+/// a union of sets (§3.4.2.5). The W3C `attQ011` fixture exercises the
+/// cross-attribute-group case where attribute "foo" appears once via a
+/// global `<attribute ref="x:foo"/>` reference and once via a redefined
 /// `<attributeGroup ref="x:red"/>` whose members include a local
 /// `<attribute name="foo"/>`.
 pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> SchemaResult<()> {
     use std::collections::{HashMap, HashSet};
 
-    // Stable identity of an attribute declaration. Variants:
-    // - `GlobalRef(k)`        — `<xs:attribute ref="...">` resolving to
-    //                            global attribute key `k`.
-    // - `InlineGroup(g, i)`   — i-th inline `<xs:attribute>` in
-    //                            attribute group `g`.
-    // - `InlineComplex(c, i)` — i-th inline `<xs:attribute>` in
-    //                            complex type `c`.
+    // Stable identity of an attribute use: where its `<xs:attribute>` is
+    // written, a local declaration or a `ref` alike. Variants:
+    // - `InlineGroup(g, i)`   — i-th `<xs:attribute>` in attribute group `g`.
+    // - `InlineComplex(c, i)` — i-th `<xs:attribute>` in complex type `c`.
     #[derive(Hash, PartialEq, Eq, Clone, Copy)]
-    enum AttrDeclId {
-        GlobalRef(AttributeKey),
+    enum AttrUseId {
         InlineGroup(AttributeGroupKey, usize),
         InlineComplex(ComplexTypeKey, usize),
     }
@@ -684,7 +683,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
         schema_set: &SchemaSet,
         ag_key: AttributeGroupKey,
         visiting_groups: &mut HashSet<AttributeGroupKey>,
-        seen: &mut HashSet<AttrDeclId>,
+        seen: &mut HashSet<AttrUseId>,
         out: &mut Vec<EffectiveAttributeUse>,
     ) {
         if !visiting_groups.insert(ag_key) {
@@ -702,12 +701,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
 
         for (i, attr_use) in ag.attributes.iter().enumerate() {
             let resolved = ag.resolved_attributes.get(i);
-            let decl_id = if let Some(global_key) = resolved.and_then(|r| r.resolved_ref) {
-                AttrDeclId::GlobalRef(global_key)
-            } else {
-                AttrDeclId::InlineGroup(ag_key, i)
-            };
-            if seen.insert(decl_id) {
+            if seen.insert(AttrUseId::InlineGroup(ag_key, i)) {
                 if let Some(eau) = resolve_single_attribute_use(schema_set, attr_use, resolved) {
                     out.push(eau);
                 }
@@ -726,7 +720,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
         ct_key: ComplexTypeKey,
         depth: usize,
         visiting_groups: &mut HashSet<AttributeGroupKey>,
-        seen: &mut HashSet<AttrDeclId>,
+        seen: &mut HashSet<AttrUseId>,
         out: &mut Vec<EffectiveAttributeUse>,
     ) {
         if depth > schema_set.recursion_bound(50) {
@@ -734,12 +728,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
         }
         for (i, attr_use) in type_def.attributes.iter().enumerate() {
             let resolved = type_def.resolved_attributes.get(i);
-            let decl_id = if let Some(global_key) = resolved.and_then(|r| r.resolved_ref) {
-                AttrDeclId::GlobalRef(global_key)
-            } else {
-                AttrDeclId::InlineComplex(ct_key, i)
-            };
-            if seen.insert(decl_id) {
+            if seen.insert(AttrUseId::InlineComplex(ct_key, i)) {
                 if let Some(eau) = resolve_single_attribute_use(schema_set, attr_use, resolved) {
                     out.push(eau);
                 }
@@ -768,7 +757,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
 
     // Reusable scratch buffers, cleared per type to avoid per-iteration
     // allocator traffic on schemas with many complex types.
-    let mut seen: HashSet<AttrDeclId> = HashSet::new();
+    let mut seen: HashSet<AttrUseId> = HashSet::new();
     let mut attrs: Vec<EffectiveAttributeUse> = Vec::new();
     let mut visiting_groups: HashSet<AttributeGroupKey> = HashSet::new();
     let mut by_name: HashMap<(Option<NameId>, NameId), ()> = HashMap::new();
@@ -818,9 +807,9 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
                 return Err(SchemaError::structural(
                     "ct-props-correct",
                     format!(
-                        "Complex type '{}': two distinct attribute declarations \
-                         with the same expanded name '{}' (ct-props-correct \
-                         clause 4 / ag-props-correct clause 2)",
+                        "Complex type '{}': two attribute uses with the same \
+                         expanded name '{}' (ct-props-correct clause 4 / \
+                         ag-props-correct clause 2)",
                         type_name, attr_name_str,
                     ),
                     location,
@@ -895,8 +884,8 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
                 return Err(SchemaError::structural(
                     "ag-props-correct",
                     format!(
-                        "Attribute group '{}': two distinct attribute declarations with the \
-                         same expanded name '{}' (ag-props-correct clause 2)",
+                        "Attribute group '{}': two attribute uses with the same expanded \
+                         name '{}' (ag-props-correct clause 2)",
                         group_name(),
                         schema_set.name_table.resolve(attr.name),
                     ),
