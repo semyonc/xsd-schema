@@ -55,8 +55,8 @@ const MAX_DECIMAL_DIGITS: &str = "79228162514264337593543950335";
 ///
 /// Normalized, so derived equality is value equality: `int` has no leading
 /// zeros (it is empty when the magnitude is below one), `frac` has no trailing
-/// zeros, and zero is never negative.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// zeros, and zero is never negative. `Hash` agrees with that equality.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ExactDecimal {
     negative: bool,
     int: String,
