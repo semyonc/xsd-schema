@@ -855,6 +855,12 @@ has the limits.
   host that evaluates the same expression many times, once per item: each pattern of
   `fn:matches`, `fn:replace` and `fn:tokenize` is then compiled once for the life of the
   cache instead of once per run
+- `XPathEvaluator::run_in_session(&mut session, node)` / `run_in_session_with(...)` (an
+  `xpath::XPathSession` the host keeps) for a host that evaluates many expressions with
+  declared variables: the variable store and the compiled regular expressions are kept
+  from one evaluation to the next, and the current dateTime is the same in all of them; an
+  expression with no declared variable and no regular expression gains nothing from a
+  session
 - `XPathEvaluator::with_warnings(&collector)` to receive the run's `XPathWarning`s — today
   `xs-seconds-capacity`, when a date/time or duration result has more fractional digits than
   its seconds field holds and keeps them truncated

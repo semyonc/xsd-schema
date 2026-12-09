@@ -9,19 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 This release fixes the validator where 0.4.0 refused what the specifications
 allow or accepted what they refuse (*Fixed*), makes XPath operations faster
-without changing any result (*Performance*), and makes the validation tables of a
-generated module available to a program that reads its schema when it starts
-(*Added*). It removes no public item and changes no signature. Code needs no
-change. A schema needs one if it puts an `xs:enumeration` on a boolean type,
-or uses one global attribute declaration twice in one complex type or
-attribute group: such a schema no longer compiles
-([Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows the
-smallest one of each and what to change). Two narrower cases are refused too
-(*Fixed*: an `xs:redefine` of a QName-valued `fixed` value, and under XSD 1.0
-a simple content value equal to an exclusive date bound). The W3C XSD 1.0
-suite passes 39,461 of 39,510 tests and the XSD 1.1 suite 2,314 of 2,319,
-with the same failures by name as 0.4.0, and the XPath 2.0 tests of XQTS
-8,047 of 8,047; the GAEB DA XML 3.3 and WSDL corpora give the same results.
+without changing any result (*Performance*), makes the validation tables of a
+generated module available to a program that reads its schema when it starts,
+and adds a session that keeps the storage of an XPath dynamic context from one
+evaluation to the next (*Added*). It removes no public item and changes no
+signature. Code needs no change. A schema needs one if it puts an
+`xs:enumeration` on a boolean type, or uses one global attribute declaration
+twice in one complex type or attribute group: such a schema no longer compiles
+([Upgrading to 0.4](doc/UPGRADING_0_4.md#4-verdict-changes) shows the smallest
+one of each and what to change). Two narrower cases are refused too (*Fixed*:
+an `xs:redefine` of a QName-valued `fixed` value, and under XSD 1.0 a simple
+content value equal to an exclusive date bound). The W3C XSD 1.0 suite passes
+39,461 of 39,510 tests and the XSD 1.1 suite 2,314 of 2,319, with the same
+failures by name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the
+GAEB DA XML 3.3 and WSDL corpora give the same results.
 
 ### Added
 
@@ -56,6 +57,32 @@ with the same failures by name as 0.4.0, and the XPath 2.0 tests of XQTS
   needs no change. `BufferDocNavigator` answers it from the node's nil flag
   (see *Performance*); `RoXmlNavigator` keeps the default.
 
+- XPath (`xsd11`): `XPathSession`, the storage of a dynamic context kept from
+  one evaluation to the next. `XPathEvaluator::run_in_session` and
+  `run_in_session_with` evaluate a compiled expression in a session and give
+  the result of `run_with_node` (or `run`) and of `run_with_node_and_setup`.
+  A session keeps the memory of the variable store, the compiled regular
+  expressions of `fn:matches`, `fn:replace` and `fn:tokenize`, and the current
+  dateTime, read from the system clock when its first evaluation starts or
+  set with `XPathSession::set_current_time`; `set_implicit_timezone` gives
+  its evaluations their implicit timezone. Variable values, warnings and the
+  caches that depend on the static context, the implicit timezone or the
+  variables are cleared after each evaluation, whether it succeeds or fails.
+  A session has no lifetime parameter and serves one evaluation at a time: it
+  is borrowed mutably, and a host function that evaluates another expression
+  uses a second session. It is `Send` and `Sync` when its navigator is. What
+  a session saves is what a context of its own builds again in every
+  evaluation. Instructions per evaluation in a release build, through one
+  session against a context of its own, for small expressions evaluated once
+  per element of a document of 10,000 elements: with 200 declared variables
+  of which two are bound, 10,995 instead of 13,785; with a regular expression
+  and no declared variable, 15,745 instead of 59,020 (a `RegexCache` lent with
+  `with_regex_cache` saves that without a session); with no declared variable
+  and no regular expression, 9,685 instead of 9,700, in 5.7 % more time: such
+  an expression gains nothing from a session. The XPath 2.0 tests of XQTS
+  have the same outcomes when every expression is also evaluated twice
+  through a session (7,955 tests in 23 sessions).
+
 ### Changed
 
 - `facet_applicable("boolean", "enumeration")` and
@@ -71,6 +98,14 @@ with the same failures by name as 0.4.0, and the XPath 2.0 tests of XQTS
   original's says "attribute 'a' changes the base 'fixed="1"' value to '2'";
   a redefinition that drops the value or relaxes it to a `default` keeps the
   message "relaxes or removes the base 'fixed="…"' value constraint".
+
+- XPath (`xsd11`): in a predicate that selects by position (`[n]`, `[last()]`,
+  `[position() = n]`; see *Performance*), the engine answers `fn:last()` and
+  `fn:position()` itself, without a call to the context's
+  `FunctionEvaluator`. Both keep their F&O meaning, and a function library
+  that binds `last` or `position` to a function of its own is still called. A
+  host whose evaluator counts or intercepts those two calls sees fewer of
+  them.
 
 ### Fixed
 
@@ -185,34 +220,49 @@ with the same failures by name as 0.4.0, and the XPath 2.0 tests of XQTS
 
 ### Performance
 
-- XPath (`xsd11`): `|`, `intersect` and `except` sort their operands once and
-  decide membership in one merge pass, instead of testing every node against
-  every node already taken. In a release build, `count(//row | //cell)` over
-  a document of 600,000 nodes takes 91.9 ms instead of 123,016 ms (150,000
-  nodes: 24.2 ms instead of 6,607 ms), and `count(orders/(@*|node()))` over
-  100,000 children 5.6 ms instead of 2,885 ms. A navigator that answers
-  `XmlNodeOrder::Unknown` for two nodes (none in this crate does) gets the
-  0.4.0 computation. Results are unchanged (XQTS 8,047 of 8,047).
-- XPath (`xsd11`): `fn:distinct-values` finds a value's possible duplicates
-  through a hash index from nine values on, and compares it with those only,
-  by the same comparison as before; shorter sequences, and sequences the
-  index does not model (a collation without a sort key, among others), keep
-  the pairwise loop. In a release build, `count(distinct-values(1 to 20000))`
-  takes 2.4 ms instead of 23,199 ms, and the same over 5,000 distinct strings
-  2.3 ms instead of 1,362 ms. The same values are kept in the same order, and
-  `FOCH0002` is raised where it was. Results are unchanged (XQTS 8,047 of
-  8,047).
+Figures compare 0.4.0 with this release in a release build with `xsd11`, on
+one machine. Instructions are those of the whole process that runs the
+expression, building its document included (median of two runs); times are
+of the evaluation alone (the lower of two runs). Every result is the same in
+both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
+
+- XPath: `|`, `intersect` and `except` sort their operands once and decide
+  membership in one merge pass, instead of testing every node against every
+  node already taken. `count(//row | //cell)` over a document of 600,000
+  nodes takes 86 ms instead of 120,790 ms (150,000 nodes: 21 ms instead of
+  6,571 ms), and `count(orders/(@*|node()))` over 100,000 children 5.3 ms
+  instead of 2,860 ms. A navigator that answers `XmlNodeOrder::Unknown` for
+  two nodes (none in this crate does) gets the 0.4.0 computation.
+- XPath: `fn:distinct-values` finds a value's possible duplicates through a
+  hash index from nine values on, and compares it with those only, by the
+  same comparison as before; shorter sequences, and sequences the index does
+  not model (a collation without a sort key, among others), keep the pairwise
+  loop. `count(distinct-values(1 to 20000))` takes 2.3 ms instead of
+  23,324 ms, and the same over 5,000 distinct strings 2.2 ms instead of
+  1,320 ms. The same values are kept in the same order, and `FOCH0002` is
+  raised where it was.
 - `BufferDocNavigator::move_to_prev_sibling`, and with it the
   `preceding-sibling::` axis over a `BufferDocument`, finds the previous
   sibling from the node layout, in as many steps as the previous sibling's
   last descendant is deep, instead of walking the siblings from the first
-  one; where the layout does not give it, the walk runs as before. In a
-  release build with `xsd11`,
+  one; where the layout does not give it, the walk runs as before.
   `sum(for $e in /r/e return count($e/preceding-sibling::*))` over 4,000
-  siblings takes 376 ms instead of 42,751 ms, and the same with
+  siblings takes 319 ms instead of 28,846 ms, and the same with
   `preceding-sibling::node()` over 6,000 siblings (elements with an attribute
-  and content three deep, text and comments) 243 ms instead of 46,533 ms.
-  Results are unchanged (XQTS 8,047 of 8,047).
+  and content three deep, text and comments) 225 ms instead of 39,872 ms.
+- XPath: a predicate that selects by position (`[n]`, `[last()]`,
+  `[position() = n]`, with an integer literal) takes that item instead of
+  evaluating the predicate for every item; a step with one context node stops
+  walking its axis at that position; and `$v[n]` reads the variable where it
+  is bound instead of copying its value. Each evaluated 2,000 times:
+  `/r/e[1]` over 8,000 children takes 0.6 ms instead of 2,697 ms (47 million
+  instructions instead of 61.5 billion), `/r/e[last()]` 324 ms instead of
+  2,290 ms, `(1 to 100000)[last()]` 2.8 s instead of 25.7 s, and `$a[1]` with
+  `$a` bound to 100,000 integers 0.4 ms instead of 30.3 s. With the change to
+  `preceding-sibling::` above, the nearest preceding sibling of each of 8,000
+  elements (`$e/preceding-sibling::*[1]`) takes 1.8 ms instead of 230 s. A
+  range still builds its items: `(1 to 100000)[1]` costs what building the
+  range costs.
 - An `xs:integer` or `xs:decimal` becomes an `xs:double`, and an `xs:integer`
   an `xs:decimal`, without writing and parsing its text where a direct
   conversion gives the same value by construction (an integer that fits 128
@@ -220,39 +270,29 @@ with the same failures by name as 0.4.0, and the XPath 2.0 tests of XQTS
   every other value goes through its text as before. This is
   `XmlValue::as_double` and `XmlValue::as_decimal`, and with them XPath's
   arithmetic and comparisons that promote to `xs:double` and its numeric
-  predicates. In a release build with `xsd11`,
-  `sum(for $i in 1 to 1000000 return $i * 1.5e0)` executes 4.53 billion
-  instructions instead of 5.92 billion,
-  `count((1 to 1000000)[. = 5.0e5])` 5.91 billion instead of 7.22 billion, and
-  `count(for $i in 1 to 300000 return (1, 2, 3)[$i mod 3 + 1])` 9.34 billion
-  instead of 10.06 billion (mean of two runs each). Results are unchanged
-  (XQTS 8,047 of 8,047).
-- XPath (`xsd11`): a path step resolves the names of its name test once, when
-  the step starts, instead of looking them up for every node it tests. Over a
-  document of about 140,000 nodes, with each step run 20 times, in a release
-  build, `/r/g/item/name` executes 1.12 billion instructions instead of 1.22
-  billion and `//item` 2.19 billion instead of 2.26 billion (the whole
-  process, parsing the document included; mean of two runs). Results are
-  unchanged (XQTS 8,047 of 8,047).
-- XPath (`xsd11`): `string-length()` and `normalize-space()` of the context
-  node, the candidate strings of `fn:id` and `fn:idref`, and XPath 1.0
-  `number()` borrow a node's string value where the navigator lends it
+  predicates. `sum(for $i in 1 to 1000000 return $i * 1.5e0)` executes 4.48
+  billion instructions instead of 5.84 billion, and
+  `count((1 to 1000000)[. = 5.0e5])` 5.88 billion instead of 7.03 billion.
+- XPath: a path step resolves the names of its name test once, when the step
+  starts, instead of looking them up for every node it tests. Over a document
+  of about 140,000 nodes, each step run 20 times, `/r/g/item/name` executes
+  1.12 billion instructions instead of 1.23 billion and `//item` 2.17 billion
+  instead of 2.27 billion.
+- XPath: `string-length()` and `normalize-space()` of the context node, the
+  candidate strings of `fn:id` and `fn:idref`, and XPath 1.0 `number()`
+  borrow a node's string value where the navigator lends it
   (`DomNavigator::value_ref`) instead of copying it. Over the same document,
-  each expression run 20 times, in a release build,
-  `sum(//@id/string-length())` executes 2.62 billion instructions instead of
-  2.76 billion (the whole process; mean of two runs). Results are unchanged (XQTS 8,047 of
-  8,047).
-- XPath (`xsd11`): `fn:nilled` and the nilled clause of `element(N, T)` and
+  run 20 times, `sum(//@id/string-length())` executes 2.59 billion
+  instructions instead of 2.82 billion.
+- XPath: `fn:nilled` and the nilled clause of `element(N, T)` and
   `schema-element(N)` read the nilled property with `DomNavigator::is_nilled`
   (see *Added*) instead of computing the element's typed value, which for an
   element that is not nilled validated its text against its simple type only
   to answer "not nilled". Over a typed `BufferDocument` of 80,000 elements,
-  each step run 20 times, in a release build,
-  `count(//element(*, xs:decimal))` executes 4.52 billion instructions
-  instead of 7.07 billion, `count(//schema-element(v))` 4.06 billion instead
-  of 5.23 billion and `count(//*[nilled(.)])` 8.09 billion instead of 10.81
-  billion (the whole process, building and validating the document included;
-  mean of two runs). Results are unchanged (XQTS 8,047 of 8,047).
+  each step run 20 times, `count(//element(*, xs:decimal))` executes 4.35
+  billion instructions instead of 7.01 billion, `count(//schema-element(v))`
+  3.99 billion instead of 5.13 billion and `count(//*[nilled(.)])` 7.96
+  billion instead of 10.76 billion.
 
 ## [0.4.0] - 2026-12-05
 
