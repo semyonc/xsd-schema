@@ -114,6 +114,21 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   `count(order/item/@sku)` 54.1 million instead of 62.7 million (medians of
   five runs); a step from one node to its few children or attributes
   (`@sku`, `self::item`, `count(../item)`) gains 3 % or less.
+- `BufferDocumentBuilder::start_element_interned` and `attribute_interned`,
+  which open an element and add an attribute whose name is given as ids of
+  the builder's name table (a `namespace::QNameIds`, and the declarations as
+  pairs of ids) instead of strings, and `BufferDocumentBuilder::names`, that
+  table: the schema set's when the builder was given one, the `names` it was
+  given otherwise. The document is the one `start_element` and `attribute`
+  build from the ids' strings, with the same checks; ids of another table, or
+  ids the table does not hold, are refused with the new
+  `BufferDocumentError::ForeignNameIds`, the builder left as it was. For a
+  host that keeps that table for its own names, for instance copying from a
+  navigator over a document of the same table (`DomNavigator::name_ids`):
+  in a release build with `xsd11`, replaying the 50,977 elements and 132,925
+  attributes of a document into a builder executes 2,413 instructions per
+  element through the id entries and 4,010 through the text entries (medians
+  of five runs).
 
 ### Changed
 

@@ -291,6 +291,16 @@ expressions over the same table has the name tests of their path steps
 compare the ids instead of the strings; over another table they compare the
 strings, with the same result.
 
+The builder takes names as ids too. `BufferDocumentBuilder::names` is the
+table it interns into (the schema set's when it was given one, not the
+`names` given to `new`); `start_element_interned` and `attribute_interned`
+take a `QNameIds` of that table, and the declarations as pairs of its ids,
+where `start_element` and `attribute` take strings: for a host that copies
+from a navigator over a document of the same table, or interns the names it
+builds with once. The document is the one the text entries build. Ids of
+another table, or ids it does not hold, are refused with
+`BufferDocumentError::ForeignNameIds`, the builder left as it was.
+
 ---
 
 ## Serialization

@@ -58,6 +58,15 @@ pub enum BufferDocumentError {
         /// `local` with no prefix).
         name: String,
     },
+
+    /// [`BufferDocumentBuilder::start_element_interned`](super::BufferDocumentBuilder::start_element_interned)
+    /// or [`attribute_interned`](super::BufferDocumentBuilder::attribute_interned)
+    /// was given name ids of another name table than the builder's
+    /// ([`BufferDocumentBuilder::names`](super::BufferDocumentBuilder::names),
+    /// compared by address), or an id that table does not hold: an id names a
+    /// string only in the table that gave it. The builder is left as it was.
+    #[error("the name ids are not ids of the builder's name table")]
+    ForeignNameIds,
 }
 
 #[cfg(test)]
