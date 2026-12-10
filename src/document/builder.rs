@@ -5,9 +5,7 @@
 //! the `build()` method which drives the push API from a quick-xml event stream.
 
 use std::borrow::Cow;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::io::BufRead;
 
 use bumpalo::Bump;
@@ -32,9 +30,9 @@ use super::buffer::{
 use super::error::BufferDocumentError;
 use super::namespace::{prefix_bit, NamespaceScopes};
 use super::{
-    BindingRemapTable, BufferDocumentOptions, DocumentKind, ElementIndex, NamespaceNode,
-    NamespacePageFactory, Node, NodePages, NodeSchemaBinding, NodeSourceSpans, NodeType, NsRef,
-    QNameAtom, QNameTable, StringStore, NULL,
+    BindingRemapTable, BufferDocumentOptions, DocumentKind, NamespaceNode, NamespacePageFactory,
+    Node, NodePages, NodeSchemaBinding, NodeSourceSpans, NodeType, NsRef, QNameAtom, QNameTable,
+    StringStore, NULL,
 };
 
 // ── ElementBuildState ─────────────────────────────────────────────────
@@ -76,16 +74,6 @@ fn attribute_after_content(local_name: &str, prefix: &str) -> BufferDocumentErro
         format!("{prefix}:{local_name}")
     };
     BufferDocumentError::AttributeAfterContent { name }
-}
-
-// ── hash_name ─────────────────────────────────────────────────────────
-
-/// Compute a `u32` hash of a local name string (same hasher as `QNameTable`).
-#[inline]
-fn hash_name(name: &str) -> u32 {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    hasher.finish() as u32
 }
 
 // ── BufferDocumentBuilder ─────────────────────────────────────────────
@@ -190,7 +178,6 @@ impl<'a> BufferDocumentBuilder<'a> {
             xml_namespace: xml_ns_ref,
             element_namespaces: HashMap::new(),
             ns_scopes,
-            element_index: ElementIndex::new(),
             source_spans: NodeSourceSpans::new(),
             id_elements: HashMap::new(),
             idrefs: HashMap::new(),
@@ -270,7 +257,6 @@ impl<'a> BufferDocumentBuilder<'a> {
         let local_id = self.doc.names.add(local_name);
         let uri_id = self.doc.names.add(ns_uri);
         let prefix_id = self.doc.names.add(prefix);
-        let local_hash = hash_name(local_name);
 
         // Dedup the qname BEFORE materializing its qualified-name string. The
         // qualified name is fully determined by prefix+local_name, so a table hit
@@ -281,7 +267,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             local_name: local_id,
             namespace_uri: uri_id,
             prefix: prefix_id,
-            local_name_hash: local_hash,
+            local_name_hash: 0,
             qualified_name_idx: 0,
         };
         let qname_idx = match self.doc.qname_table.lookup(&probe) {
@@ -319,11 +305,6 @@ impl<'a> BufferDocumentBuilder<'a> {
         self.doc
             .nodes
             .update(self.parent, |n| n.set_flag(Node::HAS_CHILDREN));
-
-        // Element index (Full mode)
-        if self.doc.kind == DocumentKind::Full {
-            self.doc.element_index.add(local_hash, elem_ref);
-        }
 
         // Namespace scope changed?
         if self.current_namespace != prev_namespace {
@@ -489,7 +470,7 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// element's own declarations and the filter of their prefixes.
     ///
     /// The body is a copy of the rest of [`start_element`](Self::start_element)
-    /// from its name's hash on, and changes with it. `start_element` keeps its
+    /// from its qualified name's lookup on, and changes with it. `start_element` keeps its
     /// own: going on in this function, even inlined, made the parse from text
     /// dearer (about 0.5 % of its instructions), the code around it compiling
     /// otherwise. The tests in `tests/builder_name_ids.rs` build one document
@@ -504,7 +485,6 @@ impl<'a> BufferDocumentBuilder<'a> {
     ) -> Result<u32, BufferDocumentError> {
         let (local_id, uri_id, prefix_id) = ids;
         let (first_declaration, own_prefixes) = declared;
-        let local_hash = hash_name(local_name);
 
         // Dedup the qname BEFORE materializing its qualified-name string. The
         // qualified name is fully determined by prefix+local_name, so a table hit
@@ -515,7 +495,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             local_name: local_id,
             namespace_uri: uri_id,
             prefix: prefix_id,
-            local_name_hash: local_hash,
+            local_name_hash: 0,
             qualified_name_idx: 0,
         };
         let qname_idx = match self.doc.qname_table.lookup(&probe) {
@@ -553,11 +533,6 @@ impl<'a> BufferDocumentBuilder<'a> {
         self.doc
             .nodes
             .update(self.parent, |n| n.set_flag(Node::HAS_CHILDREN));
-
-        // Element index (Full mode)
-        if self.doc.kind == DocumentKind::Full {
-            self.doc.element_index.add(local_hash, elem_ref);
-        }
 
         // Namespace scope changed?
         if self.current_namespace != prev_namespace {
@@ -645,7 +620,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             local_name: local_id,
             namespace_uri: uri_id,
             prefix: prefix_id,
-            local_name_hash: 0, // attrs not indexed
+            local_name_hash: 0,
             qualified_name_idx: 0,
         };
         let qname_idx = match self.doc.qname_table.lookup(&probe) {
@@ -771,7 +746,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             local_name: local_id,
             namespace_uri: uri_id,
             prefix: prefix_id,
-            local_name_hash: 0, // attrs not indexed
+            local_name_hash: 0,
             qualified_name_idx: 0,
         };
         let qname_idx = match self.doc.qname_table.lookup(&probe) {
@@ -3120,23 +3095,6 @@ mod tests {
     }
 
     #[test]
-    fn test_element_index_full_mode() {
-        let arena = Bump::new();
-        let names = NameTable::new();
-        let mut builder = make_builder_full(&arena, &names);
-
-        let elem = builder.start_element("item", "", "", &[]).unwrap();
-        builder.end_of_attributes();
-        builder.end_element().unwrap();
-
-        let doc = builder.finalize().unwrap();
-
-        let h = hash_name("item");
-        let found = doc.element_index.find(h);
-        assert_eq!(found, &[elem]);
-    }
-
-    #[test]
     fn test_set_node_binding() {
         let arena = Bump::new();
         let names = NameTable::new();
@@ -3568,23 +3526,79 @@ mod tests {
         assert!(!nav.move_to_parent()); // boundary — Root has parent=NULL
     }
 
+    /// A `Full` document and a fragment document of the same content answer
+    /// the same queries by name.
     #[test]
-    fn fragment_skips_element_index() {
-        let arena = Bump::new();
+    fn full_and_fragment_documents_answer_the_same_queries() {
         let names = NameTable::new();
-        let mut builder = make_builder_fragment(&arena, &names);
-
-        builder.start_element("item", "", "", &[]).unwrap();
-        builder.end_of_attributes();
-        builder.end_element().unwrap();
-
-        let doc = builder.finalize().unwrap();
-
-        let h = hash_name("item");
-        assert!(
-            doc.element_index.find(h).is_empty(),
-            "Fragment mode should not populate element_index"
-        );
+        let queries = [
+            ("string(count(//item))", "3"),
+            ("string-join(//item/@n, ',')", "1,2,3"),
+            ("string(count(//*:item))", "4"),
+            ("string-join(//*:item/name(), '|')", "item|item|p:item|item"),
+            ("string((//item)[2]/@n)", "2"),
+            ("string(count(//item[1]))", "2"),
+            (
+                "string-join(//*/local-name(), ' ')",
+                "r item b g item item item",
+            ),
+            ("string(id('x')/@n)", "2"),
+            ("string(count(//nomatch))", "0"),
+            ("string-join(//b/ancestor::*/local-name(), ' ')", "r item"),
+        ];
+        let ctx = crate::xpath::context::XPathContext::new(&names);
+        for full in [true, false] {
+            let arena = Bump::new();
+            let mut b = if full {
+                make_builder_full(&arena, &names)
+            } else {
+                make_builder_fragment(&arena, &names)
+            };
+            b.start_element("r", "", "", &[("p", "urn:p")]).unwrap();
+            b.end_of_attributes();
+            for (local, ns, prefix, attrs, child) in [
+                ("item", "", "", &[("n", "1")][..], true),
+                ("g", "", "", &[][..], false),
+                ("item", "", "", &[("n", "3")][..], false),
+            ] {
+                b.start_element(local, ns, prefix, &[]).unwrap();
+                for &(name, value) in attrs {
+                    b.attribute(name, "", "", value).unwrap();
+                }
+                b.end_of_attributes();
+                if child {
+                    b.start_element("b", "", "", &[]).unwrap();
+                    b.end_of_attributes();
+                    b.end_element().unwrap();
+                }
+                if local == "g" {
+                    b.start_element("item", "", "", &[]).unwrap();
+                    b.attribute("n", "", "", "2").unwrap();
+                    b.attribute("id", XML_NAMESPACE, "xml", "x").unwrap();
+                    b.end_of_attributes();
+                    b.end_element().unwrap();
+                    b.start_element("item", "urn:p", "p", &[]).unwrap();
+                    b.attribute("n", "", "", "p").unwrap();
+                    b.end_of_attributes();
+                    b.end_element().unwrap();
+                }
+                b.end_element().unwrap();
+            }
+            b.end_element().unwrap();
+            let doc = b.finalize().unwrap();
+            for (query, expected) in queries {
+                let result = crate::xpath::XPathExpr::compile(query, &ctx)
+                    .unwrap()
+                    .evaluator(&ctx)
+                    .run_with_node(doc.create_navigator())
+                    .unwrap();
+                assert_eq!(
+                    result.to_owned_string().as_deref(),
+                    Some(expected),
+                    "{query} (full: {full})"
+                );
+            }
+        }
     }
 
     /// A fragment document registers ids too.

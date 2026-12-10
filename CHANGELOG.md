@@ -126,8 +126,8 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   host that keeps that table for its own names, for instance copying from a
   navigator over a document of the same table (`DomNavigator::name_ids`):
   in a release build with `xsd11`, replaying the 50,977 elements and 132,925
-  attributes of a document into a builder executes 2,413 instructions per
-  element through the id entries and 4,010 through the text entries (medians
+  attributes of a document into a builder executes 2,233 instructions per
+  element through the id entries and 3,823 through the text entries (medians
   of five runs).
 
 ### Changed
@@ -158,6 +158,15 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   the same figures: they count distinct pattern steps (the patterns of one
   restriction step, taken together, counted once however many types share
   it), not `xs:pattern` facets. The figures are unchanged.
+- `BufferDocumentBuilder` no longer files every element of a `Full`
+  document in an index by a hash of its local name, which nothing read, and
+  no longer computes the hash: an element's `QNameAtom::local_name_hash` is
+  0, as an attribute's was. `document::ElementIndex` stays public; no
+  document holds one. In a release build with `xsd11`, a document of 50,977
+  elements and 132,925 attributes takes 8,006 instructions per element to
+  parse from text instead of 8,163, 3,823 instead of 4,014 through
+  `start_element` and `attribute`, and 535 bytes per element instead of 545
+  (medians of five runs).
 
 ### Fixed
 

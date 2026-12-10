@@ -26,7 +26,7 @@ XPath functions stay DOM-agnostic.
 ```rust,ignore
 // Not compiled: an outline of `document::DocumentKind` (src/document/mod.rs).
 pub enum DocumentKind {
-    Full,        // Whole document; element index, IDs, source spans active
+    Full,        // Whole document; IDs, source spans active
     Fragment,    // Synthetic root wrapping a single asserted element subtree
 }
 ```
@@ -41,8 +41,8 @@ a single document element: the builder accepts several top-level elements
 under the root, which is what a constructed node sequence or a temporary
 tree needs. `Fragment` is what `ValidationRuntime` builds on the fly during streaming validation so that
 XSD 1.1 assertions can run XPath against the asserted element's subtree
-without preloading the instance into a DOM. Side tables (element index,
-source spans, ID map) are skipped in `Fragment` mode.
+without preloading the instance into a DOM. Side tables (source spans, ID
+map) are skipped in `Fragment` mode.
 
 ---
 
@@ -195,13 +195,17 @@ Kept off the main node array because their access patterns differ:
 | --- | --- | --- |
 | `NamespacePageFactory` | always | In-scope namespace chains (namespace axis has different semantics) |
 | `NamespaceScopes` | always | Which chain is in scope at each node, and how to walk it (below) |
-| `ElementIndex` | `Full` only | Fast `//name` lookup |
 | `NodeSourceSpans` | `Full` + tracking enabled | Line/column for error reporting |
 | id index (`id_elements`) | `Full` only | `xs:ID` → element node, for `fn:id` and `find_element_by_id`: an element whose typed value is a single `xs:ID` (simple type or simple content), the owner of an ID-typed attribute, or a node a host registered (`register_xml_id`) |
 | idrefs index | `Full` only | each IDREF token → the element and attribute nodes with the is-idrefs property, for `fn:idref` and `find_nodes_by_idref` |
 
 The shared `NameTable` (from `src/namespace/`) and a per-document
 `QNameTable` / `StringStore` carry the actual string data.
+
+`document::ElementIndex`, an index of elements by a hash of their local name,
+is not one of them: up to 0.4.0 the builder filed every element of a `Full`
+document in one that nothing read. The type stays public; no document holds
+one, and the navigator and XPath find elements by walking the tree.
 
 **Namespace scope.** An element that declares namespaces owns a chain: its own
 declarations, last first, followed by the chain in scope at its parent, so one
@@ -515,7 +519,7 @@ path described in [`OVERVIEW.md`](OVERVIEW.md) under *XSD 1.1 Assertion Bufferin
 | QName / string interning | `src/document/qname.rs`, `strings.rs` |
 | `NodeSchemaBinding`, remap | `src/document/type_remap.rs` |
 | Namespaces | `src/document/namespace.rs` |
-| Element index / source spans | `src/document/element_index.rs`, `source_spans.rs` |
+| Source spans; `ElementIndex` (held by no document) | `src/document/source_spans.rs`, `element_index.rs` |
 | Document, navigator, builder | `src/document/buffer.rs`, `navigator.rs`, `builder.rs` |
 | Typed build (validation + build in one pass) | `src/document/typed_builder.rs` |
 | XML output | `src/document/serialize.rs` |

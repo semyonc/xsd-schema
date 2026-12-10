@@ -28,6 +28,9 @@ pub struct QNameAtom {
     pub local_name: NameId,
     pub namespace_uri: NameId,
     pub prefix: NameId,
+    /// A hash of the local name, the key of an
+    /// [`ElementIndex`](super::ElementIndex); part of the atom's identity.
+    /// The document builder sets it to 0 for every name.
     pub local_name_hash: u32,
     /// Index into the per-document `StringStore` (not `NameTable`).
     /// Excluded from `PartialEq` / `hash_atom` — see struct doc.

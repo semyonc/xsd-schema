@@ -11,8 +11,8 @@ use crate::schema::SchemaSet;
 
 use super::namespace::{NamespaceScopes, ScopeWalk};
 use super::{
-    BindingRemapTable, BufferDocumentOptions, DocumentKind, ElementIndex, NamespacePageFactory,
-    Node, NodePages, NodeSourceSpans, NodeType, NsRef, QNameTable, StringStore, NULL,
+    BindingRemapTable, BufferDocumentOptions, DocumentKind, NamespacePageFactory, Node, NodePages,
+    NodeSourceSpans, NodeType, NsRef, QNameTable, StringStore, NULL,
 };
 
 /// Monotonic source of [`BufferDocument::serial`] values.
@@ -273,7 +273,6 @@ pub struct BufferDocument<'a> {
     /// Which namespace chain is in scope at each node, and how to walk it
     /// (see [`NamespaceScopes`]); maintained by the builder.
     pub(crate) ns_scopes: NamespaceScopes,
-    pub(crate) element_index: ElementIndex,
     pub(crate) source_spans: NodeSourceSpans,
     /// The id index: every element that answers to an id value — through an
     /// `xml:id`, an attribute whose typed value is an `xs:ID`, its own typed
@@ -810,7 +809,6 @@ mod tests {
             xml_namespace: NsRef::NULL,
             element_namespaces: HashMap::new(),
             ns_scopes: NamespaceScopes::default(),
-            element_index: ElementIndex::new(),
             source_spans: NodeSourceSpans::new(),
             id_elements: HashMap::new(),
             idrefs: HashMap::new(),
