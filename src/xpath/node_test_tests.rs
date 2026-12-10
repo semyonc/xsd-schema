@@ -3101,12 +3101,15 @@ impl<N: DomNavigator> DomNavigator for NameReads<'_, N> {
 }
 
 /// A step compares ids when the node's navigator gives them for the table of
-/// the expression: no string of a node's name is read. Over a document of
-/// another table the navigator gives none, and its refusal reads nothing of
-/// the name: the step asks once and then reads the very strings a step over a
-/// navigator that keeps no ids reads. A navigator that ignores the table it
-/// is asked about, and answers with the ids of its own (which name other
-/// strings in the expression's table), is read by the strings too.
+/// the expression: no string of a node's name is read. It asks for each
+/// element, attribute or namespace node it tests, and only for those: the
+/// same nodes whatever the navigator answers, and none for `*`, which
+/// compares no name. Over a document of another table the navigator gives
+/// no ids, and its refusal reads nothing of the name: the step reads the very
+/// strings a step over a navigator that keeps no ids reads. A navigator that
+/// ignores the table it is asked about, and answers with the ids of its own
+/// (which name other strings in the expression's table), is read by the
+/// strings too.
 #[test]
 fn a_step_compares_ids_of_its_own_table_and_strings_otherwise() {
     let names = NameTable::new();
@@ -3141,35 +3144,56 @@ fn a_step_compares_ids_of_its_own_table_and_strings_otherwise() {
         let selected = selected_by(&ctx, nav, step);
         (selected, strings.get(), asked.get(), answered.get())
     };
-    // Each step asks once over another table: the descendant step, and the
-    // attribute or namespace step from the one `r` it selects.
-    for (step, count, steps) in [
-        ("count(/descendant::d:item)", "1", 1),
-        ("count(/descendant::*:item)", "3", 1),
-        ("count(/descendant::p:*)", "2", 1),
-        ("count(/descendant::d:r/attribute::p:a)", "1", 2),
-        ("count(/descendant::d:r/namespace::q)", "1", 2),
+    // The named nodes each step tests: the elements under the root (`r` and
+    // its 8 descendants) for the descendant steps, and the attributes (2) or
+    // the namespace nodes (4) of `r` too for the steps from it. The text,
+    // comments and processing instructions the descendant steps also test
+    // (one of them named `item`) are never asked.
+    for (step, count, named) in [
+        ("count(/descendant::d:item)", "1", 9),
+        ("count(/descendant::*:item)", "3", 9),
+        ("count(/descendant::p:*)", "2", 9),
+        ("count(/descendant::d:r/attribute::p:a)", "1", 11),
+        ("count(/descendant::d:r/namespace::q)", "1", 13),
     ] {
         let (selected, read, asks, answers) = reads(&own, Answer::Asked, step);
         assert_eq!(selected, count, "own table {step}");
         assert_eq!(read, 0, "own table {step}: strings read");
-        assert!(asks > 0, "own table {step}: no ids asked for");
-        assert_eq!(answers, asks, "own table {step}: ids given");
+        assert_eq!((asks, answers), (named, named), "own table {step}");
 
         let (selected, no_ids, asks, answers) = reads(&foreign, Answer::Never, step);
         assert_eq!(selected, count, "no ids {step}");
         assert!(no_ids > 0, "no ids {step}: no strings read");
-        assert_eq!((asks, answers), (steps, 0), "no ids {step}");
+        assert_eq!((asks, answers), (named, 0), "no ids {step}");
 
         let (selected, read, asks, answers) = reads(&foreign, Answer::Asked, step);
         assert_eq!(selected, count, "other table {step}");
         assert_eq!(read, no_ids, "other table {step}: strings read");
-        assert_eq!((asks, answers), (steps, 0), "other table {step}");
+        assert_eq!((asks, answers), (named, 0), "other table {step}");
 
         let (selected, read, asks, answers) = reads(&foreign, Answer::Own(&other), step);
         assert_eq!(selected, count, "ignoring the table {step}");
         assert_eq!(read, no_ids, "ignoring the table {step}: strings read");
-        assert_eq!((asks, answers), (steps, steps), "ignoring the table {step}");
+        assert_eq!((asks, answers), (named, named), "ignoring the table {step}");
+    }
+
+    // `*` compares no name: it neither asks nor reads one, whatever the
+    // navigator answers.
+    for (step, count) in [
+        ("count(/descendant::*)", "9"),
+        ("count(/*/attribute::*)", "2"),
+        ("count(/*/namespace::*)", "4"),
+    ] {
+        for (label, buffer, answer) in [
+            ("own table", &own, Answer::Asked),
+            ("no ids", &foreign, Answer::Never),
+            ("other table", &foreign, Answer::Asked),
+            ("ignoring the table", &foreign, Answer::Own(&other)),
+        ] {
+            let (selected, read, asks, answers) = reads(buffer, answer, step);
+            assert_eq!(selected, count, "{label} {step}");
+            assert_eq!((read, asks, answers), (0, 0, 0), "{label} {step}");
+        }
     }
 
     // Every step selects what the buffer navigator selects.

@@ -261,10 +261,12 @@ pub trait DomNavigator: Clone {
     /// gets no ids it compares the strings, with the same result.
     ///
     /// The default returns `None`, so an existing navigator needs no change and
-    /// is read as before. `document::BufferDocNavigator` answers for elements,
+    /// is read as before; the default is inlined, so for such a navigator a path
+    /// step's comparison of ids compiles away. `document::BufferDocNavigator` answers for elements,
     /// attributes and namespace nodes when `names` is the table its document
     /// was built over (`BufferDocument::names`); a namespace node's name is its
     /// prefix, in no namespace and with no prefix, as the data model names it.
+    #[inline]
     fn name_ids(&self, names: &NameTable) -> Option<QNameIds<'_>> {
         let _ = names;
         None

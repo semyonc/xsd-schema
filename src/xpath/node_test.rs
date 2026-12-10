@@ -3,8 +3,6 @@
 //! Provides a unified node test type that can be used by axis iterators
 //! and type-based filters, aligning with `XPATH_ITERATOR_PORT_PLAN.md`.
 
-use std::cell::Cell;
-
 use crate::ids::{NameId, TypeKey};
 use crate::namespace::qname::{QNameIds, QualifiedName};
 use crate::namespace::table::{well_known, NameTable};
@@ -184,42 +182,47 @@ impl<'n> ResolvedNameTest<'n> {
     /// prefix, and `*` selects every namespace node — the principal node kind
     /// of that axis is namespace, not element. No other node has a name a name
     /// test selects.
+    ///
+    /// The name of an element, attribute or namespace node is compared as ids
+    /// when `nav` gives them for this test's table
+    /// ([`DomNavigator::name_ids`]), and as strings otherwise; within one
+    /// table ids are equal exactly when their strings are, so the answer is
+    /// the same. Each such node is asked, and nothing is kept between two
+    /// nodes. `*` compares no name and asks for none. Other nodes are not
+    /// asked.
+    ///
+    /// Inlined: a step tests its every node through this, and it is generic,
+    /// so without the hint its code, and whether it is a call of its own,
+    /// would depend on how the crate that instantiates it is split into
+    /// codegen units. The default `name_ids` is inlined too: for a navigator
+    /// that keeps it, the question is a constant `None`, the comparison of ids
+    /// is removed, and what is left is the comparison of the strings, as open
+    /// code in the step.
+    #[inline]
     pub(crate) fn matches<N: DomNavigator>(&self, nav: &N) -> bool {
         match nav.node_type() {
-            DomNodeType::Element | DomNodeType::Attribute => self.name.matches_strings(nav, false),
-            DomNodeType::Namespace => self.name.matches_strings(nav, true),
+            DomNodeType::Element | DomNodeType::Attribute => self.matches_named(nav, false),
+            DomNodeType::Namespace => self.matches_named(nav, true),
             _ => false,
         }
     }
 
-    /// What [`matches`](Self::matches) answers, from the node's name ids when
-    /// `nav` gives them for this test's table; for a step that compares ids,
-    /// whose `by_ids` is set.
+    /// [`matches`](Self::matches) for an element or attribute
+    /// (`namespace_node` false), or a namespace node.
     ///
-    /// Within one table ids are equal exactly when their strings are, so the
-    /// answer is the same. A named node that gives no ids clears `by_ids`, the
-    /// answer comes from the strings, and the step it belongs to compares the
-    /// strings from then on, without asking again; so do ids of another
-    /// table, from a navigator that answers without looking at the table.
-    ///
-    /// Not inlined: the function that tests a step's every node then keeps
-    /// only what a comparison of strings needs, and once `by_ids` is cleared
-    /// it runs the code it ran before ids were compared.
-    #[inline(never)]
-    pub(crate) fn matches_by_ids<N: DomNavigator>(&self, nav: &N, by_ids: &Cell<bool>) -> bool {
-        let namespace_node = match nav.node_type() {
-            DomNodeType::Element | DomNodeType::Attribute => false,
-            DomNodeType::Namespace => true,
-            _ => return false,
-        };
+    /// Always inlined: each caller passes a constant `namespace_node`.
+    #[inline(always)]
+    fn matches_named<N: DomNavigator>(&self, nav: &N, namespace_node: bool) -> bool {
+        if let ResolvedName::Wildcard = self.name {
+            return true;
+        }
         match nav.name_ids(self.names) {
+            // Ids of another table, from a navigator that answers without
+            // looking at the table it is asked about, are not compared.
             Some(ids) if std::ptr::eq(ids.names, self.names) => {
                 self.name.matches_ids(&ids, namespace_node)
             }
-            _ => {
-                by_ids.set(false);
-                self.name.matches_strings(nav, namespace_node)
-            }
+            _ => self.name.matches_strings(nav, namespace_node),
         }
     }
 }
@@ -227,7 +230,10 @@ impl<'n> ResolvedNameTest<'n> {
 impl ResolvedName<'_> {
     /// Whether an element or attribute (`namespace_node` false), or a
     /// namespace node, has this name, by its strings.
-    #[inline]
+    ///
+    /// Always inlined: each caller passes a constant `namespace_node`, and the
+    /// comparison is then open code in it, never a call of its own per node.
+    #[inline(always)]
     fn matches_strings<N: DomNavigator>(&self, nav: &N, namespace_node: bool) -> bool {
         if !namespace_node {
             return match *self {
@@ -292,17 +298,17 @@ impl ResolvedName<'_> {
 /// name table for each node. When a name is not in the table at that moment,
 /// every node goes through [`NodeTest::matches`].
 ///
-/// The step compares a node's name ids instead of its strings while the nodes
-/// give them for the table of the step's names; `by_ids` stops asking once an
-/// element, attribute or namespace node gives none, and a step whose test is
-/// `*` never asks. It changes which comparison is made, never a result. Only the axis iterators hold a step's node test, and they
-/// are neither `Send` nor `Sync` already (their `XPathContext` is neither), so
-/// the `Cell` costs no type an auto trait.
+/// The step compares a node's name ids instead of its strings when the node
+/// gives them for the table of the step's names
+/// ([`ResolvedNameTest::matches`]); it changes which comparison is made,
+/// never a result. The step keeps no state for it: every element, attribute
+/// or namespace node it tests by name is asked for its ids, a navigator that
+/// gives none costs what it cost before ids were compared, and a `*` step
+/// asks for none.
 #[derive(Debug, Clone)]
 pub(crate) struct StepNodeTest<'n> {
     test: NodeTest,
     name: Option<ResolvedNameTest<'n>>,
-    by_ids: Cell<bool>,
 }
 
 impl<'n> StepNodeTest<'n> {
@@ -320,24 +326,7 @@ impl<'n> StepNodeTest<'n> {
             },
         };
         let name = name.and_then(|name| ResolvedNameTest::resolve(name, names));
-        // `*` compares no name: its step never asks for ids.
-        let by_ids = name.is_some_and(|name| !matches!(name.name, ResolvedName::Wildcard));
-        Self {
-            test,
-            name,
-            by_ids: Cell::new(by_ids),
-        }
-    }
-
-    /// Whether `nav` has the step's resolved name: by ids while the step
-    /// compares them, by strings once it does not.
-    #[inline(always)]
-    fn name_matches<N: DomNavigator>(&self, name: &ResolvedNameTest<'n>, nav: &N) -> bool {
-        if self.by_ids.get() {
-            name.matches_by_ids(nav, &self.by_ids)
-        } else {
-            name.matches(nav)
-        }
+        Self { test, name }
     }
 
     #[inline]
@@ -346,7 +335,7 @@ impl<'n> StepNodeTest<'n> {
             return self.test.matches(nav, ctx);
         };
         match &self.test {
-            NodeTest::Name(_) => self.name_matches(name, nav),
+            NodeTest::Name(_) => name.matches(nav),
             // `matches_element_test` and `matches_attribute_test`, with the
             // name already resolved.
             NodeTest::Type(sequence) => match &sequence.item_type {
@@ -356,12 +345,12 @@ impl<'n> StepNodeTest<'n> {
                     ..
                 } => {
                     nav.node_type() == DomNodeType::Element
-                        && self.name_matches(name, nav)
+                        && name.matches(nav)
                         && element_type_matches(nav, type_test.as_ref(), *nillable, ctx)
                 }
                 ItemType::Attribute { type_test, .. } => {
                     nav.node_type() == DomNodeType::Attribute
-                        && self.name_matches(name, nav)
+                        && name.matches(nav)
                         && attribute_type_matches(nav, type_test.as_ref(), ctx)
                 }
                 _ => self.test.matches(nav, ctx),

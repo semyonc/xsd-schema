@@ -106,21 +106,24 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   leaves a navigator as it was. `BufferDocNavigator` answers for elements,
   attributes and namespace nodes when it is asked with the table its document
   was built over; asked with another table it answers `None` before it reads
-  anything of the node. The name test of a path step asks with the table of
-  the expression's static context and compares the ids it gets instead of
-  the strings, with the same result; with no ids it compares the strings. In
-  a release build with `xsd11`, against the same build with the step
-  comparing strings (medians of five runs), a host that keeps one name table
-  for its documents and its expressions gains on a step that tests many
-  nodes, `count(order/item)` from the root of a document of 10,000 `order`
-  and 29,975 `item` elements executing 25.4 million instructions instead of
-  29.0 million and `count(order/item/@sku)` 53.9 million instead of 61.2
-  million, and up to 4.6 % on a step from one node to its few children or
-  attributes (`@sku`, `self::item`, `count(../item)`), while a host whose
-  documents are over another table than its expressions pays 1.0 % to 2.4 %
-  on a step from one node (30 to 80 instructions: `@sku` 2,940 instead of
-  2,890) and up to 2.4 % on a step over many nodes (`count(order/item)` 29.6
-  million instead of 29.0 million).
+  anything of the node. The name test of a path step asks for the ids of each
+  element, attribute or namespace node it tests, with the table of the
+  expression's static context, and compares the ids it gets instead of the
+  strings, with the same result; with no ids it compares the strings. In a
+  release build with `xsd11`, per evaluation from the `orders` element of a
+  document whose 2,000 `order` children have three `item` elements each,
+  against the code before the name ids and before the steps' changes under
+  *Performance* (medians of five runs), a host that keeps one name table for
+  its documents and its expressions gains, `count(order/item)` executing 3.10
+  million instructions instead of 3.86 million, `count(order/item/@sku)` 8.85
+  million instead of 10.61 million and `count(descendant::item)` 6.48 million
+  instead of 7.33 million; a navigator that gives no ids, such as
+  `RoXmlNavigator`, and any `*` step run the comparison they ran before; and a
+  buffer document over another table than its expressions pays the comparison
+  of the tables, eight instructions per named node tested: `count(order)`
+  910,926 instead of 888,616 (+2.5 %), `count(order/item)` 3.95 million
+  instead of 3.90 million (+1.5 %) and `count(descendant::name)` 7.45 million
+  instead of 7.31 million (+1.9 %).
 - `BufferDocumentBuilder::start_element_interned` and `attribute_interned`,
   which open an element and add an attribute whose name is given as ids of
   the builder's name table (a `namespace::QNameIds`, and the declarations as
