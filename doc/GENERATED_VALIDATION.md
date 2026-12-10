@@ -798,6 +798,30 @@ where it stopped, on top of the dynamic validation. A program that validates
 fewer documents of a schema than that in its lifetime is better served by the
 dynamic validator alone.
 
+`plan-build` also makes the program larger: it brings the plan builder and
+`regex-automata`. The sample project
+([`examples/generated-validation`](../examples/generated-validation): `check`
+with the order schema's generated module, then `validate`) and the same
+program with `plan-build` instead of `plan`, which reads the schema when it
+starts and builds its plan with `Plan::build`, measure as follows. For
+comparison, the same program with neither feature validates with the dynamic
+validator alone:
+
+| Release binary | Dynamic validator alone | Generated module (`plan`) | Plan built at start-up (`plan-build`) |
+| --- | ---: | ---: | ---: |
+| `cargo build --release` | 5.29 MB | 5.34 MB | 5.91 MB (+0.57 MB) |
+| with `strip = true` | 4.25 MB | 4.30 MB | 4.74 MB (+0.44 MB) |
+
+So the plan built at start-up adds about 10 % to the program; the generated
+module, whose tables are statics, adds 52 KB to the dynamic validator. How
+the figures were taken: the size of each binary file, built by Rust 1.99.1 for
+`aarch64-apple-darwin` (Mach-O; other targets differ) with Cargo's default
+release profile, which keeps the symbols and drops the debug information
+(Cargo 1.77 and later), and again with `strip = true` set for the release
+profile; no `lto`, one build directory. The three programs read the same
+schema and documents and answer the same; the increase in parentheses is over
+the generated module.
+
 ## When the build fails
 
 A schema that does not compile fails the build script with the schema error
