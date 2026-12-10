@@ -20,7 +20,7 @@ use crate::ids::NameId;
 use crate::types::{
     ItemType, NameTest as RuntimeNameTest, SequenceType, XmlTypeCardinality, XmlTypeCode,
 };
-use crate::xpath::arena::{AstArena, AstNodeId};
+use crate::xpath::arena::{AstArena, AstNodeId, NumericLiteral};
 use crate::xpath::ast::{
     AstNode, Axis, BinaryOpKind, FilterExprNode, ForBinding, ForNode, ItemTypeNode,
     NodeTest as AstNodeTest, OccurrenceIndicator, PathExprNode, PathStepNode, QuantifiedNode,
@@ -129,14 +129,22 @@ pub fn eval_node<N: DomNavigator>(
                     });
                 }
             }
-            // An integer literal's value, parsed when the expression was bound.
-            if let ValueNode::Integer(_) = value_node {
-                if let Some(value) = arena.integer_literal(id) {
-                    return Ok(XPathValue::integer(value.clone()));
-                }
+            // A numeric literal's value, converted when the expression was
+            // bound. A decimal literal's depends on the mode (a double in
+            // XPath 1.0): the value kept serves the mode it is of.
+            let mode = ctx.static_context.mode();
+            let kept = match value_node {
+                ValueNode::Integer(_) | ValueNode::Double(_) => arena.literal(id),
+                ValueNode::Decimal(_) => arena.literal(id).filter(|kept| {
+                    matches!(kept, NumericLiteral::Double(_)) == (mode == XPathMode::XPath10)
+                }),
+                _ => None,
+            };
+            if let Some(kept) = kept {
+                return Ok(literal_value(kept));
             }
             // Convert ValueNode to XPathValue
-            eval_value(value_node, ctx.static_context.mode())
+            eval_value(value_node, mode)
         }
 
         AstNode::ContextItem(_) => {
@@ -2501,25 +2509,38 @@ fn eval_value<N: DomNavigator>(
             Ok(XPathValue::integer(i))
         }
 
-        ValueNode::Decimal(s) => {
-            if mode == XPathMode::XPath10 {
-                // XPath 1.0: all numbers are doubles
-                let d: f64 = s.parse().unwrap_or(f64::NAN);
-                Ok(XPathValue::double(d))
-            } else {
-                // XPath 2.0 §3.1.1: the value of a decimal literal is the
-                // literal cast to xs:decimal — never a rounded neighbour.
-                let d = crate::xpath::cast::decimal_from_lexical(s)?;
-                Ok(XPathValue::decimal(d))
-            }
-        }
+        ValueNode::Decimal(s) => decimal_literal(s, mode).map(|value| literal_value(&value)),
 
-        ValueNode::Double(s) => {
-            let d: f64 = s.parse().unwrap_or(f64::NAN);
-            Ok(XPathValue::double(d))
-        }
+        ValueNode::Double(s) => Ok(literal_value(&double_literal(s))),
 
         ValueNode::Typed(xml_value) => Ok(XPathValue::from_atomic(xml_value.clone())),
+    }
+}
+
+/// The value of the decimal literal `s` in `mode`.
+pub(crate) fn decimal_literal(s: &str, mode: XPathMode) -> Result<NumericLiteral, XPathError> {
+    if mode == XPathMode::XPath10 {
+        // XPath 1.0: all numbers are doubles
+        Ok(NumericLiteral::Double(s.parse().unwrap_or(f64::NAN)))
+    } else {
+        // XPath 2.0 §3.1.1: the value of a decimal literal is the
+        // literal cast to xs:decimal — never a rounded neighbour.
+        crate::xpath::cast::decimal_from_lexical(s).map(NumericLiteral::Decimal)
+    }
+}
+
+/// The value of the double literal `s`.
+pub(crate) fn double_literal(s: &str) -> NumericLiteral {
+    NumericLiteral::Double(s.parse().unwrap_or(f64::NAN))
+}
+
+/// A numeric literal's value as an XPath value.
+#[inline]
+fn literal_value<N: DomNavigator>(literal: &NumericLiteral) -> XPathValue<N> {
+    match literal {
+        NumericLiteral::Integer(i) => XPathValue::integer(i.clone()),
+        NumericLiteral::Decimal(d) => XPathValue::decimal(*d),
+        NumericLiteral::Double(d) => XPathValue::double(*d),
     }
 }
 

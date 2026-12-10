@@ -15,7 +15,7 @@ use crate::ids::NameId;
 use crate::namespace::qname::QualifiedName;
 use crate::namespace::table::XS_NAMESPACE;
 use crate::types::{NameTest as ResolvedNameTest, XmlTypeCode};
-use crate::xpath::arena::{AstArena, AstNodeId};
+use crate::xpath::arena::{AstArena, AstNodeId, NumericLiteral};
 use crate::xpath::ast::{
     AstNode, FunctionCallNode, ItemTypeNode, NameTest, NodeTest, OccurrenceIndicator, QName,
     SequenceTypeNode, TypeExprKind, TypeExprNode, ValueNode,
@@ -72,8 +72,22 @@ pub fn bind_node(
             // does not parse keeps no value: the evaluation parses it, and
             // refuses it, as without binding.
             if let Ok(value) = text.parse::<num_bigint::BigInt>() {
-                arena.set_integer_literal(id, value);
+                arena.set_literal(id, NumericLiteral::Integer(value));
             }
+        }
+
+        AstNode::Value(ValueNode::Decimal(text)) => {
+            // Converted once here, as an evaluation in this context's mode
+            // converts it (a double in XPath 1.0), and copied at every
+            // evaluation in that mode; a text that does not convert keeps no
+            // value, as above.
+            if let Ok(value) = crate::xpath::eval::decimal_literal(&text, ctx.mode()) {
+                arena.set_literal(id, value);
+            }
+        }
+
+        AstNode::Value(ValueNode::Double(text)) => {
+            arena.set_literal(id, crate::xpath::eval::double_literal(&text));
         }
 
         AstNode::Value(_) => {

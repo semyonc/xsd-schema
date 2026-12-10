@@ -8105,6 +8105,214 @@ mod integer_literals {
     }
 }
 
+/// Decimal and double literals: the value is that of the literal's text in the
+/// mode the expression is evaluated in, whether or not the expression was
+/// bound, and whatever was done to the arena after binding.
+mod decimal_and_double_literals {
+    use super::*;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::XPathMode;
+
+    type Nav = RoXmlNavigator<'static>;
+
+    /// A value as text: each item's type code and string value, or the
+    /// error's code.
+    fn show(result: Result<XPathValue<Nav>, XPathError>) -> String {
+        match result {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => {
+                        format!("{:?} {}", atomic.type_code, atomic.to_string_value())
+                    }
+                    XmlItem::Node(_) => "node".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    /// `root` of an arena evaluated in `mode`, as text.
+    fn evaluate(arena: &AstArena, root: AstNodeId, mode: XPathMode) -> String {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_mode(mode);
+        let mut dynamic: DynamicContext<'_, Nav> = DynamicContext::new(&ctx, 0);
+        show(eval_node(arena, root, &mut dynamic))
+    }
+
+    /// An arena holding `literal`, bound in `mode`; the literal's id.
+    fn bound(literal: ValueNode, mode: XPathMode) -> (AstArena, AstNodeId) {
+        let mut arena = AstArena::new();
+        let id = arena.add(AstNode::Value(literal));
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_mode(mode);
+        bind_node(&mut arena, id, &ctx, &mut NameBinder::new()).unwrap();
+        (arena, id)
+    }
+
+    fn decimal(text: &str) -> ValueNode {
+        ValueNode::Decimal(text.to_string())
+    }
+
+    fn double(text: &str) -> ValueNode {
+        ValueNode::Double(text.to_string())
+    }
+
+    /// `expr` compiled in `compiled_in` and evaluated, twice, in `run_in`.
+    fn compiled(expr: &str, compiled_in: XPathMode, run_in: XPathMode) -> String {
+        let names = NameTable::new();
+        let compile_ctx = XPathContext::new(&names).with_mode(compiled_in);
+        let run_ctx = XPathContext::new(&names).with_mode(run_in);
+        let compiled = match XPathExpr::compile(expr, &compile_ctx) {
+            Ok(compiled) => compiled,
+            Err(e) => return format!("error {}", e.error_code().unwrap_or("-")),
+        };
+        let first = show(compiled.evaluator(&run_ctx).run::<Nav>());
+        let second = show(compiled.evaluator(&run_ctx).run::<Nav>());
+        assert_eq!(first, second, "{expr}: a second evaluation differs");
+        first
+    }
+
+    fn in_mode(expr: &str, mode: XPathMode) -> String {
+        compiled(expr, mode, mode)
+    }
+
+    #[test]
+    fn decimal_and_double_literals_keep_their_value() {
+        let cases = [
+            ("1.5", "Decimal 1.5"),
+            (".5", "Decimal 0.5"),
+            ("1.", "Decimal 1"),
+            ("0.10", "Decimal 0.1"),
+            ("00012.3400", "Decimal 12.34"),
+            (
+                "79228162514264337593543950335.0",
+                "Decimal 79228162514264337593543950335",
+            ),
+            ("79228162514264337593543950336.0", "error FOAR0002"),
+            ("0.0000000000000000000000000000001", "Decimal 0"),
+            ("1.00000000000000000000000000001", "error FOCA0006"),
+            ("2.5e1", "Double 25"),
+            ("1E0", "Double 1"),
+            (".5e-1", "Double 0.05"),
+            ("1e400", "Double INF"),
+            ("1e-400", "Double 0"),
+            ("1.5 + 1.5", "Decimal 3"),
+            ("0.1 + 0.2 = 0.3", "Boolean true"),
+            ("0.1e0 + 0.2e0 = 0.3e0", "Boolean false"),
+            ("(1.5, 2.5e0, 1.5)", "Decimal 1.5 Double 2.5 Decimal 1.5"),
+            ("(10, 20, 30)[1.0]", "Integer 10"),
+            ("(10, 20, 30)[2.0e0]", "Integer 20"),
+            ("-1.5", "Decimal -1.5"),
+            ("1.5 * 2", "Decimal 3"),
+            ("2.5e1 * 2", "Double 50"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = in_mode(expr, XPathMode::XPath20);
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// In XPath 1.0 mode a decimal literal is a double, and a double literal
+    /// is refused.
+    #[test]
+    fn in_xpath_1_0_mode_a_decimal_literal_is_a_double() {
+        for (expr, expected) in [
+            ("1.5", "Double 1.5"),
+            (".5", "Double 0.5"),
+            ("0.1 + 0.2 = 0.3", "Boolean false"),
+            (
+                "79228162514264337593543950336.0",
+                "Double 7.922816251426434E28",
+            ),
+            ("2.5e1", "error XPST0003"),
+        ] {
+            assert_eq!(in_mode(expr, XPathMode::XPath10), expected, "{expr}");
+        }
+    }
+
+    /// The value follows the mode of the evaluation, not that of the binding.
+    #[test]
+    fn an_expression_bound_in_one_mode_takes_the_value_of_the_mode_it_runs_in() {
+        use XPathMode::{XPath10, XPath20};
+        for (expr, compiled_in, run_in, expected) in [
+            ("1.5", XPath20, XPath10, "Double 1.5"),
+            ("1.5", XPath10, XPath20, "Decimal 1.5"),
+            ("0.1 + 0.2 = 0.3", XPath20, XPath10, "Boolean false"),
+            ("0.1 + 0.2 = 0.3", XPath10, XPath20, "Boolean true"),
+            (
+                "79228162514264337593543950336.0",
+                XPath10,
+                XPath20,
+                "error FOAR0002",
+            ),
+            ("2.5e1", XPath20, XPath10, "error XPST0003"),
+        ] {
+            assert_eq!(
+                compiled(expr, compiled_in, run_in),
+                expected,
+                "{expr}, compiled in {compiled_in:?}, run in {run_in:?}"
+            );
+        }
+        // The arena itself, bound in one mode and evaluated in both.
+        for bound_in in [XPath10, XPath20] {
+            let (arena, id) = bound(decimal("2.25"), bound_in);
+            assert_eq!(evaluate(&arena, id, XPath10), "Double 2.25");
+            assert_eq!(evaluate(&arena, id, XPath20), "Decimal 2.25");
+        }
+    }
+
+    /// A node handed out mutably after binding may get another text or
+    /// another kind: the evaluation then follows the node.
+    #[test]
+    fn a_literal_changed_through_get_mut_after_binding_evaluates_to_its_new_text() {
+        use XPathMode::XPath20;
+        let (mut arena, id) = bound(decimal("1.5"), XPath20);
+        assert_eq!(evaluate(&arena, id, XPath20), "Decimal 1.5");
+        *arena.get_mut(id) = AstNode::Value(decimal("2.5"));
+        assert_eq!(evaluate(&arena, id, XPath20), "Decimal 2.5");
+        *arena.get_mut(id) = AstNode::Value(double("2.5"));
+        assert_eq!(evaluate(&arena, id, XPath20), "Double 2.5");
+        *arena.get_mut(id) = AstNode::Value(ValueNode::Integer("3".to_string()));
+        assert_eq!(evaluate(&arena, id, XPath20), "Integer 3");
+
+        let (mut arena, id) = bound(double("1e1"), XPath20);
+        *arena.try_get_mut(id).unwrap() = AstNode::Value(decimal("0.5"));
+        assert_eq!(evaluate(&arena, id, XPath20), "Decimal 0.5");
+
+        let (mut arena, id) = bound(double("1e1"), XPath20);
+        let _ = arena.get_mut(id);
+        assert_eq!(evaluate(&arena, id, XPath20), "Double 10");
+
+        let (mut arena, id) = bound(decimal("7.5"), XPath20);
+        let copy = arena.clone();
+        arena.clear();
+        assert_eq!(evaluate(&copy, id, XPath20), "Decimal 7.5");
+        let id = arena.add(AstNode::Value(double("8e0")));
+        assert_eq!(evaluate(&arena, id, XPath20), "Double 8");
+    }
+
+    /// A literal whose text does not convert (only a host's own arena can
+    /// hold one) is refused when it is evaluated, every time, as before.
+    #[test]
+    fn a_literal_that_does_not_convert_is_refused_at_evaluation() {
+        use XPathMode::{XPath10, XPath20};
+        let (arena, id) = bound(decimal("1x"), XPath20);
+        assert_eq!(evaluate(&arena, id, XPath20), "error FORG0001");
+        assert_eq!(evaluate(&arena, id, XPath20), "error FORG0001");
+        assert_eq!(evaluate(&arena, id, XPath10), "Double NaN");
+        let (arena, id) = bound(double("1x"), XPath20);
+        assert_eq!(evaluate(&arena, id, XPath20), "Double NaN");
+        assert_eq!(evaluate(&arena, id, XPath20), "Double NaN");
+    }
+}
+
 /// A general comparison of one item with one item, through the six
 /// operators: what each gives, which error it raises, and in which order
 /// the operands are atomized.
