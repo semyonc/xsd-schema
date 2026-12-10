@@ -4,6 +4,7 @@
 //! and `XmlTypeCode` directly (no ValueProxy layer). See
 //! `XPATH_OPERATORS_DESIGN.md` for the target behavior.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use num_bigint::BigInt;
@@ -335,8 +336,7 @@ fn compare_eq(
     }
 
     if is_string_like(left.type_code) && is_string_like(right.type_code) {
-        let (left_value, right_value) = (left.to_string_value(), right.to_string_value());
-        return collation.equals(&left_value, &right_value);
+        return collation.equals(&stored_text(left), &stored_text(right));
     }
 
     if left.type_code == right.type_code {
@@ -376,11 +376,8 @@ fn compare_gt(
     }
 
     if is_string_like(left.type_code) && is_string_like(right.type_code) {
-        let left_value = left.to_string_value();
-        let right_value = right.to_string_value();
-        return Ok(
-            compare_string_values(&left_value, &right_value, collation)? == Ordering::Greater
-        );
+        let ordering = compare_string_values(&stored_text(left), &stored_text(right), collation)?;
+        return Ok(ordering == Ordering::Greater);
     }
 
     Err(operator_not_defined("op:gt", left, right))
@@ -2420,6 +2417,17 @@ fn civil_from_days(days: i128) -> (i128, u8, u8) {
     (year, m as u8, d as u8)
 }
 
+/// The text of `value` where it is stored, for a value stored as a string (an
+/// `xs:string`, a type derived from it, an untyped value); built by
+/// [`XmlValue::to_string_value`] for any other.
+#[inline]
+fn stored_text(value: &XmlValue) -> Cow<'_, str> {
+    match value.as_string() {
+        Some(text) => Cow::Borrowed(text),
+        None => Cow::Owned(value.to_string_value()),
+    }
+}
+
 pub(super) fn is_string_like(code: XmlTypeCode) -> bool {
     code.is_string_derived() || matches!(code, XmlTypeCode::AnyUri | XmlTypeCode::UntypedAtomic)
 }
@@ -2718,37 +2726,49 @@ pub fn magnitude_relationship_ctx(
     left: &XmlValue,
     right: &XmlValue,
 ) -> Result<(XmlValue, XmlValue), XPathError> {
-    let mut left_result = left.clone();
-    let mut right_result = right.clone();
+    let (left, right) = promote_for_comparison(context, left, right)?;
+    Ok((left.into_owned(), right.into_owned()))
+}
 
-    if left_result.type_code == XmlTypeCode::UntypedAtomic {
+/// [`magnitude_relationship_ctx`] without copies: an operand that is not
+/// converted is borrowed, and an untyped operand's text is read where it is
+/// stored. The rule for the right operand reads the left one's type after
+/// its conversion.
+pub(super) fn promote_for_comparison<'v>(
+    context: &XPathContext,
+    left: &'v XmlValue,
+    right: &'v XmlValue,
+) -> Result<(Cow<'v, XmlValue>, Cow<'v, XmlValue>), XPathError> {
+    let mut left_result = Cow::Borrowed(left);
+    if left.type_code == XmlTypeCode::UntypedAtomic {
         if right.type_code.is_numeric() {
             // Numeric → cast to xs:double
-            let s = left_result.to_string_value();
+            let s = stored_text(left);
             let d = crate::xpath::cast::parse_xsd_double(&s)
-                .ok_or_else(|| XPathError::invalid_cast_value(&s, "xs:double"))?;
-            left_result = XmlValue::double(d);
+                .ok_or_else(|| XPathError::invalid_cast_value(&*s, "xs:double"))?;
+            left_result = Cow::Owned(XmlValue::double(d));
         } else if is_string_like(right.type_code) {
             // String-like → cast to xs:string
-            left_result = XmlValue::string(left_result.to_string_value());
+            left_result = Cow::Owned(XmlValue::string(stored_text(left).into_owned()));
         } else if right.type_code != XmlTypeCode::UntypedAtomic {
             // Other typed value → cast to primitive base type
             let primitive_type =
                 get_primitive_base_type(context.schema_set, right.schema_type, right.type_code);
-            left_result = cast_to_primitive_ctx(context, &left_result, primitive_type)?;
+            left_result = Cow::Owned(cast_to_primitive_ctx(context, left, primitive_type)?);
         }
     }
 
-    if right_result.type_code == XmlTypeCode::UntypedAtomic {
+    let mut right_result = Cow::Borrowed(right);
+    if right.type_code == XmlTypeCode::UntypedAtomic {
         if left_result.type_code.is_numeric() {
             // Numeric → cast to xs:double
-            let s = right_result.to_string_value();
+            let s = stored_text(right);
             let d = crate::xpath::cast::parse_xsd_double(&s)
-                .ok_or_else(|| XPathError::invalid_cast_value(&s, "xs:double"))?;
-            right_result = XmlValue::double(d);
+                .ok_or_else(|| XPathError::invalid_cast_value(&*s, "xs:double"))?;
+            right_result = Cow::Owned(XmlValue::double(d));
         } else if is_string_like(left_result.type_code) {
             // String-like → cast to xs:string
-            right_result = XmlValue::string(right_result.to_string_value());
+            right_result = Cow::Owned(XmlValue::string(stored_text(right).into_owned()));
         } else if left_result.type_code != XmlTypeCode::UntypedAtomic {
             // Other typed value → cast to primitive base type
             let primitive_type = get_primitive_base_type(
@@ -2756,7 +2776,7 @@ pub fn magnitude_relationship_ctx(
                 left_result.schema_type,
                 left_result.type_code,
             );
-            right_result = cast_to_primitive_ctx(context, &right_result, primitive_type)?;
+            right_result = Cow::Owned(cast_to_primitive_ctx(context, right, primitive_type)?);
         }
     }
 
@@ -3029,7 +3049,7 @@ pub(crate) fn general_compare_single_items<N: DomNavigator>(
     if atomize::is_packed_list(&right_value) {
         return Ok(None);
     }
-    let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+    let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
     let equal_or = |ordered: fn(
         &XmlValue,
         &XmlValue,
@@ -3185,7 +3205,7 @@ where
                 return Ok(None);
             }
             remaining -= 1;
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_eq_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(Some(true)),
@@ -3307,7 +3327,7 @@ where
                 return Ok(None);
             }
             remaining -= 1;
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_eq_collated(&l, &r, collation, tz) {
                 Ok(true) => continue,
@@ -3365,7 +3385,7 @@ where
         let mut right_atoms = AtomCursor::new(right_buf.clone());
 
         while let Some(right_value) = right_atoms.next_atom()? {
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_lt_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(true),
@@ -3416,7 +3436,7 @@ where
         let mut right_atoms = AtomCursor::new(right_buf.clone());
 
         while let Some(right_value) = right_atoms.next_atom()? {
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_eq_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(true),
@@ -3474,7 +3494,7 @@ where
         let mut right_atoms = AtomCursor::new(right_buf.clone());
 
         while let Some(right_value) = right_atoms.next_atom()? {
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_gt_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(true),
@@ -3525,7 +3545,7 @@ where
         let mut right_atoms = AtomCursor::new(right_buf.clone());
 
         while let Some(right_value) = right_atoms.next_atom()? {
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_eq_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(true),

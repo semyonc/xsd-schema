@@ -8122,7 +8122,7 @@ mod a_general_comparison_of_two_single_items {
 
     const OPERATORS: [&str; 6] = ["=", "!=", "<", "<=", ">", ">="];
 
-    const UNTYPED: &str = concat!(
+    pub(super) const UNTYPED: &str = concat!(
         r#"<r n="5" s="abc" d="2000-01-01" du="P1D" ym="P1Y" name="x" "#,
         r#"t="2000-01-01T00:00:00"><e>3</e></r>"#
     );
@@ -8152,7 +8152,7 @@ mod a_general_comparison_of_two_single_items {
         r#"<nil xsi:nil="true"/><int>2</int><eo><x/></eo></t>"#
     );
 
-    const CASELESS: &str = "http://example.com/collation/caseless";
+    pub(super) const CASELESS: &str = "http://example.com/collation/caseless";
     const UNKNOWN: &str = "http://example.com/collation/unknown";
 
     /// ASCII case-insensitive.
@@ -8166,7 +8166,7 @@ mod a_general_comparison_of_two_single_items {
 
     /// Knows [`CASELESS`], and counts how often it is asked.
     #[derive(Default)]
-    struct Counting {
+    pub(super) struct Counting {
         asked: Cell<usize>,
     }
 
@@ -8185,18 +8185,18 @@ mod a_general_comparison_of_two_single_items {
 
     /// What the static context holds besides the name table and `xs`.
     #[derive(Default)]
-    struct Setup<'a> {
-        schema: Option<&'a str>,
-        resolver: Option<&'a Counting>,
-        default_collation: Option<&'a str>,
-        timezone: Option<TimezoneOffset>,
-        compatibility: bool,
+    pub(super) struct Setup<'a> {
+        pub(super) schema: Option<&'a str>,
+        pub(super) resolver: Option<&'a Counting>,
+        pub(super) default_collation: Option<&'a str>,
+        pub(super) timezone: Option<TimezoneOffset>,
+        pub(super) compatibility: bool,
     }
 
     /// For each `(left, right, expected)`, `left OP right` for the six
     /// operators from the document node of `document`; `expected` holds the
     /// six results (`T`, `F` or an error code), apart by spaces.
-    fn check(setup: Setup<'_>, document: &str, cases: &[(&str, &str, &str)]) {
+    pub(super) fn check(setup: Setup<'_>, document: &str, cases: &[(&str, &str, &str)]) {
         let mut schema_set = crate::schema::SchemaSet::xsd11();
         if let Some(schema) = setup.schema {
             crate::pipeline::load_and_process_schema(
@@ -8482,6 +8482,171 @@ mod a_general_comparison_of_two_single_items {
                 ("'1'", "1", "T F F T F T"),
                 ("/r/@n", "true()", "T F F T F T"),
                 ("/r/@n", "5", "T F F T F T"),
+            ],
+        );
+    }
+}
+
+/// What the promotion of a general comparison gives for one pair, and what
+/// the comparisons give for string-like values stored in other ways and for
+/// sequences.
+mod promoting_a_pair_for_comparison {
+    use super::a_general_comparison_of_two_single_items::{
+        check, Counting, Setup, CASELESS, UNTYPED,
+    };
+    use super::*;
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::types::value::XmlValue;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::operators::magnitude_relationship_ctx;
+
+    type Nav = RoXmlNavigator<'static>;
+
+    /// The one atomic value `expr` evaluates to.
+    fn value(ctx: &XPathContext<'_>, expr: &str) -> XmlValue {
+        let compiled = XPathExpr::compile(expr, ctx).unwrap();
+        match compiled.evaluator(ctx).run::<Nav>().unwrap() {
+            XPathValue::Item(XmlItem::Atomic(value)) => value,
+            _ => panic!("{expr} is not one atomic value"),
+        }
+    }
+
+    /// The public promotion keeps its results: the type and text of each
+    /// operand after it, or the error's code.
+    #[test]
+    fn the_public_promotion_keeps_its_results() {
+        let names = NameTable::new();
+        let mut namespaces = NamespaceContextSnapshot::default();
+        namespaces.bindings.push((
+            names.add("xs"),
+            names.add("http://www.w3.org/2001/XMLSchema"),
+        ));
+        let ctx = XPathContext::new(&names).with_namespaces(namespaces);
+        let cases = [
+            ("xs:untypedAtomic('5')", "3", "Double 5 | Integer 3"),
+            ("3", "xs:untypedAtomic(' 5 ')", "Integer 3 | Double 5"),
+            ("xs:untypedAtomic('abc')", "'x'", "String abc | String x"),
+            ("'x'", "xs:untypedAtomic('abc')", "String x | String abc"),
+            (
+                "xs:untypedAtomic('abc')",
+                "xs:anyURI('u')",
+                "String abc | AnyUri u",
+            ),
+            (
+                "xs:untypedAtomic('abc')",
+                "xs:token('t')",
+                "String abc | Token t",
+            ),
+            (
+                "xs:untypedAtomic('2000-01-01')",
+                "xs:date('2000-01-02')",
+                "Date 2000-01-01 | Date 2000-01-02",
+            ),
+            (
+                "xs:dayTimeDuration('PT1H')",
+                "xs:untypedAtomic('PT60M')",
+                "DayTimeDuration PT1H | DayTimeDuration PT1H",
+            ),
+            // Two untyped values are both cast to xs:string.
+            (
+                "xs:untypedAtomic('a')",
+                "xs:untypedAtomic('b')",
+                "String a | String b",
+            ),
+            ("'s'", "1.5", "String s | Decimal 1.5"),
+            (
+                "true()",
+                "xs:untypedAtomic('1')",
+                "Boolean true | Boolean true",
+            ),
+            ("xs:untypedAtomic('x')", "1", "error FORG0001"),
+            (
+                "xs:date('2000-01-01')",
+                "xs:untypedAtomic('x')",
+                "error FORG0001",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (left, right, expected) in cases {
+            let (l, r) = (value(&ctx, left), value(&ctx, right));
+            let got = match magnitude_relationship_ctx(&ctx, &l, &r) {
+                Ok((l, r)) => format!(
+                    "{:?} {} | {:?} {}",
+                    l.type_code,
+                    l.to_string_value(),
+                    r.type_code,
+                    r.to_string_value()
+                ),
+                Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+            };
+            if got != expected {
+                wrong.push(format!("{left}, {right}: {got:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// `xs:anyURI` and a type derived from `xs:string` against a string and
+    /// an untyped value.
+    #[test]
+    fn string_like_values_of_other_types() {
+        check(
+            Setup::default(),
+            UNTYPED,
+            &[
+                ("xs:anyURI('http://a/b')", "'http://a/c'", "F T T T F F"),
+                ("'http://a/c'", "xs:anyURI('http://a/b')", "F T F F T T"),
+                ("xs:anyURI('abc')", "/r/@s", "T F F T F T"),
+                ("/r/@s", "xs:anyURI('abd')", "F T T T F F"),
+                ("xs:token('abc')", "/r/@s", "T F F T F T"),
+                ("/r/@s", "xs:token('abd')", "F T T T F F"),
+                (
+                    "xs:normalizedString('abc')",
+                    "xs:anyURI('abc')",
+                    "T F F T F T",
+                ),
+                ("xs:NCName('b')", "'a'", "F T F F T T"),
+            ],
+        );
+        let resolver = Counting::default();
+        check(
+            Setup {
+                resolver: Some(&resolver),
+                default_collation: Some(CASELESS),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[
+                ("xs:anyURI('ABC')", "'abc'", "T F F T F T"),
+                ("xs:token('ABC')", "/r/@s", "T F F T F T"),
+                ("/r/@s", "xs:anyURI('ABD')", "F T T T F F"),
+            ],
+        );
+    }
+
+    /// Sequences go through the loops, pair by pair.
+    #[test]
+    fn sequences() {
+        check(
+            Setup::default(),
+            UNTYPED,
+            &[
+                ("(1, 2)", "/r/@n", "F T T T F F"),
+                ("(/r/@n, 7)", "6", "F T T T T T"),
+                ("(/r/@s, 'zzz')", "'abd'", "F T T T T T"),
+                ("(xs:anyURI('a'), xs:anyURI('b'))", "'b'", "T T T T F T"),
+                ("(/r/@n, /r/@s)", "5", "T FORG0001 FORG0001 T FORG0001 T"),
+                (
+                    "(/r/@s, /r/@n)",
+                    "5",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                ("(/r/@n, /r/@d)", "(/r/@s, /r/@n)", "T T T T F T"),
+                (
+                    "(/r/@du, /r/@ym)",
+                    "xs:dayTimeDuration('PT24H')",
+                    "T FORG0001 FORG0001 T FORG0001 T",
+                ),
             ],
         );
     }

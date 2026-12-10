@@ -86,7 +86,7 @@ use crate::xpath::error::XPathError;
 use crate::xpath::iterator::{BufferedNodeIterator, XmlItem, XmlItemRef, XmlNodeIterator};
 use crate::xpath::operators::{
     atomize_item, is_date_time_code, is_duration_code, is_gregorian_code, is_string_like,
-    is_temporal_type, magnitude_relationship_ctx, numeric_class, value_eq_collated, NumericClass,
+    is_temporal_type, numeric_class, promote_for_comparison, value_eq_collated, NumericClass,
 };
 
 /// Hasher used for the join tables. A `BuildHasherDefault` is a ZST, so a table
@@ -646,7 +646,7 @@ pub(super) fn confirm(
     collation: CollationRef<'_>,
     tz: TimezoneOffset,
 ) -> Result<bool, XPathError> {
-    let (l, r) = magnitude_relationship_ctx(context, left, right)?;
+    let (l, r) = promote_for_comparison(context, left, right)?;
     value_eq_collated(&l, &r, collation, tz)
 }
 
