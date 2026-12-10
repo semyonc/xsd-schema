@@ -7,12 +7,13 @@
 //!
 //! With `--session`, every expression is also evaluated twice through an
 //! `XPathSession` (one per source document, kept for the whole run). Each of
-//! those results is compared with the result of the evaluation in a context
-//! of its own, by value (the items serialized, an error by its code), and
-//! judged as that one is; a test whose result or outcome differs is listed
-//! and fails the run. Every evaluation of such a run reports one current
-//! dateTime, the instant the run started: the sessions are given it, and the
-//! evaluation in a context of its own its value.
+//! those results is compared with the result of one more evaluation in a
+//! context of its own over the same documents, by value (the items
+//! serialized, an error by its code), and judged as that one is; a test whose
+//! result or outcome differs is listed and fails the run. Every evaluation of
+//! such a run reports one current dateTime, the instant the run started: the
+//! sessions are given it, and the evaluations in a context of their own its
+//! value.
 
 #[path = "catalog.rs"]
 mod catalog;
@@ -284,10 +285,9 @@ fn execute_test(
         }
         bind_inputs(typed_eval, tc, sources, &nav_for, verbose)
     });
-    let value = session_run.is_some().then(|| result_value(&eval_result));
     let outcome = judge(tc, config, start, eval_result, verbose);
-    if let (Some(run), Some(value)) = (session_run, value) {
-        run.check(tc, config, sources, &compiled, &ctx, &outcome, &value);
+    if let Some(run) = session_run {
+        run.check(tc, config, sources, &compiled, &ctx);
     }
     outcome
 }
@@ -676,11 +676,16 @@ impl SessionRun {
             .map(|(doc, path)| RoXmlNavigator::with_base_uri(doc, path.as_str()))
     }
 
-    /// Evaluate the test case's expression twice in the session of its
-    /// document, compare each result with `alone_value`, the result of the
-    /// evaluation in a context of its own (see [`result_value`]), and judge it
-    /// as `alone`, that evaluation's outcome, was judged.
-    #[allow(clippy::too_many_arguments)]
+    /// Evaluate the test case's expression in a context of its own and twice
+    /// in the session of its document, all three over this run's documents,
+    /// and compare the result of each evaluation in the session with the one
+    /// in a context of its own (see [`result_value`]), and its outcome.
+    ///
+    /// The three evaluations see one parse of each document. `RoXmlNavigator`
+    /// orders two documents by their addresses (XPath 2.0 §2.4.1 leaves that
+    /// order to the implementation), so over two parses of the same documents
+    /// an expression that compares nodes of two documents can answer two
+    /// ways, whatever the engine does.
     fn check(
         &mut self,
         tc: &XqtsTestCase,
@@ -688,8 +693,6 @@ impl SessionRun {
         sources: &HashMap<String, PathBuf>,
         compiled: &XPathExpr,
         ctx: &XPathContext<'_>,
-        alone: &TestResult,
-        alone_value: &ResultValue,
     ) {
         let mut navs: HashMap<String, RoXmlNavigator<'static>> = HashMap::new();
         for source_id in tc
@@ -706,6 +709,16 @@ impl SessionRun {
             .as_ref()
             .and_then(|id| navs.get(id).cloned());
         let nav_for = |source_id: &str| navs.get(source_id).cloned();
+        let datetime = self.datetime.clone();
+        let alone_result =
+            compiled
+                .evaluator(ctx)
+                .run_with_node_and_setup(context_nav.clone(), |typed_eval| {
+                    typed_eval.context().current_datetime = Some(datetime);
+                    bind_inputs(typed_eval, tc, sources, &nav_for, false)
+                });
+        let alone_value = result_value(&alone_result);
+        let alone = judge(tc, config, Instant::now(), alone_result, false);
         let key = tc
             .context_item
             .clone()
@@ -730,7 +743,7 @@ impl SessionRun {
             );
             let value = result_value(&result);
             let outcome = judge(tc, config, Instant::now(), result, false);
-            if value == *alone_value && outcome.outcome == alone.outcome {
+            if value == alone_value && outcome.outcome == alone.outcome {
                 continue;
             }
             if outcome.outcome != alone.outcome {
