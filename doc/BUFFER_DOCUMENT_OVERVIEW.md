@@ -97,6 +97,18 @@ A node reference is a plain `u32` index into a flat array of fixed-size pages:
 - First child of `parent` is always `parent + 1` (when `HAS_CHILDREN`).
 - Subtree end is found by walking `next_sibling`/`parent` chains until a
   sibling exists or the document ends.
+- A node has no link to its previous sibling; the layout gives it. The array
+  is in document order: the builder allocates every node as it is reached, an
+  element's attributes directly after the element and before its content. So
+  the node just before a node is its previous sibling, one of that sibling's
+  attributes, or the last node inside that sibling, and its `parent` links
+  lead up to the sibling. `BufferDocNavigator::move_to_prev_sibling` takes
+  the node reached that way when its `next_sibling` is the current node, in
+  as many steps as the sibling's last descendant is deep. Where the layout
+  does not answer, it walks the sibling chain from the parent's first content
+  child, which costs the node's position among its siblings and is what every
+  call cost before 0.4.1. The `preceding-sibling::` axis is this move
+  repeated.
 
 Capacity (~4 billion nodes, ~64 GB) is well past any practical document.
 
@@ -254,6 +266,14 @@ let limited = BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOpt
 # let _ = (nav, limited);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+The push API keeps the layout in document order (*Addressing*): an
+element's attributes come before its content. `BufferDocumentBuilder::attribute`
+is accepted until the element's first content node, also after
+`end_of_attributes`, and from 0.4.1 it is refused once the element has a
+child element, text, a comment or a processing instruction
+(`BufferDocumentError::AttributeAfterContent`); before 0.4.1 such a call
+built a document that navigation misread.
 
 Schema binding assignment is performed by an external driver
 (`SchemaValidator` / `ValidationRuntime`), not by the builder itself —
