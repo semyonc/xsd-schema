@@ -604,7 +604,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The report of the order module lists the documents it embeds, what the tables
-leave to the dynamic validator, and the pattern facets that got a table:
+leave to the dynamic validator, and the distinct pattern steps with a table
+and without one (the patterns of one restriction step are one step, counted
+once however many types share it):
 
 <!-- shown; the fixture's tests/guide.rs checks it -->
 ```text
@@ -619,7 +621,7 @@ schema documents (5):
 
 not covered (0): a document that needs one of these is left to the dynamic validator
 
-pattern facets: 2 with a table, 0 without:
+pattern steps: 2 with a table, 0 without:
 ```
 
 Here the tables cover everything the order schema uses. For a schema that

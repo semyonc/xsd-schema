@@ -116,6 +116,12 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   `position` to a function of its own is still called. A host whose evaluator
   counts, intercepts or answers those two calls itself sees fewer of them, and
   in those predicates gets their F&O values.
+- The generator's report (`codegen::Configuration::emit_report`,
+  `$OUT_DIR/<module>.report`) says "pattern steps: 2 with a table, 0
+  without:" where it said "pattern facets", the words `PlanReport` uses for
+  the same figures: they count distinct pattern steps (the patterns of one
+  restriction step, taken together, counted once however many types share
+  it), not `xs:pattern` facets. The figures are unchanged.
 
 ### Fixed
 
