@@ -8886,6 +8886,7 @@ mod a_general_comparison_with_a_list_operand {
       <xs:simpleType name="intOrDate"><xs:union memberTypes="xs:integer xs:date"/></xs:simpleType>
       <xs:simpleType name="mixed"><xs:list itemType="intOrDate"/></xs:simpleType>
       <xs:simpleType name="intsOrDate"><xs:union memberTypes="ints xs:date"/></xs:simpleType>
+      <xs:simpleType name="strs"><xs:list itemType="xs:string"/></xs:simpleType>
       <xs:element name="t">
         <xs:complexType>
           <xs:sequence>
@@ -8907,12 +8908,21 @@ mod a_general_comparison_with_a_list_operand {
           <xs:attribute name="far" type="ints"/>
           <xs:attribute name="m" type="mixed"/>
           <xs:attribute name="md" type="mixed"/>
+          <xs:attribute name="mid" type="ints"/>
+          <xs:attribute name="mlong" type="mixed"/>
+          <xs:attribute name="s3" type="strs"/>
+          <xs:attribute name="s70" type="strs"/>
+          <xs:attribute name="s70c" type="strs"/>
+          <xs:attribute name="x10" type="strs"/>
         </xs:complexType>
       </xs:element>
     </xs:schema>"#;
 
     /// `lo` and `far` hold 80 members each, so that a comparison of the two
     /// is a product of 6,400 pairs (the loops consider their index after 64).
+    /// `mid` holds 30, `mlong` a date and then 79 integers, none of them in
+    /// `mid`. `s3` is `a b c`, `s70` 70 strings none of which is one of
+    /// those, `s70c` the same with its last `c`, and `x10` ten times `x`.
     fn typed() -> String {
         let run = |from: u32| {
             (from..from + 80)
@@ -8920,16 +8930,27 @@ mod a_general_comparison_with_a_list_operand {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        let strings = |last: &str| {
+            let mut members: Vec<String> = (1..70).map(|i| format!("s{i}")).collect();
+            members.push(last.to_string());
+            members.join(" ")
+        };
         format!(
             concat!(
                 r#"<t xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
                 r#"li="1 2 3" one="4" none="" lo="{}" far="{}" "#,
-                r#"m="1 2020-01-01" md="2020-01-01 1">"#,
+                r#"m="1 2020-01-01" md="2020-01-01 1" "#,
+                r#"mid="{}" mlong="2020-01-01 {}" "#,
+                r#"s3="a b c" s70="{}" s70c="{}" x10="x x x x x x x x x x">"#,
                 "<l>1 2 3</l><le/><l1>2</l1><u>1 2</u><ud>2020-01-01</ud><i>2</i>",
                 r#"<nil xsi:nil="true"/><eo><x/></eo></t>"#
             ),
             run(1),
-            run(101)
+            run(101),
+            run(101).split(' ').take(30).collect::<Vec<_>>().join(" "),
+            run(1).split(' ').take(79).collect::<Vec<_>>().join(" "),
+            strings("s70"),
+            strings("c"),
         )
     }
 
@@ -9019,6 +9040,14 @@ mod a_general_comparison_with_a_list_operand {
                 ("/t/@li", "/t/@none", "F F F F F F"),
                 ("/t/u", "/t/@li", "T T T T T T"),
                 ("/t/@m", "/t/@li", "T T T T XPTY0004 T"),
+                // 2,400 pairs, the first 30 of a date and an integer: under
+                // `=` their error is raised, though the pairs past the first
+                // 64 are all defined.
+                (
+                    "/t/@mlong",
+                    "/t/@mid",
+                    "XPTY0004 T XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
             ],
         );
     }
@@ -9153,6 +9182,113 @@ mod a_general_comparison_with_a_list_operand {
                 assert_eq!(read, [left, right], "{expr}");
             }
         }
+    }
+
+    /// A product of two lists of strings that its first 64 pairs do not
+    /// decide goes to the index or, when the collation gives no sort key, on
+    /// to the pairs after those 64: no pair is compared twice.
+    #[test]
+    fn two_lists_compare_no_pair_twice() {
+        for (expr, uri, result, calls) in [
+            // 210 pairs: every one without a sort key, the first 64 with one.
+            ("/t/@s3 = /t/@s70", COUNTED, "F", 210),
+            ("/t/@s3 = /t/@s70", COUNTED_KEYED, "F", 64),
+            // The pair that holds is the last one; the index compares the one
+            // pair its keys find.
+            ("/t/@s3 = /t/@s70c", COUNTED, "T", 210),
+            ("/t/@s3 = /t/@s70c", COUNTED_KEYED, "T", 65),
+            // 100 pairs, all equal.
+            ("/t/@x10 != /t/@x10", COUNTED, "F", 100),
+            ("/t/@x10 != /t/@x10", COUNTED_KEYED, "F", 64),
+            ("/t/@x10 = /t/@x10", COUNTED, "T", 1),
+        ] {
+            let (got, compared) = compares(expr, uri);
+            assert_eq!(
+                (got.as_str(), compared),
+                (result, calls),
+                "{expr} under {uri}"
+            );
+        }
+    }
+
+    const COUNTED: &str = "http://example.com/collation/counted";
+    const COUNTED_KEYED: &str = "http://example.com/collation/counted-keyed";
+
+    /// Code points, counting each comparison it is asked for; with a sort key
+    /// (the bytes) when `keyed`.
+    #[derive(Debug)]
+    struct Counted {
+        keyed: bool,
+        calls: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl crate::xpath::Collation for Counted {
+        fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
+            self.calls.set(self.calls.get() + 1);
+            a.cmp(b)
+        }
+        fn equals(&self, a: &str, b: &str) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            a == b
+        }
+        fn sort_key(&self, s: &str) -> Option<Vec<u8>> {
+            self.keyed.then(|| s.as_bytes().to_vec())
+        }
+    }
+
+    /// The two counted collations, sharing one count.
+    #[derive(Debug)]
+    struct Counting(Rc<std::cell::Cell<usize>>);
+
+    impl crate::xpath::CollationResolver for Counting {
+        fn resolve(&self, uri: &str) -> Option<Rc<dyn crate::xpath::Collation>> {
+            let keyed = match uri {
+                COUNTED => false,
+                COUNTED_KEYED => true,
+                _ => return None,
+            };
+            Some(Rc::new(Counted {
+                keyed,
+                calls: Rc::clone(&self.0),
+            }))
+        }
+    }
+
+    /// The result of `expr` from the document node of the typed document, as
+    /// [`reads`] gives it, under the default collation `uri`, and how many
+    /// comparisons the collation was asked for.
+    fn compares(expr: &str, uri: &str) -> (String, usize) {
+        let mut schema_set = crate::schema::SchemaSet::xsd11();
+        crate::pipeline::load_and_process_schema(SCHEMA.as_bytes(), "t.xsd", &mut schema_set, None)
+            .expect("the fixture schema loads");
+        let arena = bumpalo::Bump::new();
+        let text = typed();
+        let doc = build_typed_document(
+            text.as_bytes(),
+            &arena,
+            &schema_set,
+            BufferDocumentOptions::default(),
+        )
+        .unwrap();
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let resolver = Counting(Rc::clone(&calls));
+        let ctx = XPathContext::new(&schema_set.name_table)
+            .with_schema_set(&schema_set)
+            .with_collation_resolver(&resolver)
+            .with_default_collation(uri);
+        let result = match XPathExpr::compile(expr, &ctx)
+            .unwrap_or_else(|e| panic!("{expr} does not compile: {e}"))
+            .evaluator(&ctx)
+            .run_with_node(doc.create_navigator())
+        {
+            Ok(value) => match value.as_bool() {
+                Some(true) => "T".to_string(),
+                Some(false) => "F".to_string(),
+                None => "?".to_string(),
+            },
+            Err(e) => e.error_code().unwrap_or("-").to_string(),
+        };
+        (result, calls.get())
     }
 
     /// The result of `expr` from the document node of the typed document (`T`,

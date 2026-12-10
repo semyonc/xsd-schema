@@ -153,6 +153,37 @@ where
     }
 }
 
+/// [`try_indexed_eq`] for operands already atomized: the members of two
+/// lists, which the pairwise loop would walk in this order.
+pub(super) fn try_indexed_eq_atoms(
+    context: &XPathContext,
+    left: &[XmlValue],
+    right: &[XmlValue],
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Option<Result<bool, XPathError>> {
+    match general_eq_indexed(context, left, right, collation, tz) {
+        FastOutcome::Decided(result) => Some(Ok(result)),
+        FastOutcome::Raise(err) => Some(Err(err)),
+        FastOutcome::Fallback => None,
+    }
+}
+
+/// [`try_indexed_ne`] for operands already atomized, as
+/// [`try_indexed_eq_atoms`].
+pub(super) fn try_indexed_ne_atoms(
+    left: &[XmlValue],
+    right: &[XmlValue],
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Option<Result<bool, XPathError>> {
+    match general_ne_indexed(left, right, collation, tz) {
+        FastOutcome::Decided(result) => Some(Ok(result)),
+        FastOutcome::Raise(err) => Some(Err(err)),
+        FastOutcome::Fallback => None,
+    }
+}
+
 /// Atomize both operands.
 ///
 /// `None` means atomization raised — and an atomization error must be

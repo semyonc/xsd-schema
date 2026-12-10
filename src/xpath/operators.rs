@@ -30,9 +30,7 @@ use crate::xpath::context::XPathContext;
 use crate::xpath::error::{XPathError, XPathWarning};
 use crate::xpath::functions::XPathValue;
 use crate::xpath::general_compare;
-use crate::xpath::iterator::{
-    BufferedNodeIterator, VecNodeIterator, XmlItem, XmlItemRef, XmlNodeIterator,
-};
+use crate::xpath::iterator::{BufferedNodeIterator, XmlItemRef, XmlNodeIterator};
 use crate::xpath::type_info::type_code_to_name;
 use crate::xpath::DomNavigator;
 
@@ -3120,25 +3118,27 @@ fn general_compare_list<N: DomNavigator>(
         return compare_pairs(kind, context, &left, right, usize::MAX, collation, tz);
     }
     // Two lists. A long product of `=` or `!=` that the first pairs do not
-    // decide goes to the loops, which start again and may answer it with
-    // their index.
+    // decide goes to the index the loops would consult, and then on from the
+    // first pair not compared, as the loops would go on from the start: no
+    // pair is compared twice.
     let right = atoms(right_value);
-    let budget = match kind {
-        BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe => INDEX_AFTER_PAIRS,
-        _ => usize::MAX,
-    };
-    if let Some(result) = compare_pairs(kind, context, &left, &right, budget, collation, tz)? {
+    if !matches!(kind, BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe) {
+        return compare_pairs(kind, context, &left, &right, usize::MAX, collation, tz);
+    }
+    let mut pairs = Pairs::new(kind);
+    if let Some(result) = pairs.compare(context, &left, &right, INDEX_AFTER_PAIRS, collation, tz)? {
         return Ok(Some(result));
     }
-    let left = VecNodeIterator::<N>::new(left.into_iter().map(XmlItem::Atomic).collect());
-    let right = VecNodeIterator::<N>::new(right.into_iter().map(XmlItem::Atomic).collect());
-    let (l, r) = (&left, &right);
-    match kind {
-        BinaryOpKind::GeneralEq => general_eq_iter_collated(context, l, r, collation, tz),
-        // The only other operator with a budget.
-        _ => general_ne_iter_collated(context, l, r, collation, tz),
+    let indexed = match kind {
+        BinaryOpKind::GeneralEq => {
+            general_compare::try_indexed_eq_atoms(context, &left, &right, collation, tz)
+        }
+        _ => general_compare::try_indexed_ne_atoms(&left, &right, collation, tz),
+    };
+    if let Some(result) = indexed {
+        return result.map(Some);
     }
-    .map(Some)
+    pairs.compare(context, &left, &right, usize::MAX, collation, tz)
 }
 
 /// The atomic values `value` stands for: the members of a packed list, or
@@ -3168,29 +3168,65 @@ fn compare_pairs(
     collation: CollationRef<'_>,
     tz: TimezoneOffset,
 ) -> Result<Option<bool>, XPathError> {
-    let holds_back = matches!(kind, BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe);
-    let mut deferred: Option<XPathError> = None;
-    let mut remaining = budget;
-    for left_value in left {
-        for right_value in right {
-            if remaining == 0 {
-                return Ok(None);
-            }
-            remaining -= 1;
-            let (l, r) = promote_for_comparison(context, left_value, right_value)?;
-            match pair_holds(kind, &l, &r, collation, tz) {
-                Ok(true) => return Ok(Some(true)),
-                Ok(false) => {}
-                Err(err) if holds_back && is_operator_not_defined(&err) => {
-                    deferred.get_or_insert(err);
-                }
-                Err(err) => return Err(err),
-            }
+    Pairs::new(kind).compare(context, left, right, budget, collation, tz)
+}
+
+/// The walk of [`compare_pairs`] that can stop at a budget and go on later
+/// from the first pair it has not compared, with the error it holds back.
+struct Pairs {
+    kind: BinaryOpKind,
+    /// How many pairs have been compared, row by row.
+    compared: usize,
+    deferred: Option<XPathError>,
+}
+
+impl Pairs {
+    fn new(kind: BinaryOpKind) -> Self {
+        Self {
+            kind,
+            compared: 0,
+            deferred: None,
         }
     }
-    match deferred {
-        Some(err) => Err(err),
-        None => Ok(Some(false)),
+
+    /// Compare at most `budget` more pairs, as [`compare_pairs`] answers.
+    fn compare(
+        &mut self,
+        context: &XPathContext,
+        left: &[XmlValue],
+        right: &[XmlValue],
+        budget: usize,
+        collation: CollationRef<'_>,
+        tz: TimezoneOffset,
+    ) -> Result<Option<bool>, XPathError> {
+        let holds_back = matches!(self.kind, BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe);
+        if !right.is_empty() {
+            let mut remaining = budget;
+            let (row, column) = (self.compared / right.len(), self.compared % right.len());
+            for (index, left_value) in left.iter().enumerate().skip(row) {
+                let from = if index == row { column } else { 0 };
+                for right_value in &right[from..] {
+                    if remaining == 0 {
+                        return Ok(None);
+                    }
+                    remaining -= 1;
+                    self.compared += 1;
+                    let (l, r) = promote_for_comparison(context, left_value, right_value)?;
+                    match pair_holds(self.kind, &l, &r, collation, tz) {
+                        Ok(true) => return Ok(Some(true)),
+                        Ok(false) => {}
+                        Err(err) if holds_back && is_operator_not_defined(&err) => {
+                            self.deferred.get_or_insert(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        match self.deferred.take() {
+            Some(err) => Err(err),
+            None => Ok(Some(false)),
+        }
     }
 }
 
