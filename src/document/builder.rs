@@ -526,7 +526,8 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// ([`names`](Self::names)) instead of strings.
     ///
     /// For a host that keeps that table for its own names and so has the ids
-    /// at hand: from a navigator over a document of the same table
+    /// at hand: from a navigator over a document of the same table, asked with
+    /// that table
     /// ([`DomNavigator::name_ids`](crate::navigator::DomNavigator::name_ids)),
     /// or interned once for many elements ([`QNameIds::intern`]).
     /// `start_element` looks each of its strings up in the table; this checks
@@ -567,8 +568,8 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// let mut builder =
     ///     BufferDocumentBuilder::new(&copy_arena, &names, None, BufferDocumentOptions::default())?;
     /// let declaration = (names.add("p"), names.add("urn:p"));
-    /// builder.start_element_interned(element.name_ids().unwrap(), &[declaration])?;
-    /// builder.attribute_interned(attribute.name_ids().unwrap(), &attribute.value())?;
+    /// builder.start_element_interned(element.name_ids(&names).unwrap(), &[declaration])?;
+    /// builder.attribute_interned(attribute.name_ids(&names).unwrap(), &attribute.value())?;
     /// builder.end_of_attributes();
     /// builder.end_element()?;
     /// let copy = builder.finalize()?;
@@ -577,13 +578,15 @@ impl<'a> BufferDocumentBuilder<'a> {
     ///     serialize::to_string(&source.create_navigator(), &Default::default())?,
     /// );
     ///
-    /// // A builder over another table refuses them.
+    /// // The source gives no ids of another table; a builder over another
+    /// // table refuses the source's.
     /// let other = NameTable::new();
+    /// assert!(element.name_ids(&other).is_none());
     /// let other_arena = bumpalo::Bump::new();
     /// let mut builder =
     ///     BufferDocumentBuilder::new(&other_arena, &other, None, BufferDocumentOptions::default())?;
     /// assert!(matches!(
-    ///     builder.start_element_interned(element.name_ids().unwrap(), &[]),
+    ///     builder.start_element_interned(element.name_ids(&names).unwrap(), &[]),
     ///     Err(BufferDocumentError::ForeignNameIds)
     /// ));
     /// # Ok::<(), Box<dyn std::error::Error>>(())

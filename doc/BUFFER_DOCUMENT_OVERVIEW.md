@@ -288,12 +288,15 @@ the document module stays free of validation logic.
 A document keeps every element and attribute name as ids of the name table
 it was built over: `BufferDocument::names`, the schema set's table for a
 document built with one, the `names` given to the builder otherwise.
-`BufferDocNavigator` gives a node's name as those ids through
-`DomNavigator::name_ids` (a `namespace::QNameIds`), for elements, attributes
-and namespace nodes, whose name is their prefix. A host that compiles its
-expressions over the same table has the name tests of their path steps
-compare the ids instead of the strings; over another table they compare the
-strings, with the same result.
+`DomNavigator::name_ids` takes a table and gives a node's name as ids of it
+(a `namespace::QNameIds`) when the navigator keeps its names in that very
+table, compared by address, and `None` otherwise: a caller gets no ids of a
+table it does not hold. `BufferDocNavigator` answers for elements, attributes
+and namespace nodes, whose name is their prefix, when it is asked with its
+document's table; asked with another table it answers `None` before it reads
+anything of the node. A host that compiles its expressions over the same
+table has the name tests of their path steps compare the ids instead of the
+strings; over another table they compare the strings, with the same result.
 
 The builder takes names as ids too. `BufferDocumentBuilder::names` is the
 table it interns into (the schema set's when it was given one, not the

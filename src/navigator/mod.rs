@@ -22,7 +22,7 @@ pub use self::roxmltree::RoXmlNavigator;
 use std::borrow::Cow;
 
 use crate::ids::{SimpleTypeKey, TypeKey};
-use crate::namespace::QNameIds;
+use crate::namespace::{NameTable, QNameIds};
 use crate::types::value::XmlValue;
 
 /// Error type for navigator operations
@@ -241,31 +241,32 @@ pub trait DomNavigator: Clone {
     /// Get the prefix of the current node
     fn prefix(&self) -> &str;
 
-    /// The name of the current node as ids of a name table, when this
-    /// navigator can give them; `None` otherwise.
+    /// The name of the current node as ids of `names`, when this navigator
+    /// keeps its names as ids of that very table (the same object, compared
+    /// by address); `None` otherwise, which means only: read the strings.
     ///
     /// When it answers, the ids are those of exactly the strings
     /// [`local_name`](Self::local_name), [`namespace_uri`](Self::namespace_uri)
-    /// and [`prefix`](Self::prefix) return, in the table of
-    /// [`QNameIds::names`](crate::namespace::QNameIds::names). A navigator may
-    /// answer for some nodes and not for others: `None` means only "read the
-    /// strings".
+    /// and [`prefix`](Self::prefix) return, and
+    /// [`QNameIds::names`](crate::namespace::QNameIds::names) is `names`. A
+    /// navigator may answer for some nodes and not for others. A caller gets
+    /// no ids of a table it does not hold: over another table a navigator
+    /// answers `None`, and it can do so before it reads anything of the node.
     ///
-    /// Within one [`NameTable`](crate::namespace::NameTable) two ids are equal
-    /// exactly when their strings are, so a host that keeps one table for its
-    /// documents and for the names it looks for compares names as integers.
-    /// The XPath engine does so for the name test of a path step
-    /// (`child::item`, `@p:id`, `namespace::p`) when the node's table is the
-    /// very table of the expression's static context, compared by address; with
-    /// another table, or no answer, it compares the strings, with the same
-    /// result.
+    /// Within one [`NameTable`] two ids are equal exactly when their strings
+    /// are, so a host that keeps one table for its documents and for the names
+    /// it looks for compares names as integers. The XPath engine does so for
+    /// the name test of a path step (`child::item`, `@p:id`, `namespace::p`):
+    /// it asks with the table of the expression's static context, and when it
+    /// gets no ids it compares the strings, with the same result.
     ///
     /// The default returns `None`, so an existing navigator needs no change and
     /// is read as before. `document::BufferDocNavigator` answers for elements,
-    /// attributes and namespace nodes, with the table its document was built
-    /// over (`BufferDocument::names`); a namespace node's name is its prefix,
-    /// in no namespace and with no prefix, as the data model names it.
-    fn name_ids(&self) -> Option<QNameIds<'_>> {
+    /// attributes and namespace nodes when `names` is the table its document
+    /// was built over (`BufferDocument::names`); a namespace node's name is its
+    /// prefix, in no namespace and with no prefix, as the data model names it.
+    fn name_ids(&self, names: &NameTable) -> Option<QNameIds<'_>> {
+        let _ = names;
         None
     }
 

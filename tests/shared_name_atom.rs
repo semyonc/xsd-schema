@@ -48,7 +48,7 @@ fn nodes(doc: &BufferDocument<'_>) -> Vec<String> {
             TypedValue::Absent => "absent".to_string(),
         }
     }
-    fn visit<N: DomNavigator>(parent: &N, out: &mut Vec<String>) {
+    fn visit<N: DomNavigator>(parent: &N, names: &NameTable, out: &mut Vec<String>) {
         let mut child = parent.clone();
         if !child.move_to_first_child() {
             return;
@@ -63,11 +63,11 @@ fn nodes(doc: &BufferDocument<'_>) -> Vec<String> {
                     child.prefix(),
                     typed(&child),
                 ));
-                let ids = child.name_ids().expect("an element's ids");
+                let ids = child.name_ids(names).expect("an element's ids");
                 let mut attribute = child.clone();
                 if attribute.move_to_first_attribute() {
                     loop {
-                        let own = attribute.name_ids().expect("an attribute's ids");
+                        let own = attribute.name_ids(names).expect("an attribute's ids");
                         let same = (own.local_name, own.namespace_uri, own.prefix)
                             == (ids.local_name, ids.namespace_uri, ids.prefix);
                         out.push(format!(
@@ -85,7 +85,7 @@ fn nodes(doc: &BufferDocument<'_>) -> Vec<String> {
                         }
                     }
                 }
-                visit(&child, out);
+                visit(&child, names, out);
             }
             if !child.move_to_next_sibling() {
                 break;
@@ -93,7 +93,7 @@ fn nodes(doc: &BufferDocument<'_>) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    visit(&doc.create_navigator(), &mut out);
+    visit(&doc.create_navigator(), doc.names(), &mut out);
     out
 }
 

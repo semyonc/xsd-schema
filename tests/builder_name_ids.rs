@@ -265,13 +265,13 @@ fn copy(nav: &BufferDocNavigator<'_>, b: &mut BufferDocumentBuilder<'_>) {
                 }
             }
             decls.reverse();
-            b.start_element_interned(nav.name_ids().expect("an element's ids"), &decls)
+            b.start_element_interned(nav.name_ids(names).expect("an element's ids"), &decls)
                 .expect("start");
             let mut attr = nav.clone();
             if attr.move_to_first_attribute() {
                 loop {
                     b.attribute_interned(
-                        attr.name_ids().expect("an attribute's ids"),
+                        attr.name_ids(names).expect("an attribute's ids"),
                         &attr.value(),
                     )
                     .expect("attribute");

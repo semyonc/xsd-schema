@@ -97,23 +97,30 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   its code), when every expression is also evaluated twice through a session
   at the same instant: 7,955 tests in 23 sessions, 7,368 values and 587
   errors.
-- `DomNavigator::name_ids`, a provided method that gives the current node's
-  name as ids of a name table (`namespace::QNameIds`: the table, the local
-  name, the namespace URI and the prefix; `QNameIds::intern` makes one from
-  strings), or `None`, the default, which leaves a navigator as it was.
-  `BufferDocNavigator` answers for elements, attributes and namespace nodes,
-  with the table its document was built over. When a node's table is the very
-  table of the expression's static context, compared by address, the name
-  test of a path step compares the ids instead of the strings, with the same
-  result; over another table, or through a navigator that does not answer,
-  it compares the strings. This is for a host that keeps one name table for
-  its documents and its expressions, and the gain is on a step that tests
-  many nodes only: in a release build with `xsd11`, `count(order/item)` from
-  the root of a document of 10,000 `order` and 29,975 `item` elements
-  executes 25.4 million instructions instead of 29.6 million, and
-  `count(order/item/@sku)` 54.1 million instead of 62.7 million (medians of
-  five runs); a step from one node to its few children or attributes
-  (`@sku`, `self::item`, `count(../item)`) gains 3 % or less.
+- `DomNavigator::name_ids(&self, names: &NameTable)`, a provided method that
+  gives the current node's name as ids of `names` (`namespace::QNameIds`: the
+  table, the local name, the namespace URI and the prefix;
+  `QNameIds::intern` makes one from strings) when the navigator keeps its
+  names as ids of that very table, compared by address, and `None` otherwise,
+  which means only: read the strings. The default answers `None`, which
+  leaves a navigator as it was. `BufferDocNavigator` answers for elements,
+  attributes and namespace nodes when it is asked with the table its document
+  was built over; asked with another table it answers `None` before it reads
+  anything of the node. The name test of a path step asks with the table of
+  the expression's static context and compares the ids it gets instead of
+  the strings, with the same result; with no ids it compares the strings. In
+  a release build with `xsd11`, against the same build with the step
+  comparing strings (medians of five runs), a host that keeps one name table
+  for its documents and its expressions gains on a step that tests many
+  nodes, `count(order/item)` from the root of a document of 10,000 `order`
+  and 29,975 `item` elements executing 25.4 million instructions instead of
+  29.0 million and `count(order/item/@sku)` 53.9 million instead of 61.2
+  million, and up to 4.6 % on a step from one node to its few children or
+  attributes (`@sku`, `self::item`, `count(../item)`), while a host whose
+  documents are over another table than its expressions pays 1.0 % to 2.4 %
+  on a step from one node (30 to 80 instructions: `@sku` 2,940 instead of
+  2,890) and up to 2.4 % on a step over many nodes (`count(order/item)` 29.6
+  million instead of 29.0 million).
 - `BufferDocumentBuilder::start_element_interned` and `attribute_interned`,
   which open an element and add an attribute whose name is given as ids of
   the builder's name table (a `namespace::QNameIds`, and the declarations as
@@ -124,7 +131,8 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   ids the table does not hold, are refused with the new
   `BufferDocumentError::ForeignNameIds`, the builder left as it was. For a
   host that keeps that table for its own names, for instance copying from a
-  navigator over a document of the same table (`DomNavigator::name_ids`):
+  navigator over a document of the same table (`DomNavigator::name_ids`,
+  asked with that table):
   in a release build with `xsd11`, replaying the 50,977 elements and 132,925
   attributes of a document into a builder executes 2,233 instructions per
   element through the id entries and 3,823 through the text entries (medians
@@ -535,12 +543,12 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   copied element: it reads the attributes' names once, for the namespace
   fixup, then adds each attribute as it reads it again, its value borrowed;
   and when the source gives its names as ids of the builder's own name table
-  (`DomNavigator::name_ids`, see *Added*), it passes those ids instead of
-  looking each name up again. The copy is the same. Per element of a
-  document of 50,977 elements and 132,925 attributes, the copy alone (medians
-  of five runs): from a document over the builder's table, 5,375
-  instructions and 3.88 allocations instead of 8,992 and 9.09; from one over
-  another table, 7,247 instructions instead of 8,949, with the same
+  (`DomNavigator::name_ids`, asked with that table, see *Added*), it passes
+  those ids instead of looking each name up again. The copy is the same. Per
+  element of a document of 50,977 elements and 132,925 attributes, the copy
+  alone (medians of five runs): from a document over the builder's table,
+  5,346 instructions and 3.88 allocations instead of 8,992 and 9.09; from one
+  over another table, 7,103 instructions instead of 8,949, with the same
   allocations.
 - XPath: a compiled expression keeps more of what every evaluation worked
   out again, and an axis step no longer copies the nodes it is given. A

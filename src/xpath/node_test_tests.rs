@@ -2921,19 +2921,22 @@ fn the_axis_iterators_are_neither_send_nor_sync() {
 }
 
 /// The buffer navigator gives the name of an element, an attribute and a
-/// namespace node as ids of the table its document was built over: the ids of
-/// the strings it gives. Other nodes have no name a name test selects.
+/// namespace node as ids of the table its document was built over, when it is
+/// asked with that table: the ids of the strings it gives. Asked with another
+/// table it gives none. Other nodes have no name a name test selects.
 #[test]
 fn the_buffer_navigator_gives_the_name_ids_of_elements_attributes_and_namespace_nodes() {
     use crate::namespace::well_known;
+    let another = NameTable::new();
     let check = |label: &str, buffer: &crate::document::BufferDocument<'_>, table: &NameTable| {
         let mut named = 0;
         for nav in every_node(&crate::document::BufferDocNavigator::new(
             buffer,
             buffer.root(),
         )) {
-            let ids = nav.name_ids();
             let at = format!("{label}: {:?} {}", nav.node_type(), nav.name());
+            assert!(nav.name_ids(&another).is_none(), "{at}: another table");
+            let ids = nav.name_ids(table);
             match nav.node_type() {
                 DomNodeType::Element | DomNodeType::Attribute | DomNodeType::Namespace => {
                     let ids = ids.unwrap_or_else(|| panic!("{at}: no ids"));
@@ -2981,7 +2984,7 @@ fn the_buffer_navigator_gives_the_name_ids_of_elements_attributes_and_namespace_
     let doc = roxmltree::Document::parse(NAME_TEST_DOC).expect("parse xml");
     assert!(every_node(&RoXmlNavigator::new(&doc))
         .iter()
-        .all(|nav| nav.name_ids().is_none()));
+        .all(|nav| nav.name_ids(&names).is_none()));
 
     let item = crate::namespace::QNameIds::intern(&names, "item", "urn:d", "");
     let shown = format!("{item:?}");
@@ -2991,15 +2994,27 @@ fn the_buffer_navigator_gives_the_name_ids_of_elements_attributes_and_namespace_
     );
 }
 
-/// A navigator that counts how often a node's name is read as strings and as
-/// ids. With `other`, it gives its ids as ids of that table, and wrong: one
-/// more than the ids of its strings.
+/// How a [`NameReads`] answers when it is asked for a node's name ids.
+#[derive(Clone, Copy)]
+enum Answer<'c> {
+    /// Never, as a navigator that keeps no ids.
+    Never,
+    /// As the navigator it wraps answers, for the table it is asked about.
+    Asked,
+    /// With the ids of this table, whatever table it is asked about: a
+    /// navigator that ignores the argument.
+    Own(&'c NameTable),
+}
+
+/// A navigator that counts how often a node's name is read as strings, how
+/// often it is asked for ids and how often it gives them.
 #[derive(Clone)]
 struct NameReads<'c, N> {
     nav: N,
-    other: Option<&'c NameTable>,
+    answer: Answer<'c>,
     strings: &'c std::cell::Cell<usize>,
-    ids: &'c std::cell::Cell<usize>,
+    asked: &'c std::cell::Cell<usize>,
+    answered: &'c std::cell::Cell<usize>,
 }
 
 impl<N: DomNavigator> DomNavigator for NameReads<'_, N> {
@@ -3059,18 +3074,17 @@ impl<N: DomNavigator> DomNavigator for NameReads<'_, N> {
     fn prefix(&self) -> &str {
         self.nav.prefix()
     }
-    fn name_ids(&self) -> Option<crate::namespace::QNameIds<'_>> {
-        self.ids.set(self.ids.get() + 1);
-        let ids = self.nav.name_ids()?;
-        Some(match self.other {
-            None => ids,
-            Some(other) => crate::namespace::QNameIds {
-                names: other,
-                local_name: crate::ids::NameId(ids.local_name.0 + 1),
-                namespace_uri: crate::ids::NameId(ids.namespace_uri.0 + 1),
-                prefix: ids.prefix,
-            },
-        })
+    fn name_ids(&self, names: &NameTable) -> Option<crate::namespace::QNameIds<'_>> {
+        self.asked.set(self.asked.get() + 1);
+        let ids = match self.answer {
+            Answer::Never => None,
+            Answer::Asked => self.nav.name_ids(names),
+            Answer::Own(own) => self.nav.name_ids(own),
+        };
+        if ids.is_some() {
+            self.answered.set(self.answered.get() + 1);
+        }
+        ids
     }
     fn value(&self) -> String {
         self.nav.value()
@@ -3086,21 +3100,49 @@ impl<N: DomNavigator> DomNavigator for NameReads<'_, N> {
     }
 }
 
-/// A step compares ids when the node's table is the very table of the
-/// expression: no string of a node's name is read. Ids that come with
-/// another table, even ids that would name other names there, are never
-/// compared: the step reads the strings, and asks for ids only once.
+/// A step compares ids when the node's navigator gives them for the table of
+/// the expression: no string of a node's name is read. Over a document of
+/// another table the navigator gives none, and its refusal reads nothing of
+/// the name: the step asks once and then reads the very strings a step over a
+/// navigator that keeps no ids reads. A navigator that ignores the table it
+/// is asked about, and answers with the ids of its own (which name other
+/// strings in the expression's table), is read by the strings too.
 #[test]
 fn a_step_compares_ids_of_its_own_table_and_strings_otherwise() {
     let names = NameTable::new();
     let ctx = name_steps_context(&names);
     let arena = bumpalo::Bump::new();
-    let buffer = buffer_over(&arena, &names, NAME_TEST_DOC);
+    let own = buffer_over(&arena, &names, NAME_TEST_DOC);
+    // Another table, whose ids of the document's names are not the ids of
+    // the same strings in `names`.
     let other = NameTable::new();
+    for unused in ["u0", "u1", "u2", "u3", "u4", "u5", "u6"] {
+        other.add(unused);
+    }
+    let foreign = buffer_over(&arena, &other, NAME_TEST_DOC);
+    let (item, foreign_item) = (names.add("item"), other.add("item"));
+    assert_ne!(item, foreign_item);
+    assert_ne!(names.try_resolve_ref(foreign_item), Some("item"));
+
     let strings = std::cell::Cell::new(0);
-    let ids = std::cell::Cell::new(0);
-    // Each step asks once: the descendant step, and the attribute or
-    // namespace step from the one `r` it selects.
+    let asked = std::cell::Cell::new(0);
+    let answered = std::cell::Cell::new(0);
+    let reads = |buffer: &crate::document::BufferDocument<'_>, answer: Answer<'_>, step: &str| {
+        strings.set(0);
+        asked.set(0);
+        answered.set(0);
+        let nav = NameReads {
+            nav: crate::document::BufferDocNavigator::new(buffer, buffer.root()),
+            answer,
+            strings: &strings,
+            asked: &asked,
+            answered: &answered,
+        };
+        let selected = selected_by(&ctx, nav, step);
+        (selected, strings.get(), asked.get(), answered.get())
+    };
+    // Each step asks once over another table: the descendant step, and the
+    // attribute or namespace step from the one `r` it selects.
     for (step, count, steps) in [
         ("count(/descendant::d:item)", "1", 1),
         ("count(/descendant::*:item)", "3", 1),
@@ -3108,46 +3150,42 @@ fn a_step_compares_ids_of_its_own_table_and_strings_otherwise() {
         ("count(/descendant::d:r/attribute::p:a)", "1", 2),
         ("count(/descendant::d:r/namespace::q)", "1", 2),
     ] {
-        for (label, table) in [("own table", None), ("other table", Some(&other))] {
-            strings.set(0);
-            ids.set(0);
-            let nav = NameReads {
-                nav: crate::document::BufferDocNavigator::new(&buffer, buffer.root()),
-                other: table,
-                strings: &strings,
-                ids: &ids,
-            };
-            assert_eq!(selected_by(&ctx, nav, step), count, "{label} {step}");
-            match table {
-                None => {
-                    assert_eq!(strings.get(), 0, "{label} {step}: strings read");
-                    assert!(ids.get() > 0, "{label} {step}: no ids read");
-                }
-                Some(_) => {
-                    assert!(strings.get() > 0, "{label} {step}: no strings read");
-                    assert_eq!(ids.get(), steps, "{label} {step}: ids asked for");
-                }
-            }
-        }
+        let (selected, read, asks, answers) = reads(&own, Answer::Asked, step);
+        assert_eq!(selected, count, "own table {step}");
+        assert_eq!(read, 0, "own table {step}: strings read");
+        assert!(asks > 0, "own table {step}: no ids asked for");
+        assert_eq!(answers, asks, "own table {step}: ids given");
+
+        let (selected, no_ids, asks, answers) = reads(&foreign, Answer::Never, step);
+        assert_eq!(selected, count, "no ids {step}");
+        assert!(no_ids > 0, "no ids {step}: no strings read");
+        assert_eq!((asks, answers), (steps, 0), "no ids {step}");
+
+        let (selected, read, asks, answers) = reads(&foreign, Answer::Asked, step);
+        assert_eq!(selected, count, "other table {step}");
+        assert_eq!(read, no_ids, "other table {step}: strings read");
+        assert_eq!((asks, answers), (steps, 0), "other table {step}");
+
+        let (selected, read, asks, answers) = reads(&foreign, Answer::Own(&other), step);
+        assert_eq!(selected, count, "ignoring the table {step}");
+        assert_eq!(read, no_ids, "ignoring the table {step}: strings read");
+        assert_eq!((asks, answers), (steps, steps), "ignoring the table {step}");
     }
 
     // Every step selects what the buffer navigator selects.
     for step in NAME_STEPS {
-        let root = crate::document::BufferDocNavigator::new(&buffer, buffer.root());
-        let expected = selected_by(&ctx, root.clone(), step);
-        for table in [None, Some(&other)] {
-            let nav = NameReads {
-                nav: root.clone(),
-                other: table,
-                strings: &strings,
-                ids: &ids,
-            };
-            assert_eq!(
-                selected_by(&ctx, nav, step),
-                expected,
-                "{step}, {}",
-                table.is_some()
-            );
+        let expected = selected_by(
+            &ctx,
+            crate::document::BufferDocNavigator::new(&own, own.root()),
+            step,
+        );
+        for (label, buffer, answer) in [
+            ("own table", &own, Answer::Asked),
+            ("no ids", &foreign, Answer::Never),
+            ("other table", &foreign, Answer::Asked),
+            ("ignoring the table", &foreign, Answer::Own(&other)),
+        ] {
+            assert_eq!(reads(buffer, answer, step).0, expected, "{step}, {label}");
         }
     }
 }

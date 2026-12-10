@@ -1026,9 +1026,11 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// where the builder takes an element's declarations; the attributes are
     /// then read again, each added as it is read, its value borrowed.
     ///
-    /// When the source gives its names as ids of the builder's own table
-    /// ([`DomNavigator::name_ids`]), the names go in as those ids and are not
-    /// looked up again.
+    /// When the source gives its names as ids of the builder's own table,
+    /// asked with that table ([`DomNavigator::name_ids`]), the names go in as
+    /// those ids and are not looked up again. Ids of any other table, from a
+    /// source that answers without looking at the table it is asked about,
+    /// are not used: the names go in as strings.
     fn start_copied_element<N: CopySource>(
         &mut self,
         nav: &N,
@@ -1063,7 +1065,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         let (decls, names) =
             fixup.declarations_for((nav.prefix(), nav.namespace_uri()), &attr_refs, &keep_refs);
 
-        let elem_ref = match nav.name_ids().filter(|ids| ptr::eq(ids.names, table)) {
+        let elem_ref = match nav.name_ids(table).filter(|ids| ptr::eq(ids.names, table)) {
             Some(ids) => {
                 let decl_ids: Vec<(NameId, NameId)> = decls
                     .iter()
@@ -1092,7 +1094,7 @@ impl<'a> BufferDocumentBuilder<'a> {
                     attr.move_to_next_attribute();
                 }
                 let value = attr.value_ref();
-                let attr_ref = match attr.name_ids().filter(|ids| ptr::eq(ids.names, table)) {
+                let attr_ref = match attr.name_ids(table).filter(|ids| ptr::eq(ids.names, table)) {
                     Some(ids) => {
                         // The fixup may store the attribute with another prefix.
                         let ids = if table.try_resolve_ref(ids.prefix) == Some(prefix.as_str()) {
@@ -1964,11 +1966,93 @@ mod tests {
     /// A copy and the elements its `xml:id`s name.
     type Copied = (String, Option<u32>, Option<u32>);
 
+    /// A buffer navigator that answers `name_ids` with the ids of its own
+    /// document's table, whatever table it is asked about.
+    #[derive(Clone)]
+    struct IgnoresTheTable<'d>(BufferDocNavigator<'d>, &'d NameTable);
+
+    impl DomNavigator for IgnoresTheTable<'_> {
+        fn is_same_position(&self, other: &Self) -> bool {
+            self.0.is_same_position(&other.0)
+        }
+        fn compare_position(&self, other: &Self) -> crate::navigator::XmlNodeOrder {
+            self.0.compare_position(&other.0)
+        }
+        fn move_to(&mut self, other: &Self) -> bool {
+            self.0.move_to(&other.0)
+        }
+        fn move_to_root(&mut self) {
+            self.0.move_to_root()
+        }
+        fn move_to_parent(&mut self) -> bool {
+            self.0.move_to_parent()
+        }
+        fn move_to_first_child(&mut self) -> bool {
+            self.0.move_to_first_child()
+        }
+        fn move_to_next_sibling(&mut self) -> bool {
+            self.0.move_to_next_sibling()
+        }
+        fn move_to_prev_sibling(&mut self) -> bool {
+            self.0.move_to_prev_sibling()
+        }
+        fn move_to_first_attribute(&mut self) -> bool {
+            self.0.move_to_first_attribute()
+        }
+        fn move_to_next_attribute(&mut self) -> bool {
+            self.0.move_to_next_attribute()
+        }
+        fn move_to_first_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+            self.0.move_to_first_namespace(scope)
+        }
+        fn move_to_next_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+            self.0.move_to_next_namespace(scope)
+        }
+        fn move_to_following(&mut self, kind: DomNodeType, end: Option<&Self>) -> bool {
+            self.0.move_to_following(kind, end.map(|end| &end.0))
+        }
+        fn node_type(&self) -> DomNodeType {
+            self.0.node_type()
+        }
+        fn local_name(&self) -> &str {
+            self.0.local_name()
+        }
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn namespace_uri(&self) -> &str {
+            self.0.namespace_uri()
+        }
+        fn prefix(&self) -> &str {
+            self.0.prefix()
+        }
+        fn name_ids(&self, names: &NameTable) -> Option<QNameIds<'_>> {
+            let _ = names;
+            self.0.name_ids(self.1)
+        }
+        fn value(&self) -> String {
+            self.0.value()
+        }
+        fn base_uri(&self) -> &str {
+            self.0.base_uri()
+        }
+        fn schema_type(&self) -> Option<crate::ids::SimpleTypeKey> {
+            self.0.schema_type()
+        }
+        fn typed_value(&self) -> crate::navigator::TypedValue {
+            self.0.typed_value()
+        }
+    }
+
+    impl CopySource for IgnoresTheTable<'_> {}
+
     /// `NAMES_SOURCE`'s element at `path` copied with `opts` into an element
     /// `out` in the default namespace `urn:t` that binds `k` to `urn:other`:
     /// from a buffer document over the builder's table, from one over another
-    /// table, and from roxmltree.
-    fn copied_from_every_source(path: &[usize], opts: CopyOptions) -> [Copied; 3] {
+    /// table, from roxmltree, and from the one over another table through a
+    /// navigator that gives the ids of that table when it is asked for ids of
+    /// the builder's (whose names then go in as strings).
+    fn copied_from_every_source(path: &[usize], opts: CopyOptions) -> [Copied; 4] {
         let names = NameTable::new();
         let other = NameTable::new();
         let source_arena = Bump::new();
@@ -1985,6 +2069,9 @@ mod tests {
             match source {
                 0 => builder.copy_subtree(&element_at(&same, path), opts),
                 1 => builder.copy_subtree(&element_at(&foreign, path), opts),
+                3 => {
+                    builder.copy_subtree(&IgnoresTheTable(element_at(&foreign, path), &other), opts)
+                }
                 _ => {
                     let mut nav = RoXmlNavigator::new(&ro);
                     for &index in path {
@@ -2005,7 +2092,7 @@ mod tests {
                 doc.get_element_by_id("second"),
             )
         };
-        [copy(0), copy(1), copy(2)]
+        [copy(0), copy(1), copy(2), copy(3)]
     }
 
     #[test]
