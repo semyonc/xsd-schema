@@ -9512,3 +9512,128 @@ mod steps_kept_by_the_arena {
         assert!(copy.kept_step(step).is_none());
     }
 }
+
+/// A path runs its first axis step over the one node it starts from: the
+/// context node, or the root of its tree. What each axis selects from there,
+/// with and without predicates, and the errors of a context that is not a node.
+mod a_path_from_its_one_starting_node {
+    use super::*;
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::xpath::api::XPathExpr;
+
+    const DOC: &str = concat!(
+        r#"<r xmlns:p="urn:p" id="r0"><a x="1">1</a><a x="2">2<c>c1</c></a>"#,
+        r#"<b>3</b><a>4<c>c2</c><c>c3</c></a><p:a x="5">5</p:a></r>"#,
+    );
+
+    /// A value as its items (a named node as `name=value`), or the error's
+    /// code.
+    fn show(result: Result<XPathValue<RoXmlNavigator<'_>>, XPathError>) -> String {
+        match result {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    XmlItem::Node(node) if node.name().is_empty() => node.value(),
+                    XmlItem::Node(node) => format!("{}={}", node.name(), node.value()),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    #[test]
+    fn every_axis_from_the_context_node_and_from_the_root() {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_namespaces(NamespaceContextSnapshot {
+            default_ns: None,
+            bindings: vec![(names.add("p"), names.add("urn:p"))],
+        });
+        let doc = roxmltree::Document::parse(DOC).expect("parse xml");
+        let cases = [
+            ("r", "r=12c134c2c35"),
+            ("r/a", "a=1 a=2c1 a=4c2c3"),
+            ("r/a[1]", "a=1"),
+            ("r/a[last()]", "a=4c2c3"),
+            ("r/a[2]/c", "c=c1"),
+            ("r/@id", "id=r0"),
+            ("r/@*", "id=r0"),
+            ("r/p:a/@x", "x=5"),
+            ("r/missing", ""),
+            ("r/a/@missing", ""),
+            ("self::node()/r/b", "b=3"),
+            ("child::r/child::b/parent::r/@id", "id=r0"),
+            ("r/b/preceding-sibling::a[1]", "a=2c1"),
+            ("r/b/preceding-sibling::*[last()]", "a=1"),
+            ("r/b/following-sibling::*", "a=4c2c3 p:a=5"),
+            ("r/b/following-sibling::a[1]/c[2]", "c=c3"),
+            ("r/b/following::c", "c=c2 c=c3"),
+            ("r/b/preceding::c", "c=c1"),
+            ("r/b/preceding::*[1]", "c=c1"),
+            ("r/a[2]/c/ancestor::*", "r=12c134c2c35 a=2c1"),
+            ("r/a[2]/c/ancestor::*[1]", "a=2c1"),
+            ("r/a[2]/c/ancestor-or-self::*[last()]", "r=12c134c2c35"),
+            ("r/descendant::c", "c=c1 c=c2 c=c3"),
+            ("r/descendant::c[2]", "c=c2"),
+            ("r/descendant-or-self::*[1]", "r=12c134c2c35"),
+            ("descendant::c[1]", "c=c1"),
+            ("descendant::c[last()]", "c=c3"),
+            ("r/namespace::p", "p=urn:p"),
+            ("count(r/namespace::*)", "2"),
+            ("r/a[c]", "a=2c1 a=4c2c3"),
+            ("r/a[c[2]]", "a=4c2c3"),
+            ("r/*[@x = 2]", "a=2c1"),
+            ("r/a[following-sibling::b]", "a=1 a=2c1"),
+            ("r/a[../@id = 'r0'][2]", "a=2c1"),
+            ("r/a[self::a/c]", "a=2c1 a=4c2c3"),
+            ("r/*[parent::r][last()]", "p:a=5"),
+            ("r/*[preceding::c][1]", "b=3"),
+            ("r/a[descendant::c[2]]", "a=4c2c3"),
+            ("/", "12c134c2c35"),
+            ("/r", "r=12c134c2c35"),
+            ("/r/b", "b=3"),
+            ("//c", "c=c1 c=c2 c=c3"),
+            ("//c[1]", "c=c1 c=c2"),
+            ("/descendant::c[2]", "c=c2"),
+            ("/r/a[2]/c/ancestor::r/@id", "id=r0"),
+            ("/self::node()/r/b", "b=3"),
+            (".", "12c134c2c35"),
+            ("./r/b", "b=3"),
+            ("(.)/r/b", "b=3"),
+            ("(r/a)[3]/c", "c=c2 c=c3"),
+            ("r/a[2]/(c)", "c=c1"),
+            ("r/a[2]/(c, ../b)", "c=c1 b=3"),
+            ("for $n in r/a return $n/c[1]", "c=c1 c=c2"),
+            ("r/a/string(@x)", "1 2 "),
+            ("(1)[a]", "error XPTY0020"),
+            ("(1)[self::node()]", "error XPTY0020"),
+            ("(1)[/r]", "error XPTY0020"),
+            ("(1, 2)/a", "error XPTY0019"),
+            ("r/a/(1)/b", "error XPTY0019"),
+            ("r/@id/..", "r=12c134c2c35"),
+            ("r/@id/self::node()", "id=r0"),
+            ("r/@id/parent::*/b", "b=3"),
+            ("r/@id/child::node()", ""),
+            ("r/@id/ancestor::node()", "12c134c2c35 r=12c134c2c35"),
+            ("r/@id/following-sibling::node()", ""),
+            ("r/b/text()", "3"),
+            ("r/b/text()/..", "b=3"),
+            ("r/b/text()/attribute::node()", ""),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let compiled = XPathExpr::compile(expr, &ctx).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            let got = show(
+                compiled
+                    .evaluator(&ctx)
+                    .run_with_node(RoXmlNavigator::new(&doc)),
+            );
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}

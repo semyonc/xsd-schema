@@ -40,7 +40,7 @@ use crate::xpath::functions::{
     effective_boolean_value_10, string_of_single, FunctionHandle, FunctionId, XPathValue,
 };
 use crate::xpath::iterator::{
-    DocumentOrderNodeIterator, VecNodeIterator, XmlItem, XmlNodeIterator,
+    DocumentOrderNodeIterator, VecNodeIterator, XmlItem, XmlItemRef, XmlNodeIterator,
 };
 use crate::xpath::node_ops::{following_node, get_root, preceding_node, same_node};
 use crate::xpath::node_test::{
@@ -1360,24 +1360,23 @@ fn eval_path_expr<N: DomNavigator>(
         });
     }
 
-    // Determine the starting nodes based on path type
-    let starting_nodes: Vec<N> = if path_expr.is_absolute {
+    // The node the path starts from, held as it is: a first axis step runs
+    // over it without a vector of one item.
+    let mut start: Option<N> = if path_expr.is_absolute {
         // Absolute path: start from document root
-        vec![document_root(ctx.require_context_node()?)?]
+        Some(document_root(ctx.require_context_node()?)?)
     } else if first_is_primary {
         // First step is a primary expression - no initial context nodes needed
-        Vec::new()
+        None
     } else {
         // Relative path: start from context node
-        let context_node = ctx.require_context_node()?;
-        vec![context_node.clone()]
+        Some(ctx.require_context_node()?.clone())
     };
 
     // Process steps sequentially. Every `/` is the XPath 2.0 §3.2 operation
     // `E1/E2`, so each step is evaluated once per item of the sequence that
     // reaches it and the per-item results are combined.
-    let mut current_nodes: Vec<XmlItem<N>> =
-        starting_nodes.into_iter().map(XmlItem::Node).collect();
+    let mut current_nodes: Vec<XmlItem<N>> = Vec::new();
     let mut shape = SequenceShape::SINGLE_NODE;
     let step_count = path_expr.steps.len();
 
@@ -1397,13 +1396,23 @@ fn eval_path_expr<N: DomNavigator>(
                 AstNode::PathStep(_)
             );
 
-        current_nodes = match arena.get(step_id) {
+        let step = arena.get(step_id);
+        if !matches!(step, AstNode::PathStep(_)) {
+            if let Some(node) = start.take() {
+                current_nodes = vec![XmlItem::Node(node)];
+            }
+        }
+        current_nodes = match step {
             AstNode::PathStep(path_step) => {
                 let axis = path_step.axis;
                 // A forward axis over an input that is already in document
                 // order without duplicates needs no sort at all.
                 let already_ordered = axis_step_keeps_document_order(axis, shape);
-                let items = eval_axis_step(arena, step_id, path_step, current_nodes, ctx)?;
+                let input = match start.take() {
+                    Some(node) => StepInput::One(node),
+                    None => StepInput::Many(current_nodes),
+                };
+                let items = eval_axis_step(arena, step_id, path_step, input, ctx)?;
                 let sorted = if normalize && !already_ordered {
                     sort_document_order(items, &mut ctx.tree_order)?
                 } else {
@@ -1435,6 +1444,50 @@ fn eval_path_expr<N: DomNavigator>(
     }
 
     Ok(XPathValue::from_sequence(current_nodes))
+}
+
+/// What an axis step runs over: the one node a path starts from, held as it
+/// is, or the items the previous step gave.
+enum StepInput<N: DomNavigator> {
+    One(N),
+    Many(Vec<XmlItem<N>>),
+}
+
+/// The base iterator of an axis step: the nodes it runs over, borrowed.
+#[derive(Clone)]
+struct SliceNodeIterator<'s, N: DomNavigator> {
+    items: &'s [XmlItem<N>],
+    index: Option<usize>,
+}
+
+impl<N: DomNavigator> XmlNodeIterator for SliceNodeIterator<'_, N> {
+    type Navigator = N;
+
+    fn current(&self) -> Option<XmlItemRef<'_, N>> {
+        self.index.and_then(|i| match self.items.get(i) {
+            Some(XmlItem::Node(node)) => Some(XmlItemRef::Node(node)),
+            Some(XmlItem::Atomic(value)) => Some(XmlItemRef::Atomic(value)),
+            None => None,
+        })
+    }
+
+    fn current_position(&self) -> Option<usize> {
+        self.index
+    }
+
+    fn move_next(&mut self) -> Result<bool, XPathError> {
+        let next = match self.index {
+            None => 0,
+            Some(i) => i + 1,
+        };
+        if next < self.items.len() {
+            self.index = Some(next);
+            Ok(true)
+        } else {
+            self.index = None;
+            Ok(false)
+        }
+    }
 }
 
 /// What is statically known about the node sequence feeding a path step.
@@ -1573,21 +1626,30 @@ fn eval_axis_step<N: DomNavigator>(
     arena: &AstArena,
     step_id: AstNodeId,
     step: &PathStepNode,
-    input_nodes: Vec<XmlItem<N>>,
+    input: StepInput<N>,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
-    // Convert input to nodes only (XPTY0019 if atomic values present)
-    let nodes: Vec<N> = input_nodes
-        .into_iter()
-        .map(|item| match item {
-            XmlItem::Node(n) => Ok(n),
-            XmlItem::Atomic(_) => Err(XPathError::XPTY0019),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if nodes.is_empty() {
-        return Ok(Vec::new());
-    }
+    // The nodes the axis runs over, borrowed: the one node a path starts
+    // from as an array of one, or the items the previous step gave, which
+    // must all be nodes (XPTY0019).
+    let one;
+    let many;
+    let nodes: &[XmlItem<N>] = match input {
+        StepInput::One(node) => {
+            one = [XmlItem::Node(node)];
+            &one
+        }
+        StepInput::Many(items) => {
+            if items.iter().any(|item| matches!(item, XmlItem::Atomic(_))) {
+                return Err(XPathError::XPTY0019);
+            }
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            many = items;
+            &many
+        }
+    };
 
     // Convert the step's node test to runtime NodeTest
     let kept = arena.kept_step(step_id);
@@ -1615,9 +1677,6 @@ fn eval_axis_step<N: DomNavigator>(
         _ => None,
     };
 
-    // Create the base iterator from input nodes
-    let base_iter = VecNodeIterator::new(nodes.into_iter().map(XmlItem::Node).collect());
-
     // Apply axis iterator. It reads the static context only to test a node:
     // a test that reads nothing of it but the name table gets a context of the
     // name table alone, which allocates nothing, and one that reads the schema
@@ -1632,6 +1691,10 @@ fn eval_axis_step<N: DomNavigator>(
     // and `attribute(N, T)` the TypeName and the nilled clause too (XPath 2.0
     // §2.5.4.3, §2.5.4.5) — so the predicates below see only the nodes the
     // whole test selects.
+    let base_iter = SliceNodeIterator {
+        items: nodes,
+        index: None,
+    };
     let stepped =
         apply_axis_iterator(step.axis, node_test, xpath_ctx, base_iter, want_runs, limit)?;
 
@@ -1833,7 +1896,7 @@ fn apply_axis_iterator<N: DomNavigator>(
     axis: Axis,
     node_test: Option<NodeTest>,
     ctx: XPathContext<'_>,
-    base_iter: VecNodeIterator<N>,
+    base_iter: SliceNodeIterator<'_, N>,
     want_runs: bool,
     limit: Option<usize>,
 ) -> Result<AxisStepItems<N>, XPathError> {
