@@ -9279,3 +9279,236 @@ mod a_general_comparison_with_a_list_operand {
         }
     }
 }
+
+/// A compiled expression evaluates its path steps and filter expressions, and
+/// the predicates on them, to the same results every time, and so does a
+/// clone of it.
+mod steps_and_predicates_of_a_compiled_expression {
+    use super::*;
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::xpath::api::XPathExpr;
+
+    const DOC: &str =
+        r#"<r xmlns:p="urn:p"><a>1</a><a>2</a><b>3</b><a>4</a><p:a x="5">5</p:a></r>"#;
+
+    /// A value as the string values of its items, or the error's code.
+    fn show(result: Result<XPathValue<RoXmlNavigator<'_>>, XPathError>) -> String {
+        match result {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    XmlItem::Node(node) => node.value(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    #[test]
+    fn positional_and_other_predicates_select_the_same_every_time() {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_namespaces(NamespaceContextSnapshot {
+            default_ns: None,
+            bindings: vec![(names.add("p"), names.add("urn:p"))],
+        });
+        let doc = roxmltree::Document::parse(DOC).expect("parse xml");
+        let cases = [
+            ("/r/a[1]", "1"),
+            ("/r/a[2]", "2"),
+            ("/r/a[last()]", "4"),
+            ("/r/a[position() = 3]", "4"),
+            ("/r/a[3 = position()]", "4"),
+            ("/r/a[position() eq 2]", "2"),
+            ("/r/*[3]", "3"),
+            ("/r/a[(1)]", "1"),
+            ("/r/a[0]", ""),
+            ("/r/a[5]", ""),
+            ("/r/a[18446744073709551616]", ""),
+            ("/r/a[1.0]", "1"),
+            ("/r/a[1][1]", "1"),
+            ("/r/a[2][1]", "2"),
+            ("/r/a[1][2]", ""),
+            ("/r/a[. = 4][1]", "4"),
+            ("/r/a[1][1][1][1][1][1]", "1"),
+            ("/r/a[. > 1][. < 4][1][1][1][last()]", "2"),
+            ("/r/a[true()][2]", "2"),
+            ("/r/a['x']", "1 2 4"),
+            ("/r/a[()]", ""),
+            ("/r/a[1 + 1]", "2"),
+            ("/r/a[last() - 1]", "2"),
+            ("/r/a[1 div 0]", "error FOAR0001"),
+            ("(/r/a)[2]", "2"),
+            ("(/r/a)[last()]", "4"),
+            ("(/r/a)[position() = 1]", "1"),
+            ("(/r/a)[1 div 0]", "error FOAR0001"),
+            ("(1, 2, 3)[2]", "2"),
+            ("(1, 2, 3)[. > 1][2]", "3"),
+            ("for $i in (1, 3) return /r/a[$i]", "1 4"),
+            ("for $s in (/r/a) return ($s/../a)[1]", "1 1 1"),
+            ("/r/*/../a[1]", "1"),
+            ("/r/self::r/a[1]", "1"),
+            ("/r/a[1]/following-sibling::a[1]", "2"),
+            ("/r/a[3]/preceding-sibling::a[1]", "2"),
+            ("/r/a[3]/preceding-sibling::*[last()]", "1"),
+            ("/r/p:a", "5"),
+            ("/r/p:a/@x", "5"),
+            ("/r/p:a/attribute::x", "5"),
+            ("/r/*:a[last()]", "5"),
+            ("/r/attribute::x", ""),
+            ("count(/r/a[1])", "1"),
+            ("/r/element(a)[2]", "2"),
+            ("/r/node()[2]", "2"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let compiled = XPathExpr::compile(expr, &ctx).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            let copy = compiled.clone();
+            for (label, from) in [("first", &compiled), ("again", &compiled), ("clone", &copy)] {
+                let got = show(
+                    from.evaluator(&ctx)
+                        .run_with_node(RoXmlNavigator::new(&doc)),
+                );
+                if got != expected {
+                    wrong.push(format!("{expr} ({label}): {got}, expected {expected}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What a compiled expression keeps is plain data: it and its arena stay
+    /// `Send` and `Sync`.
+    #[test]
+    fn the_arena_and_a_compiled_expression_are_send_and_sync() {
+        fn both<T: Send + Sync>() {}
+        both::<AstArena>();
+        both::<XPathExpr>();
+    }
+}
+
+/// What an arena keeps of its steps once the expression is bound holds only
+/// while the arena is unchanged: a node handed out mutably, anywhere in the
+/// tree, makes every evaluation read the tree again.
+mod steps_kept_by_the_arena {
+    use super::*;
+    use crate::xpath::eval::keep_steps;
+
+    const DOC: &str = "<r><a>1</a><a>2</a><b>3</b><a>4</a></r>";
+
+    /// `text` parsed and bound; its kept steps made; the arena and its root.
+    fn kept(text: &str, names: &NameTable) -> (AstArena, AstNodeId) {
+        let parsed = crate::xpath::parser::parse(text).expect("parse");
+        let mut arena = parsed.arena;
+        let ctx = XPathContext::new(names);
+        bind_node(&mut arena, parsed.root, &ctx, &mut NameBinder::new()).expect("bind");
+        keep_steps(&mut arena);
+        (arena, parsed.root)
+    }
+
+    fn evaluate(arena: &AstArena, root: AstNodeId, names: &NameTable) -> String {
+        let doc = roxmltree::Document::parse(DOC).expect("parse xml");
+        let ctx = XPathContext::new(names);
+        let mut dynamic: DynamicContext<'_, RoXmlNavigator<'_>> = DynamicContext::new(&ctx, 0)
+            .with_context_item(XmlItem::Node(RoXmlNavigator::new(&doc)));
+        match eval_node(arena, root, &mut dynamic) {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    XmlItem::Node(node) => node.value(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    /// The ids of the nodes of `arena` that `pick` selects.
+    fn ids(arena: &AstArena, pick: impl Fn(&AstNode) -> bool) -> Vec<AstNodeId> {
+        (0..arena.len() as AstNodeId)
+            .filter(|&id| pick(arena.get(id)))
+            .collect()
+    }
+
+    #[test]
+    fn a_predicate_changed_after_keeping_selects_by_its_new_text() {
+        let names = NameTable::new();
+        let (mut arena, root) = kept("/r/a[1]", &names);
+        let steps = ids(&arena, |node| matches!(node, AstNode::PathStep(_)));
+        assert!(steps.iter().any(|&id| arena.kept_step(id).is_some()));
+        assert_eq!(evaluate(&arena, root, &names), "1");
+        assert_eq!(evaluate(&arena, root, &names), "1");
+
+        // The literal inside the predicate, not the step, is changed.
+        let literal = ids(
+            &arena,
+            |node| matches!(node, AstNode::Value(ValueNode::Integer(text)) if text == "1"),
+        )[0];
+        *arena.get_mut(literal) = AstNode::Value(ValueNode::Integer("3".to_string()));
+        assert!(steps.iter().all(|&id| arena.kept_step(id).is_none()));
+        assert_eq!(evaluate(&arena, root, &names), "4");
+
+        // A filter expression's predicate, changed; kept again, the new
+        // shape is kept.
+        let (mut arena, root) = kept("(/r/a)[position() = 2]", &names);
+        assert_eq!(evaluate(&arena, root, &names), "2");
+        let literal = ids(
+            &arena,
+            |node| matches!(node, AstNode::Value(ValueNode::Integer(text)) if text == "2"),
+        )[0];
+        *arena.get_mut(literal) = AstNode::Value(ValueNode::Integer("1".to_string()));
+        assert_eq!(evaluate(&arena, root, &names), "1");
+        keep_steps(&mut arena);
+        assert_eq!(evaluate(&arena, root, &names), "1");
+    }
+
+    #[test]
+    fn a_step_whose_name_test_is_changed_after_keeping_selects_by_the_new_name() {
+        let names = NameTable::new();
+        let (mut arena, root) = kept("/r/a", &names);
+        assert_eq!(evaluate(&arena, root, &names), "1 2 4");
+        let step = ids(&arena, |node| {
+            matches!(node, AstNode::PathStep(step) if step.resolved_test.as_ref().is_some_and(
+                |test| matches!(test, crate::types::NameTest::QName(_))
+            ))
+        })[1];
+        if let AstNode::PathStep(step) = arena.get_mut(step) {
+            let b = names.add("b");
+            step.resolved_test = Some(crate::types::NameTest::QName(
+                crate::namespace::QualifiedName::new(None, b, None),
+            ));
+        }
+        assert_eq!(evaluate(&arena, root, &names), "3");
+    }
+
+    /// A clone keeps what its original kept, and changes apart from it;
+    /// `clear` drops it.
+    #[test]
+    fn a_clone_keeps_the_steps_and_clear_drops_them() {
+        let names = NameTable::new();
+        let (mut arena, root) = kept("/r/a[2]", &names);
+        let step = ids(
+            &arena,
+            |node| matches!(node, AstNode::PathStep(step) if !step.predicates.is_empty()),
+        )[0];
+        let copy = arena.clone();
+        assert!(copy.kept_step(step).is_some());
+        assert_eq!(evaluate(&copy, root, &names), "2");
+        let literal = ids(
+            &arena,
+            |node| matches!(node, AstNode::Value(ValueNode::Integer(text)) if text == "2"),
+        )[0];
+        *arena.get_mut(literal) = AstNode::Value(ValueNode::Integer("3".to_string()));
+        assert_eq!(evaluate(&arena, root, &names), "4");
+        assert_eq!(evaluate(&copy, root, &names), "2");
+        assert!(copy.kept_step(step).is_some());
+
+        let mut copy = copy;
+        copy.clear();
+        assert!(copy.kept_step(step).is_none());
+    }
+}

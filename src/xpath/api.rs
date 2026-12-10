@@ -235,6 +235,7 @@ impl XPathExpr {
         // Compile-time only: collect referenced externals, focus use and the
         // function-call inventory in a single post-bind walk.
         let deps = analyze(&arena, root, ctx, external_slot_count);
+        crate::xpath::eval::keep_steps(&mut arena);
 
         Ok(Self {
             source: expr.to_string(),

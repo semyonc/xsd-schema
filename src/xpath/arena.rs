@@ -10,6 +10,7 @@ use num_bigint::BigInt;
 use rust_decimal::Decimal;
 
 use crate::xpath::ast::AstNode;
+use crate::xpath::eval::KeptStep;
 
 /// Unique identifier for an AST node within an arena.
 ///
@@ -78,6 +79,14 @@ pub struct AstArena {
     /// instead of converting the literal's text. A node handed out mutably
     /// loses its value, and then is converted when it is evaluated.
     literals: Vec<(AstNodeId, NumericLiteral)>,
+    /// What an evaluation of a path step or a filter expression would
+    /// compute from the tree alone, by node id in ascending order; kept once
+    /// the whole expression is bound. A step's kept data depends on the nodes
+    /// below it, so it is valid only while the arena is unchanged: while
+    /// `steps_serial` is [`serial`](Self::serial).
+    steps: Vec<(AstNodeId, KeptStep)>,
+    /// The serial `steps` was kept at.
+    steps_serial: u64,
     /// What this arena's node ids mean, as a number no other arena — live or
     /// dropped — ever carries; see [`serial`](Self::serial).
     serial: u64,
@@ -120,10 +129,14 @@ impl Clone for AstArena {
     /// A clone can be changed independently of the original, so it is a
     /// different arena and gets its own serial.
     fn clone(&self) -> Self {
+        let serial = next_arena_serial();
+        let kept = self.steps_serial == self.serial;
         Self {
             nodes: self.nodes.clone(),
             literals: self.literals.clone(),
-            serial: next_arena_serial(),
+            steps: if kept { self.steps.clone() } else { Vec::new() },
+            steps_serial: if kept { serial } else { 0 },
+            serial,
         }
     }
 }
@@ -135,6 +148,8 @@ impl AstArena {
         Self {
             nodes: Vec::new(),
             literals: Vec::new(),
+            steps: Vec::new(),
+            steps_serial: 0,
             serial: next_arena_serial(),
         }
     }
@@ -145,6 +160,8 @@ impl AstArena {
         Self {
             nodes: Vec::with_capacity(capacity),
             literals: Vec::new(),
+            steps: Vec::new(),
+            steps_serial: 0,
             serial: next_arena_serial(),
         }
     }
@@ -224,6 +241,25 @@ impl AstArena {
             .map(|index| &self.literals[index].1)
     }
 
+    /// Keep `steps` for the arena as it is now (see `steps`).
+    pub(crate) fn set_kept_steps(&mut self, steps: Vec<(AstNodeId, KeptStep)>) {
+        self.steps = steps;
+        self.steps_serial = self.serial;
+    }
+
+    /// What was kept for the path step or filter expression `id`, if the
+    /// arena has not changed since.
+    #[inline]
+    pub(crate) fn kept_step(&self, id: AstNodeId) -> Option<&KeptStep> {
+        if self.steps_serial != self.serial {
+            return None;
+        }
+        self.steps
+            .binary_search_by_key(&id, |(at, _)| *at)
+            .ok()
+            .map(|index| &self.steps[index].1)
+    }
+
     /// Drop the value kept for `id`: its node is being handed out mutably.
     #[inline]
     fn forget_literal(&mut self, id: AstNodeId) {
@@ -249,6 +285,7 @@ impl AstArena {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.literals.clear();
+        self.steps.clear();
         self.serial = next_arena_serial();
     }
 

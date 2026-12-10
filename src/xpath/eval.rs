@@ -205,7 +205,7 @@ pub fn eval_node<N: DomNavigator>(
 
         AstNode::PathExpr(path_expr) => eval_path_expr(arena, path_expr, ctx),
 
-        AstNode::FilterExpr(filter_expr) => eval_filter_expr(arena, filter_expr, ctx),
+        AstNode::FilterExpr(filter_expr) => eval_filter_expr(arena, id, filter_expr, ctx),
 
         AstNode::Range(range) => {
             let start_val = eval_node(arena, range.start, ctx)?;
@@ -1403,7 +1403,7 @@ fn eval_path_expr<N: DomNavigator>(
                 // A forward axis over an input that is already in document
                 // order without duplicates needs no sort at all.
                 let already_ordered = axis_step_keeps_document_order(axis, shape);
-                let items = eval_axis_step(arena, path_step, current_nodes, ctx)?;
+                let items = eval_axis_step(arena, step_id, path_step, current_nodes, ctx)?;
                 let sorted = if normalize && !already_ordered {
                     sort_document_order(items, &mut ctx.tree_order)?
                 } else {
@@ -1571,6 +1571,7 @@ fn combine_expr_step_results<N: DomNavigator>(
 /// single pass; the pass records where each context node's own run starts.
 fn eval_axis_step<N: DomNavigator>(
     arena: &AstArena,
+    step_id: AstNodeId,
     step: &PathStepNode,
     input_nodes: Vec<XmlItem<N>>,
     ctx: &mut DynamicContext<'_, N>,
@@ -1589,14 +1590,25 @@ fn eval_axis_step<N: DomNavigator>(
     }
 
     // Convert the step's node test to runtime NodeTest
-    let node_test = step_to_node_test(step, ctx.static_context)?;
+    let kept = arena.kept_step(step_id);
+    let node_test = match kept.and_then(|kept| kept.node_test.as_ref()) {
+        Some(test) => Some(test.clone()),
+        None => step_to_node_test(step, ctx.static_context)?,
+    };
 
     // A first predicate that selects by position keeps one item of each run.
     // With one context node there is one run, so `[n]` needs only the first
     // `n` items the axis yields, in axis order: the axis stops there. (It
     // raises no error a later node could have raised: the only one is
     // XPTY0019, for an atomic input, refused above.)
-    let shapes = PredicateShapes::of(arena, &step.predicates);
+    let computed;
+    let shapes = match kept {
+        Some(kept) => &kept.shapes,
+        None => {
+            computed = PredicateShapes::of(arena, &step.predicates);
+            &computed
+        }
+    };
     let first = shapes.get(0);
     let limit = match first {
         Some(Positional::At(n)) if nodes.len() == 1 => Some(n),
@@ -1644,7 +1656,7 @@ fn eval_axis_step<N: DomNavigator>(
             result.extend(eval_predicates(
                 arena,
                 &step.predicates,
-                &shapes,
+                shapes,
                 0,
                 ctx,
                 run_items.collect(),
@@ -1663,7 +1675,7 @@ fn eval_axis_step<N: DomNavigator>(
             result.extend(eval_predicates(
                 arena,
                 &step.predicates,
-                &shapes,
+                shapes,
                 1,
                 ctx,
                 vec![item],
@@ -1983,6 +1995,7 @@ fn collect_axis_iterator<I: XmlNodeIterator>(
 /// Evaluate a filter expression (`expr[predicate][predicate]...`).
 fn eval_filter_expr<N: DomNavigator>(
     arena: &AstArena,
+    id: AstNodeId,
     filter_expr: &FilterExprNode,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<XPathValue<N>, XPathError> {
@@ -1991,7 +2004,14 @@ fn eval_filter_expr<N: DomNavigator>(
         return eval_node(arena, filter_expr.base, ctx);
     }
 
-    let shapes = PredicateShapes::of(arena, &filter_expr.predicates);
+    let computed;
+    let shapes = match arena.kept_step(id) {
+        Some(kept) => &kept.shapes,
+        None => {
+            computed = PredicateShapes::of(arena, &filter_expr.predicates);
+            &computed
+        }
+    };
 
     // `$v[n]`, `$v[last()]`: the variable's value is read where it is bound,
     // and only the item the first predicate keeps is copied, not the whole
@@ -2010,14 +2030,13 @@ fn eval_filter_expr<N: DomNavigator>(
         if filter_expr.predicates.len() == 1 {
             return Ok(XPathValue::from_item(item));
         }
-        let filtered =
-            eval_predicates(arena, &filter_expr.predicates, &shapes, 1, ctx, vec![item])?;
+        let filtered = eval_predicates(arena, &filter_expr.predicates, shapes, 1, ctx, vec![item])?;
         return Ok(XPathValue::from_sequence(filtered));
     }
 
     // Evaluate the base expression, then apply predicates
     let items = eval_node(arena, filter_expr.base, ctx)?.into_vec();
-    let filtered = eval_predicates(arena, &filter_expr.predicates, &shapes, 0, ctx, items)?;
+    let filtered = eval_predicates(arena, &filter_expr.predicates, shapes, 0, ctx, items)?;
     Ok(XPathValue::from_sequence(filtered))
 }
 
@@ -2255,6 +2274,7 @@ fn unwrap_operand(arena: &AstArena, mut id: AstNodeId) -> AstNodeId {
 
 /// The [`Positional`] shapes of the predicates of one step or filter
 /// expression, read once for an evaluation of it, not once per context node.
+#[derive(Debug, Clone)]
 struct PredicateShapes {
     /// The shapes of the first predicates.
     first: [Option<Positional>; PredicateShapes::INLINE],
@@ -2286,6 +2306,43 @@ impl PredicateShapes {
             None => self.rest.get(index - Self::INLINE).copied().flatten(),
         }
     }
+}
+
+/// What an evaluation of a path step or a filter expression would compute
+/// from the tree alone: kept by the arena once the whole expression is bound
+/// ([`keep_steps`]).
+#[derive(Debug, Clone)]
+pub(crate) struct KeptStep {
+    shapes: PredicateShapes,
+    /// A path step's runtime node test, when binding resolved its name test.
+    node_test: Option<NodeTest>,
+}
+
+/// Keep, for every path step and filter expression of `arena`, what an
+/// evaluation would compute from the tree alone. Call once the whole
+/// expression is bound: the arena drops it at its next change.
+pub(crate) fn keep_steps(arena: &mut AstArena) {
+    let mut kept = Vec::new();
+    for id in 0..arena.len() as AstNodeId {
+        let (predicates, node_test) = match arena.get(id) {
+            AstNode::PathStep(step) => (
+                &step.predicates,
+                step.resolved_test.as_ref().map(|resolved| {
+                    name_test_for_principal_kind(resolved.clone(), principal_node_kind(step.axis))
+                }),
+            ),
+            AstNode::FilterExpr(filter) if !filter.predicates.is_empty() => {
+                (&filter.predicates, None)
+            }
+            _ => continue,
+        };
+        if predicates.is_empty() && node_test.is_none() {
+            continue;
+        }
+        let shapes = PredicateShapes::of(arena, predicates);
+        kept.push((id, KeptStep { shapes, node_test }));
+    }
+    arena.set_kept_steps(kept);
 }
 
 use std::ops::ControlFlow;
