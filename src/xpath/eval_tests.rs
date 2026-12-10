@@ -7492,3 +7492,251 @@ mod positional_predicate_tests {
         assert_eq!(filtered, whole);
     }
 }
+
+/// A relative path whose one step is a primary expression (a literal, a
+/// variable, a function call, `.`, a parenthesized or filter expression) gives
+/// that expression's value: the same kind of value (`Empty`, `Item`,
+/// `Sequence`) with the same items, as the whole expression and as an operand.
+mod a_path_of_one_primary_expression {
+    use super::*;
+    use crate::types::value::XmlValue;
+    use crate::xpath::api::XPathExpr;
+
+    type Nav = RoXmlNavigator<'static>;
+
+    const DOC: &str = "<r a='x'><c/><c/></r>";
+
+    /// The kind of `value` and its items, a node as its name.
+    fn shape(value: &XPathValue<Nav>) -> String {
+        let text = |items: &[XmlItem<Nav>]| {
+            items
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    XmlItem::Node(node) => format!("<{}>", node.local_name()),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        match value {
+            XPathValue::Empty => "Empty".to_string(),
+            XPathValue::Item(item) => format!("Item {}", text(std::slice::from_ref(item))),
+            XPathValue::Sequence(items) => format!("Sequence {}", text(items)),
+        }
+    }
+
+    /// The element `r` of [`DOC`].
+    fn element_r() -> Nav {
+        let doc: &'static roxmltree::Document<'static> =
+            Box::leak(Box::new(roxmltree::Document::parse(DOC).unwrap()));
+        let mut nav = RoXmlNavigator::new(doc);
+        assert!(nav.move_to_first_child());
+        nav
+    }
+
+    /// `expr` evaluated with `$v` bound to `v`, [`element_r`] as the context
+    /// node and the prefix `xs` in scope; its shape, or its error code.
+    fn evaluate(expr: &str, v: XPathValue<Nav>) -> String {
+        let names = NameTable::new();
+        let mut namespaces = crate::namespace::context::NamespaceContextSnapshot::default();
+        namespaces.bindings.push((
+            names.add("xs"),
+            names.add("http://www.w3.org/2001/XMLSchema"),
+        ));
+        let ctx = XPathContext::new(&names).with_namespaces(namespaces);
+        let compiled = XPathExpr::compile_with_vars(expr, &ctx, &["v"])
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let result = compiled
+            .evaluator(&ctx)
+            .run_with_node_and_setup(Some(element_r()), |eval| {
+                eval.set_variable_by_name("v", v).unwrap();
+            });
+        match result {
+            Ok(value) => shape(&value),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    fn int(i: i64) -> XmlItem<Nav> {
+        XmlItem::Atomic(XmlValue::integer(i.into()))
+    }
+
+    /// The values `$v` is bound to: each kind, and a `Sequence` of no item and
+    /// of one item, which a path gives as `Empty` and `Item`.
+    fn bindings() -> Vec<(&'static str, XPathValue<Nav>)> {
+        vec![
+            ("Empty", XPathValue::Empty),
+            ("Item", XPathValue::Item(int(1))),
+            ("Sequence of none", XPathValue::Sequence(Vec::new())),
+            ("Sequence of one", XPathValue::Sequence(vec![int(1)])),
+            (
+                "Sequence of three",
+                XPathValue::Sequence(vec![int(1), int(2), int(3)]),
+            ),
+            ("node", XPathValue::Item(XmlItem::Node(element_r()))),
+        ]
+    }
+
+    #[test]
+    fn literals_and_parenthesized_sequences_keep_their_kind() {
+        let cases = [
+            ("()", "Empty"),
+            ("(())", "Empty"),
+            ("(7)", "Item 7"),
+            ("(1, 2, 3)", "Sequence 1 2 3"),
+            ("((1, 2), 3)", "Sequence 1 2 3"),
+            ("'s'", "Item s"),
+            ("1.5", "Item 1.5"),
+            (".", "Item <r>"),
+            ("(.)", "Item <r>"),
+            ("(1, 2, 3)[2]", "Item 2"),
+            ("(1, 2, 3)[. > 1]", "Sequence 2 3"),
+            ("(1, 2, 3)[. > 5]", "Empty"),
+            ("reverse((1, 2))", "Sequence 2 1"),
+            ("reverse(())", "Empty"),
+            ("subsequence((1, 2, 3), 2, 1)", "Item 2"),
+            ("subsequence((1, 2, 3), 4)", "Empty"),
+            ("true()", "Item true"),
+            ("xs:integer('4')", "Item 4"),
+            ("1 to 3", "Sequence 1 2 3"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = evaluate(expr, XPathValue::Empty);
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_variable_keeps_its_kind_and_a_sequence_of_one_or_none_is_normalized() {
+        let expected = [
+            ("Empty", "Empty"),
+            ("Item", "Item 1"),
+            ("Sequence of none", "Empty"),
+            ("Sequence of one", "Item 1"),
+            ("Sequence of three", "Sequence 1 2 3"),
+            ("node", "Item <r>"),
+        ];
+        let mut wrong = Vec::new();
+        for ((name, v), (_, want)) in bindings().into_iter().zip(expected) {
+            for expr in ["$v", "($v)", "(($v))"] {
+                let got = evaluate(expr, v.clone());
+                if got != want {
+                    wrong.push(format!("{expr} with {name}: {got}, expected {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn as_an_operand_the_results_are_the_same() {
+        // One row per expression: the result with each binding of `bindings`.
+        let cases: [(&str, [&str; 6]); 9] = [
+            (
+                "count($v)",
+                ["Item 0", "Item 1", "Item 0", "Item 1", "Item 3", "Item 1"],
+            ),
+            (
+                "count(($v, ()))",
+                ["Item 0", "Item 1", "Item 0", "Item 1", "Item 3", "Item 1"],
+            ),
+            (
+                "$v = 2",
+                [
+                    "Item false",
+                    "Item false",
+                    "Item false",
+                    "Item false",
+                    "Item true",
+                    "error FORG0001",
+                ],
+            ),
+            (
+                "exists($v)",
+                [
+                    "Item false",
+                    "Item true",
+                    "Item false",
+                    "Item true",
+                    "Item true",
+                    "Item true",
+                ],
+            ),
+            (
+                "($v)[1]",
+                ["Empty", "Item 1", "Empty", "Item 1", "Item 1", "Item <r>"],
+            ),
+            (
+                "($v, 9)",
+                [
+                    "Item 9",
+                    "Sequence 1 9",
+                    "Item 9",
+                    "Sequence 1 9",
+                    "Sequence 1 2 3 9",
+                    "Sequence <r> 9",
+                ],
+            ),
+            (
+                "$v + 1",
+                [
+                    "Empty",
+                    "Item 2",
+                    "Empty",
+                    "Item 2",
+                    "error XPTY0004",
+                    "error FORG0001",
+                ],
+            ),
+            (
+                "$v/@a",
+                [
+                    "Empty",
+                    "error XPTY0019",
+                    "Empty",
+                    "error XPTY0019",
+                    "error XPTY0019",
+                    "Item <a>",
+                ],
+            ),
+            ("count(()) + count((1, 2, 3))", ["Item 3"; 6]),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            for ((name, v), want) in bindings().into_iter().zip(expected) {
+                let got = evaluate(expr, v);
+                if got != want {
+                    wrong.push(format!("{expr} with {name}: {got}, expected {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An absolute path and a path of more steps are not one primary
+    /// expression: they keep their own way.
+    #[test]
+    fn absolute_paths_and_longer_paths_are_unchanged() {
+        let cases = [
+            ("/", "Item <>"),
+            ("/r", "Item <r>"),
+            ("./c", "Sequence <c> <c>"),
+            ("(.)/c", "Sequence <c> <c>"),
+            ("(c, c)/..", "Item <r>"),
+            ("(1, 2)/string()", "error XPTY0019"),
+            ("c/(1, 2)", "Sequence 1 2 1 2"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = evaluate(expr, XPathValue::Empty);
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}

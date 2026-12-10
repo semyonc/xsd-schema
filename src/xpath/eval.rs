@@ -1311,6 +1311,16 @@ fn eval_path_expr<N: DomNavigator>(
         )
     });
 
+    // A relative path whose one step is a primary expression is that
+    // expression: its value as it is, with a sequence of no item or one item
+    // given as `from_sequence` gives it, as the loop below would.
+    if first_is_primary && !path_expr.is_absolute && path_expr.steps.len() == 1 {
+        return Ok(match eval_node(arena, path_expr.steps[0], ctx)? {
+            XPathValue::Sequence(items) => XPathValue::from_sequence(items),
+            value => value,
+        });
+    }
+
     // Determine the starting nodes based on path type
     let starting_nodes: Vec<N> = if path_expr.is_absolute {
         // Absolute path: start from document root
