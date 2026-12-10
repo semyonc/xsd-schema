@@ -542,6 +542,23 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   instructions and 3.88 allocations instead of 8,992 and 9.09; from one over
   another table, 7,247 instructions instead of 8,949, with the same
   allocations.
+- XPath: a compiled expression keeps more of what every evaluation worked
+  out again, and an axis step no longer copies the nodes it is given. A
+  decimal or double literal (`1.5`, `2.5e1`) is converted once, when the
+  expression is compiled, as an integer literal already was; a path step
+  keeps with the compiled expression whether its first predicate selects by
+  position, and its node test with its names resolved; and an axis step runs
+  over the nodes it is given where they are instead of copying them into
+  vectors of its own, so that the node a path starts from, the context node
+  or the root, costs no allocation. Every result and every error is the
+  same. Each figure compares the code without and with its own change,
+  through one `XPathSession`, per evaluation, once for each of the 29,975
+  `item` elements of a document, with three namespace prefixes in scope
+  (medians of five runs): `1.5` executes 791 instructions instead of 1,049
+  and `@price > 10.25` 5,781 instead of 6,173; `../item[position() = 1]`
+  5,661 instead of 5,979; `@sku` 2,769 instructions and one allocation
+  instead of 3,375 and two, `self::item` 2,207 and one instead of 2,816 and
+  two, and `../@id` 4,445 and two instead of 5,195 and three.
 
 ## [0.4.0] - 2026-12-05
 
