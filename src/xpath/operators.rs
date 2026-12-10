@@ -4,6 +4,7 @@
 //! and `XmlTypeCode` directly (no ValueProxy layer). See
 //! `XPATH_OPERATORS_DESIGN.md` for the target behavior.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use num_bigint::BigInt;
@@ -27,6 +28,7 @@ use crate::xpath::cast::cast_to;
 use crate::xpath::collation::{self, CollationRef};
 use crate::xpath::context::XPathContext;
 use crate::xpath::error::{XPathError, XPathWarning};
+use crate::xpath::functions::XPathValue;
 use crate::xpath::general_compare;
 use crate::xpath::iterator::{BufferedNodeIterator, XmlItemRef, XmlNodeIterator};
 use crate::xpath::type_info::type_code_to_name;
@@ -334,8 +336,7 @@ fn compare_eq(
     }
 
     if is_string_like(left.type_code) && is_string_like(right.type_code) {
-        let (left_value, right_value) = (left.to_string_value(), right.to_string_value());
-        return collation.equals(&left_value, &right_value);
+        return collation.equals(&stored_text(left), &stored_text(right));
     }
 
     if left.type_code == right.type_code {
@@ -375,11 +376,8 @@ fn compare_gt(
     }
 
     if is_string_like(left.type_code) && is_string_like(right.type_code) {
-        let left_value = left.to_string_value();
-        let right_value = right.to_string_value();
-        return Ok(
-            compare_string_values(&left_value, &right_value, collation)? == Ordering::Greater
-        );
+        let ordering = compare_string_values(&stored_text(left), &stored_text(right), collation)?;
+        return Ok(ordering == Ordering::Greater);
     }
 
     Err(operator_not_defined("op:gt", left, right))
@@ -2419,6 +2417,17 @@ fn civil_from_days(days: i128) -> (i128, u8, u8) {
     (year, m as u8, d as u8)
 }
 
+/// The text of `value` where it is stored, for a value stored as a string (an
+/// `xs:string`, a type derived from it, an untyped value); built by
+/// [`XmlValue::to_string_value`] for any other.
+#[inline]
+fn stored_text(value: &XmlValue) -> Cow<'_, str> {
+    match value.as_string() {
+        Some(text) => Cow::Borrowed(text),
+        None => Cow::Owned(value.to_string_value()),
+    }
+}
+
 pub(super) fn is_string_like(code: XmlTypeCode) -> bool {
     code.is_string_derived() || matches!(code, XmlTypeCode::AnyUri | XmlTypeCode::UntypedAtomic)
 }
@@ -2717,37 +2726,49 @@ pub fn magnitude_relationship_ctx(
     left: &XmlValue,
     right: &XmlValue,
 ) -> Result<(XmlValue, XmlValue), XPathError> {
-    let mut left_result = left.clone();
-    let mut right_result = right.clone();
+    let (left, right) = promote_for_comparison(context, left, right)?;
+    Ok((left.into_owned(), right.into_owned()))
+}
 
-    if left_result.type_code == XmlTypeCode::UntypedAtomic {
+/// [`magnitude_relationship_ctx`] without copies: an operand that is not
+/// converted is borrowed, and an untyped operand's text is read where it is
+/// stored. The rule for the right operand reads the left one's type after
+/// its conversion.
+pub(super) fn promote_for_comparison<'v>(
+    context: &XPathContext,
+    left: &'v XmlValue,
+    right: &'v XmlValue,
+) -> Result<(Cow<'v, XmlValue>, Cow<'v, XmlValue>), XPathError> {
+    let mut left_result = Cow::Borrowed(left);
+    if left.type_code == XmlTypeCode::UntypedAtomic {
         if right.type_code.is_numeric() {
             // Numeric → cast to xs:double
-            let s = left_result.to_string_value();
+            let s = stored_text(left);
             let d = crate::xpath::cast::parse_xsd_double(&s)
-                .ok_or_else(|| XPathError::invalid_cast_value(&s, "xs:double"))?;
-            left_result = XmlValue::double(d);
+                .ok_or_else(|| XPathError::invalid_cast_value(&*s, "xs:double"))?;
+            left_result = Cow::Owned(XmlValue::double(d));
         } else if is_string_like(right.type_code) {
             // String-like → cast to xs:string
-            left_result = XmlValue::string(left_result.to_string_value());
+            left_result = Cow::Owned(XmlValue::string(stored_text(left).into_owned()));
         } else if right.type_code != XmlTypeCode::UntypedAtomic {
             // Other typed value → cast to primitive base type
             let primitive_type =
                 get_primitive_base_type(context.schema_set, right.schema_type, right.type_code);
-            left_result = cast_to_primitive_ctx(context, &left_result, primitive_type)?;
+            left_result = Cow::Owned(cast_to_primitive_ctx(context, left, primitive_type)?);
         }
     }
 
-    if right_result.type_code == XmlTypeCode::UntypedAtomic {
+    let mut right_result = Cow::Borrowed(right);
+    if right.type_code == XmlTypeCode::UntypedAtomic {
         if left_result.type_code.is_numeric() {
             // Numeric → cast to xs:double
-            let s = right_result.to_string_value();
+            let s = stored_text(right);
             let d = crate::xpath::cast::parse_xsd_double(&s)
-                .ok_or_else(|| XPathError::invalid_cast_value(&s, "xs:double"))?;
-            right_result = XmlValue::double(d);
+                .ok_or_else(|| XPathError::invalid_cast_value(&*s, "xs:double"))?;
+            right_result = Cow::Owned(XmlValue::double(d));
         } else if is_string_like(left_result.type_code) {
             // String-like → cast to xs:string
-            right_result = XmlValue::string(right_result.to_string_value());
+            right_result = Cow::Owned(XmlValue::string(stored_text(right).into_owned()));
         } else if left_result.type_code != XmlTypeCode::UntypedAtomic {
             // Other typed value → cast to primitive base type
             let primitive_type = get_primitive_base_type(
@@ -2755,7 +2776,7 @@ pub fn magnitude_relationship_ctx(
                 left_result.schema_type,
                 left_result.type_code,
             );
-            right_result = cast_to_primitive_ctx(context, &right_result, primitive_type)?;
+            right_result = Cow::Owned(cast_to_primitive_ctx(context, right, primitive_type)?);
         }
     }
 
@@ -2972,6 +2993,243 @@ pub fn general_le(left: &XmlValue, right: &XmlValue) -> Result<bool, XPathError>
 // Iterator-based general comparisons (Cartesian product semantics)
 // ============================================================================
 
+/// The one item of `value`, if it holds exactly one.
+#[inline]
+pub(crate) fn single_item<N: DomNavigator>(value: &XPathValue<N>) -> Option<XmlItemRef<'_, N>> {
+    match value {
+        XPathValue::Item(item) => Some(XmlItemRef::from_item(item)),
+        XPathValue::Sequence(items) if items.len() == 1 => Some(XmlItemRef::from_item(&items[0])),
+        _ => None,
+    }
+}
+
+/// The general comparison `left OP right` of one item with one item, as the
+/// pairwise loops below answer it, without their iterators and buffers.
+///
+/// The left item is atomized first, then the right one; a nilled element
+/// gives false and leaves the other item unatomized. The pair is then
+/// promoted ([`magnitude_relationship_ctx`]) and compared as the loops
+/// compare it ([`pair_holds`]). For `=` and `!=` an "operator not defined"
+/// error of the pair is the result, as the loops return it when no pair
+/// compared true.
+///
+/// An item of a list type stands for its members, and is atomized once: the
+/// members are compared with the other operand's values pair by pair, in the
+/// loops' order and by their rules ([`compare_pairs`]). After a left list
+/// with no member the right item is not atomized, as the loops reach it only
+/// with a member. Only a product of two lists that is too long for the first
+/// pairs to decide goes to the loops, already atomized, for their index.
+///
+/// `Ok(None)`, with nothing decided, for an operator that is not a general
+/// comparison: the caller then takes the loops. XPath 1.0 compatibility mode
+/// is the caller's to exclude.
+pub(crate) fn general_compare_single_items<N: DomNavigator>(
+    kind: BinaryOpKind,
+    context: &XPathContext,
+    left: XmlItemRef<'_, N>,
+    right: XmlItemRef<'_, N>,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<Option<bool>, XPathError> {
+    if !matches!(
+        kind,
+        BinaryOpKind::GeneralEq
+            | BinaryOpKind::GeneralNe
+            | BinaryOpKind::GeneralLt
+            | BinaryOpKind::GeneralLe
+            | BinaryOpKind::GeneralGt
+            | BinaryOpKind::GeneralGe
+    ) {
+        return Ok(None);
+    }
+    let Some(left_value) = atomize_item(left)? else {
+        return Ok(Some(false));
+    };
+    if atomize::is_packed_list(&left_value) {
+        return general_compare_list(kind, context, left_value, right, collation, tz);
+    }
+    let Some(right_value) = atomize_item(right)? else {
+        return Ok(Some(false));
+    };
+    if atomize::is_packed_list(&right_value) {
+        let left = std::slice::from_ref(&left_value);
+        let right = atoms(right_value);
+        return compare_pairs(kind, context, left, &right, usize::MAX, collation, tz);
+    }
+    let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
+    pair_holds(kind, &l, &r, collation, tz).map(Some)
+}
+
+/// Whether the promoted pair `l`, `r` stands in the relation of the general
+/// comparison `kind`, as the loops below decide it for one pair: `<=` and
+/// `>=` as "equal, or less / greater", an equality that is not defined
+/// falling through to the ordering; `!=` as "not `eq`".
+#[inline]
+fn pair_holds(
+    kind: BinaryOpKind,
+    l: &XmlValue,
+    r: &XmlValue,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<bool, XPathError> {
+    let equal_or = |ordered: fn(
+        &XmlValue,
+        &XmlValue,
+        CollationRef<'_>,
+        TimezoneOffset,
+    ) -> Result<bool, XPathError>| {
+        match value_eq_collated(l, r, collation, tz) {
+            Ok(true) => Ok(true),
+            Ok(false) => ordered(l, r, collation, tz),
+            Err(err) if is_operator_not_defined(&err) => ordered(l, r, collation, tz),
+            Err(err) => Err(err),
+        }
+    };
+    match kind {
+        BinaryOpKind::GeneralEq => value_eq_collated(l, r, collation, tz),
+        BinaryOpKind::GeneralNe => value_eq_collated(l, r, collation, tz).map(|eq| !eq),
+        BinaryOpKind::GeneralLt => value_lt_collated(l, r, collation, tz),
+        BinaryOpKind::GeneralGt => value_gt_collated(l, r, collation, tz),
+        BinaryOpKind::GeneralLe => equal_or(value_lt_collated),
+        _ => equal_or(value_gt_collated),
+    }
+}
+
+/// [`general_compare_single_items`] for a left item that atomized to the
+/// packed list `left_value`.
+#[inline(never)]
+fn general_compare_list<N: DomNavigator>(
+    kind: BinaryOpKind,
+    context: &XPathContext,
+    left_value: XmlValue,
+    right: XmlItemRef<'_, N>,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<Option<bool>, XPathError> {
+    let left = atoms(left_value);
+    if left.is_empty() {
+        return Ok(Some(false));
+    }
+    let Some(right_value) = atomize_item(right)? else {
+        return Ok(Some(false));
+    };
+    if !atomize::is_packed_list(&right_value) {
+        let right = std::slice::from_ref(&right_value);
+        return compare_pairs(kind, context, &left, right, usize::MAX, collation, tz);
+    }
+    // Two lists. A long product of `=` or `!=` that the first pairs do not
+    // decide goes to the index the loops would consult, and then on from the
+    // first pair not compared, as the loops would go on from the start: no
+    // pair is compared twice.
+    let right = atoms(right_value);
+    if !matches!(kind, BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe) {
+        return compare_pairs(kind, context, &left, &right, usize::MAX, collation, tz);
+    }
+    let mut pairs = Pairs::new(kind);
+    if let Some(result) = pairs.compare(context, &left, &right, INDEX_AFTER_PAIRS, collation, tz)? {
+        return Ok(Some(result));
+    }
+    let indexed = match kind {
+        BinaryOpKind::GeneralEq => {
+            general_compare::try_indexed_eq_atoms(context, &left, &right, collation, tz)
+        }
+        _ => general_compare::try_indexed_ne_atoms(&left, &right, collation, tz),
+    };
+    if let Some(result) = indexed {
+        return result.map(Some);
+    }
+    pairs.compare(context, &left, &right, usize::MAX, collation, tz)
+}
+
+/// The atomic values `value` stands for: the members of a packed list, or
+/// the value itself.
+fn atoms(value: XmlValue) -> Vec<XmlValue> {
+    match atomize::unpack_list(value) {
+        Ok(members) => members.into_vec(),
+        Err(value) => vec![value],
+    }
+}
+
+/// The general comparison of two atomized operands, pair by pair in the
+/// row-major order of the loops below and with their rules: the first pair
+/// that holds decides; for `=` and `!=` a pair whose operator is not defined
+/// is held back and raised only if no pair holds (see [`general_eq_scan`]),
+/// for the other operators any error of a pair is raised at once.
+///
+/// `Ok(None)` when `budget` pairs were compared and none decided the
+/// comparison, as [`general_eq_scan`] answers it; never with a budget of
+/// `usize::MAX`.
+fn compare_pairs(
+    kind: BinaryOpKind,
+    context: &XPathContext,
+    left: &[XmlValue],
+    right: &[XmlValue],
+    budget: usize,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<Option<bool>, XPathError> {
+    Pairs::new(kind).compare(context, left, right, budget, collation, tz)
+}
+
+/// The walk of [`compare_pairs`] that can stop at a budget and go on later
+/// from the first pair it has not compared, with the error it holds back.
+struct Pairs {
+    kind: BinaryOpKind,
+    /// How many pairs have been compared, row by row.
+    compared: usize,
+    deferred: Option<XPathError>,
+}
+
+impl Pairs {
+    fn new(kind: BinaryOpKind) -> Self {
+        Self {
+            kind,
+            compared: 0,
+            deferred: None,
+        }
+    }
+
+    /// Compare at most `budget` more pairs, as [`compare_pairs`] answers.
+    fn compare(
+        &mut self,
+        context: &XPathContext,
+        left: &[XmlValue],
+        right: &[XmlValue],
+        budget: usize,
+        collation: CollationRef<'_>,
+        tz: TimezoneOffset,
+    ) -> Result<Option<bool>, XPathError> {
+        let holds_back = matches!(self.kind, BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe);
+        if !right.is_empty() {
+            let mut remaining = budget;
+            let (row, column) = (self.compared / right.len(), self.compared % right.len());
+            for (index, left_value) in left.iter().enumerate().skip(row) {
+                let from = if index == row { column } else { 0 };
+                for right_value in &right[from..] {
+                    if remaining == 0 {
+                        return Ok(None);
+                    }
+                    remaining -= 1;
+                    self.compared += 1;
+                    let (l, r) = promote_for_comparison(context, left_value, right_value)?;
+                    match pair_holds(self.kind, &l, &r, collation, tz) {
+                        Ok(true) => return Ok(Some(true)),
+                        Ok(false) => {}
+                        Err(err) if holds_back && is_operator_not_defined(&err) => {
+                            self.deferred.get_or_insert(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        match self.deferred.take() {
+            Some(err) => Err(err),
+            None => Ok(Some(false)),
+        }
+    }
+}
+
 pub fn general_eq_iter<I1, I2>(
     context: &XPathContext,
     left: &I1,
@@ -3103,7 +3361,7 @@ where
                 return Ok(None);
             }
             remaining -= 1;
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_eq_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(Some(true)),
@@ -3225,7 +3483,7 @@ where
                 return Ok(None);
             }
             remaining -= 1;
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_eq_collated(&l, &r, collation, tz) {
                 Ok(true) => continue,
@@ -3283,7 +3541,7 @@ where
         let mut right_atoms = AtomCursor::new(right_buf.clone());
 
         while let Some(right_value) = right_atoms.next_atom()? {
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_lt_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(true),
@@ -3334,7 +3592,7 @@ where
         let mut right_atoms = AtomCursor::new(right_buf.clone());
 
         while let Some(right_value) = right_atoms.next_atom()? {
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_eq_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(true),
@@ -3392,7 +3650,7 @@ where
         let mut right_atoms = AtomCursor::new(right_buf.clone());
 
         while let Some(right_value) = right_atoms.next_atom()? {
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_gt_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(true),
@@ -3443,7 +3701,7 @@ where
         let mut right_atoms = AtomCursor::new(right_buf.clone());
 
         while let Some(right_value) = right_atoms.next_atom()? {
-            let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+            let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
 
             match value_eq_collated(&l, &r, collation, tz) {
                 Ok(true) => return Ok(true),

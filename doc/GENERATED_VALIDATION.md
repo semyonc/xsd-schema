@@ -45,6 +45,7 @@ The rest of this guide:
 - more of the build script: [two schemas and chosen
   roots](#two-schemas-and-chosen-roots), [XSD 1.1](#xsd-11), [the generator's
   report](#what-the-tables-cover-the-generators-report);
+- without a build script: [a plan built at start-up](#a-plan-built-at-start-up);
 - what can go wrong: [the build fails](#when-the-build-fails), [the schema does
   not compile at run time](#when-the-schema-does-not-compile-at-run-time);
 - reference: [coverage](#coverage), [the embedded schema
@@ -54,7 +55,11 @@ The rest of this guide:
 
 It is for a program whose schemas are known when it is built: a service that
 accepts one family of messages, a batch job over invoice files, a gateway that
-filters documents before they reach the rest of a system.
+filters documents before they reach the rest of a system. A program that reads
+its schema when it starts, rather than when it is built, can build the same
+tables then ([a plan built at start-up](#a-plan-built-at-start-up)): what this
+guide says of the tables, what they answer and what they cover, holds for it;
+the build script and the module's `validate` and `with_schema_set` do not.
 
 It is not for:
 
@@ -599,7 +604,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The report of the order module lists the documents it embeds, what the tables
-leave to the dynamic validator, and the pattern facets that got a table:
+leave to the dynamic validator, and the distinct pattern steps with a table
+and without one (the patterns of one restriction step are one step, counted
+once however many types share it):
 
 <!-- shown; the fixture's tests/guide.rs checks it -->
 ```text
@@ -614,7 +621,7 @@ schema documents (5):
 
 not covered (0): a document that needs one of these is left to the dynamic validator
 
-pattern facets: 2 with a table, 0 without:
+pattern steps: 2 with a table, 0 without:
 ```
 
 Here the tables cover everything the order schema uses. For a schema that
@@ -623,6 +630,197 @@ declaration, such as `value type Code: Uncovered (union of QName)`: a
 document that needs it takes the fallback. The XML namespace's schema
 document (`embedded://xml.xsd`) comes with this crate, for the `xml:lang`
 attribute the order schema imports.
+
+## A plan built at start-up
+
+A program that reads its schema when it starts, from files deployed beside it
+or named in its configuration, has no build script to compile it. It can build
+the same tables when it starts, from the `SchemaSet` it compiled, with
+`plan-build` on the dependency (and `xsd11` for an XSD 1.1 schema):
+
+```toml
+[dependencies]
+xsd-schema = { version = "0.4.1", features = ["plan-build"] }
+```
+
+`plan-build` brings the crate `regex-automata`, which builds the tables of the
+pattern facets.
+
+```rust
+# #[cfg(feature = "plan-build")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use xsd_schema::plan::{Plan, Scratch, Verdict};
+use xsd_schema::validation::{
+    drive_quick_xml_bytes, CollectingValidationSink, SchemaValidator, SchemaValidity,
+    ValidationFlags,
+};
+use xsd_schema::SchemaSetBuilder;
+
+// At start-up: the schema, then its tables.
+let schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        targetNamespace="urn:example:order" elementFormDefault="qualified">
+      <xs:element name="order">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="qty" type="xs:positiveInteger"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>"#;
+let set = SchemaSetBuilder::new()
+    .add_source(schema, "file:///etc/orders/order.xsd")?
+    .compile()?
+    .into_schema_set();
+let (plan, report) = Plan::build_for_roots(&set, &[("urn:example:order", "order")])?;
+for line in report.uncovered() {
+    eprintln!("left to the dynamic validator: {line}");
+}
+let validator = SchemaValidator::new(&set, ValidationFlags::default());
+
+// Each document: the tables, and the dynamic validator where they do not answer.
+let accept = |document: &[u8], scratch: &mut Scratch| -> bool {
+    if plan.check(document, scratch) == Verdict::Valid {
+        return true;
+    }
+    let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+    let mut runtime = validator.start_run(CollectingValidationSink {
+        errors: &mut errors,
+        warnings: &mut warnings,
+    });
+    let outcome = drive_quick_xml_bytes(document, &mut runtime, &set);
+    drop(runtime);
+    matches!(outcome, Ok(o) if o.root_validity == Some(SchemaValidity::Valid)) && errors.is_empty()
+};
+
+let mut scratch = Scratch::new();
+assert!(accept(b"<order xmlns='urn:example:order'><qty>2</qty></order>", &mut scratch));
+assert!(!accept(b"<order xmlns='urn:example:order'><qty>0</qty></order>", &mut scratch));
+# Ok(())
+# }
+# #[cfg(not(feature = "plan-build"))]
+# fn main() {}
+```
+
+`Plan::build(&set)` builds the tables of every global element;
+`Plan::build_for_roots` those of the roots given, as `root` does for a module:
+a document with another root answers `Unknown`. Both return a `PlanReport`
+beside the plan, the generator's report without its list of documents:
+`uncovered()` has a line for each type, declaration or check the tables leave
+to the dynamic validator, `patterns_built()` counts the distinct pattern steps
+with a table and `patterns_refused()` has a line for each one without (a step
+is the patterns of one restriction, counted once however many types share it). A `PlanError` says
+why no plan was built: no root given, a root that is no global element of the
+set (each one is named), or an XSD 1.1 set in a build without `xsd11`, which is
+refused, as a module for XSD 1.1 is in such a build, rather than given tables
+that answer `Unknown` for everything.
+
+`plan.check` answers as a module's `check` does ([the fast path by
+hand](#the-fast-path-by-hand)): `Valid` only for a document that the dynamic
+validator of this build accepts over the set the plan was built from, with
+`ValidationFlags::default()` (for XSD 1.1, also `PROCESS_ASSERTIONS`) and the
+default `ParseLimits`; `Unknown` for every other, which means "ask the dynamic
+validator". A plan has no `validate`: the program has the set, and runs the
+dynamic validator itself, as above, where its errors are.
+
+Three things to keep in mind:
+
+- **The same set.** The plan does not borrow the set it was built from (a plan
+  is `Send` and `Sync`; a `SchemaSet` is `Send` but not `Sync`), so nothing
+  stops a program from running the dynamic validator over another set: one
+  compiled from other documents, or the same set changed after the plan was
+  built. The plan's `Valid` would then be about a schema the program no longer
+  validates against. Build the plan right after compiling the set, and keep
+  the two together.
+- **Other flags and limits.** A program that validates with other flags
+  (`STRICT_MODE`, `ALLOW_XML_ATTRIBUTES`) does not take `check`'s `Valid` as
+  its verdict. `check` reads with the default `ParseLimits`, which bound
+  nothing: a program that bounds its input applies its limits itself, before
+  `check` or in its own run of the dynamic validator, as with a module ([what
+  `validate` decides](#what-validate-decides)).
+- **Threads.** One plan serves every thread: share it by reference or in an
+  `Arc`, with a `Scratch` per thread or task (one `Scratch` serves every plan
+  and every module). The dynamic validator needs a `SchemaSet` in each thread
+  that falls back: compile one per worker, from the same documents, as a
+  generated module does.
+
+### What a plan costs
+
+Building the tables costs time and memory at start-up, and each document
+they answer pays some of it back: it costs `check` instead of the dynamic
+validator. Measured on the machine of the [table
+above](#what-it-gives-and-what-it-costs) (a release build with `plan-build`
+and without `xsd11`), on the schema of the example and on the schemas and
+documents of that table, all of which the tables answer `Valid`:
+
+| | The example | NF-e 4.00 | FatturaPA 1.2 | UBL 2.1 Invoice |
+| --- | ---: | ---: | ---: | ---: |
+| Compiling the `SchemaSet` | 0.04–0.06 ms | 13.2–13.3 ms | 2.8–2.9 ms | 29.3–29.8 ms |
+| `Plan::build_for_roots`, one root | 0.03–0.05 ms | 152–153 ms | 2.5 ms | 15.1–15.3 ms |
+| Pattern steps with a table | 0 | 85 | 30 | 0 |
+| Heap the plan holds | 0.6 KB | 1.01 MB | 0.14 MB | 0.73 MB |
+| Heap at its highest while the plan is built, above the start | 16 KB | 7.5 MB | 1.07 MB | 3.2 MB |
+| Heap the compiled set holds, for comparison | 0.11 MB | 15.3 MB | 1.50 MB | 13.5 MB |
+| Small document | 53 B | 12 KB | 5.8 KB | 19.6 KB |
+| `plan.check` of it | 0.3 µs | 0.050–0.053 ms | 0.018 ms | 0.057 ms |
+| The dynamic validator over it | 1.4 µs | 0.335 ms | 0.050 ms | 0.213 ms |
+| **The plan has paid for itself after** | **20–44 documents** | **544–624** | **79–81** | **98–107** |
+| Large document | | 762 KB | 324 KB | 1.88 MB |
+| `plan.check` of it | | 3.85–3.86 ms | 1.00–1.01 ms | 5.39–5.41 ms |
+| The dynamic validator over it | | 25.6–25.7 ms | 2.64–2.65 ms | 19.9 ms |
+| **The plan has paid for itself after** | | **8–9 documents** | **2** | **2** |
+
+How the figures were taken. A time range is the fastest and the median run:
+the set was compiled 22 times and each plan built 11 times, each time over a
+freshly compiled set; `check` and the dynamic validator (a `SchemaValidator`
+made once, then a run per document, as in the example) ran in 9 batches of at
+least 150 ms each, after three warm-up calls. The heap rows come from a
+counting allocator: what dropping the plan frees, how much the heap grew while
+the set was compiled, and the highest the heap rose above its level when
+a build over the set started (the higher of `Plan::build` and
+`build_for_roots`, which differ by at most 0.5 MB). That build also leaves in the set the facets
+it computed for the simple types (0.89 MB for NF-e, whose set then holds 16.1
+MB; 0.16 MB for FatturaPA, whose set then holds 1.65 MB), which the dynamic
+validator computes and keeps too as it meets them. A plan has paid for itself
+after the build divided by what each document saves (the dynamic validator
+less `check`), rounded up: one end of a range from the median times, the other
+from instruction counts (`/usr/bin/time -l`, the difference between a process
+that runs the operation a number of times and one that runs it none), which
+decide where two times are within a few percent. `Plan::build`, every global
+element, costs the same as `build_for_roots` for these schemas (within 1 % of
+instructions), its plan answers as fast, and it holds at most 13 KB more (the
+entries of UBL's 1,621 global elements).
+
+So a plan of one of these schemas has paid for itself after about a hundred
+documents the size of an invoice, or some 600 for NF-e, whose build takes more
+than ten times its compile; over large documents, after a few. A document the
+tables leave to the dynamic validator saves nothing: it costs `check` up to
+where it stopped, on top of the dynamic validation. A program that validates
+fewer documents of a schema than that in its lifetime is better served by the
+dynamic validator alone.
+
+`plan-build` also makes the program larger: it brings the plan builder and
+`regex-automata`. The sample project
+([`examples/generated-validation`](../examples/generated-validation): `check`
+with the order schema's generated module, then `validate`) and the same
+program with `plan-build` instead of `plan`, which reads the schema when it
+starts and builds its plan with `Plan::build`, measure as follows. For
+comparison, the same program with neither feature validates with the dynamic
+validator alone:
+
+| Release binary | Dynamic validator alone | Generated module (`plan`) | Plan built at start-up (`plan-build`) |
+| --- | ---: | ---: | ---: |
+| `cargo build --release` | 5.29 MB | 5.34 MB | 5.91 MB (+0.57 MB) |
+| with `strip = true` | 4.25 MB | 4.30 MB | 4.74 MB (+0.44 MB) |
+
+So the plan built at start-up adds about 10 % to the program; the generated
+module, whose tables are statics, adds 52 KB to the dynamic validator. How
+the figures were taken: the size of each binary file, built by Rust 1.99.1 for
+`aarch64-apple-darwin` (Mach-O; other targets differ) with Cargo's default
+release profile, which keeps the symbols and drops the debug information
+(Cargo 1.77 and later), and again with `strip = true` set for the release
+profile; no `lto`, one build directory. The three programs read the same
+schema and documents and answer the same; the increase in parentheses is over
+the generated module.
 
 ## When the build fails
 
@@ -790,7 +988,8 @@ hold.
 ## Where the examples are compiled
 
 - The `build.rs` blocks are compiled as doctests of this crate (with the
-  `codegen` feature).
+  `codegen` feature), and the plan built at start-up is run as one (with the
+  `plan-build` feature).
 - The Rust blocks marked in this file's source as compiled in the fixture are
   in `tests/codegen-fixture/tests/guide.rs` and `guide_v11.rs` of the
   repository, a crate with a real build script, whose tests run them; a test of

@@ -27,6 +27,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use num_bigint::BigInt;
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use super::validators::is_valid_xsd_decimal_lexical;
@@ -55,8 +56,8 @@ const MAX_DECIMAL_DIGITS: &str = "79228162514264337593543950335";
 ///
 /// Normalized, so derived equality is value equality: `int` has no leading
 /// zeros (it is empty when the magnitude is below one), `frac` has no trailing
-/// zeros, and zero is never negative.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// zeros, and zero is never negative. `Hash` agrees with that equality.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ExactDecimal {
     negative: bool,
     int: String,
@@ -265,6 +266,10 @@ impl ExactDecimal {
 
     /// The nearest `f64` (Rust's float parser rounds correctly), `±INF`
     /// beyond its range — F&O §17.1.3.2 casting `xs:decimal` to `xs:double`.
+    ///
+    /// Through the text: it is read for a value `Decimal` cannot hold, a scale
+    /// above 28 or a mantissa of 2^96 or more, where no direct conversion is
+    /// exact by construction (see [`decimal_to_f64`]).
     pub(crate) fn to_f64(&self) -> f64 {
         self.to_string().parse().unwrap_or(f64::NAN)
     }
@@ -326,6 +331,70 @@ impl fmt::Display for ExactDecimal {
             write!(f, ".{}", self.frac)?;
         }
         Ok(())
+    }
+}
+
+// ── xs:integer and xs:decimal as xs:double ───────────────────────────────
+//
+// Each conversion gives the double the number's text parses to (Rust's float
+// parser rounds to nearest, ties to even), without writing the text where a
+// direct conversion is exact by construction.
+
+/// `10^0` … `10^22`: every power of ten a double holds exactly (`5^22 < 2^53`).
+const EXACT_POWERS_OF_TEN: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Every integer of at most this magnitude, `2^53`, is a double.
+const EXACT_DOUBLE_INTEGER: u128 = 1 << 53;
+
+/// The double nearest to an `xs:decimal`, ties to even (F&O §17.1.3.2,
+/// casting `xs:decimal` to `xs:double`).
+///
+/// `Decimal::to_f64` is not documented to round correctly for a 96-bit
+/// mantissa and is not used. A value `m / 10^s` with `|m| ≤ 2^53` and
+/// `s ≤ 22` is the quotient of two doubles that are both exact, and the
+/// division rounds that quotient once, to the nearest double. Any other value
+/// goes through its text.
+pub(crate) fn decimal_to_f64(value: &Decimal) -> f64 {
+    let magnitude = value.mantissa().unsigned_abs();
+    match EXACT_POWERS_OF_TEN.get(value.scale() as usize) {
+        Some(&power) if magnitude <= EXACT_DOUBLE_INTEGER => {
+            let quotient = magnitude as f64 / power;
+            // The sign apart, so that a negative zero stays one, as `-0` parses.
+            if value.is_sign_negative() {
+                -quotient
+            } else {
+                quotient
+            }
+        }
+        _ => value.to_string().parse().unwrap_or(f64::NAN),
+    }
+}
+
+/// The double nearest to an `xs:integer`, ties to even (F&O §17.1.3.2,
+/// casting `xs:integer` to `xs:double`).
+///
+/// An integer that fits an `i128` is cast: Rust rounds an integer cast to a
+/// float to nearest, ties to even. `BigInt::to_f64` is not used: it rounds
+/// ties to even only from num-bigint 0.4.4, and the manifest admits 0.4.0.
+/// A larger integer goes through its text.
+pub(crate) fn integer_to_f64(value: &BigInt) -> f64 {
+    match value.to_i128() {
+        Some(small) => small as f64,
+        None => value.to_string().parse().unwrap_or(f64::NAN),
+    }
+}
+
+/// An `xs:integer` as a `Decimal` of scale 0, when its magnitude is at most
+/// `Decimal::MAX` (2^96 − 1); otherwise what its text parses to.
+pub(crate) fn integer_to_decimal(value: &BigInt) -> Option<Decimal> {
+    match value.to_i128() {
+        Some(small) if small.unsigned_abs() <= MAX_MANTISSA => {
+            Some(Decimal::from_i128_with_scale(small, 0))
+        }
+        _ => value.to_string().parse().ok(),
     }
 }
 
@@ -703,5 +772,303 @@ mod tests {
             Some(Ordering::Greater)
         );
         assert_eq!(decimal_values_equal(&big, &XmlValue::string("1")), None);
+    }
+
+    // ── xs:integer and xs:decimal as xs:double ───────────────────────────
+    //
+    // The reference is the double the number's text parses to: Rust's float
+    // parser rounds correctly (to nearest, ties to even), and every one of
+    // these conversions was written that way.
+
+    fn parsed_bits(text: &str) -> Option<u64> {
+        text.parse::<f64>().ok().map(f64::to_bits)
+    }
+
+    /// A small xorshift generator: the same sequence on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Integers around every place a conversion to a double can go wrong:
+    /// 2^53 and the next powers, 10^22 and 10^23, the end of the double
+    /// range, values half-way between two doubles far above 2^53 and one
+    /// either side of them (only the low bits tell those apart), each also
+    /// negated; then random integers of up to 1,152 bits.
+    fn integers_for_doubles() -> Vec<BigInt> {
+        let two = BigInt::from(2);
+        let ten = BigInt::from(10);
+        let mut values: Vec<BigInt> = [0i64, 1, 7, 1_000_000, i64::MAX]
+            .into_iter()
+            .map(BigInt::from)
+            .collect();
+        for base in [
+            two.pow(53),
+            two.pow(54),
+            two.pow(63),
+            two.pow(64),
+            two.pow(96),
+            ten.pow(22),
+            ten.pow(23),
+            two.pow(1023),
+            two.pow(1024),
+            ten.pow(308),
+            ten.pow(309),
+        ] {
+            for delta in -3i32..=3 {
+                values.push(&base + delta);
+            }
+        }
+        for k in [1u32, 11, 64, 100, 900] {
+            for odd in [1i32, 3] {
+                let tie = (two.pow(53) + odd) * two.pow(k);
+                values.push(&tie - 1);
+                values.push(&tie + 1);
+                values.push(tie);
+            }
+        }
+        // The largest double, and the integer half an ulp above it, which
+        // rounds up to infinity.
+        let largest = (two.pow(53) - 1) * two.pow(971);
+        let half_way_to_infinity = (two.pow(54) - 1) * two.pow(970);
+        values.push(&half_way_to_infinity - 1);
+        values.push(half_way_to_infinity);
+        values.push(largest);
+        for power in [126u32, 127, 128] {
+            for delta in -1i32..=1 {
+                values.push(two.pow(power) + delta);
+            }
+        }
+        values.push(BigInt::from(i128::MAX));
+        values.push(BigInt::from(i128::MIN));
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2000 {
+            let digits: Vec<u32> = (0..=rng.below(36)).map(|_| rng.next() as u32).collect();
+            let mut value = BigInt::from_slice(num_bigint::Sign::Plus, &digits);
+            // Short runs of zero or one bits make ties and near-ties likely.
+            if rng.below(2) == 0 {
+                value >>= rng.below(64) as usize;
+                value <<= rng.below(64) as usize;
+            }
+            values.push(value);
+        }
+        let negated: Vec<BigInt> = values.iter().map(|v| -v).collect();
+        values.extend(negated);
+        values
+    }
+
+    #[test]
+    fn integers_become_the_double_of_their_text() {
+        for i in integers_for_doubles() {
+            let want = parsed_bits(&i.to_string());
+            let value = XmlValue::integer(i.clone());
+            assert_eq!(value.as_double().map(f64::to_bits), want, "as_double {i}");
+            #[cfg(feature = "xsd11")]
+            assert_eq!(
+                Some(crate::xpath::atomize::to_number(&value).to_bits()),
+                want,
+                "to_number {i}"
+            );
+        }
+    }
+
+    /// Decimals around the same places — 28 digits at scale 28, `Decimal`'s
+    /// extremes, 2^53 and the values half-way between two doubles there, a
+    /// scale of 22 and 23, zeros with a sign and a scale — and random
+    /// mantissas of every size `Decimal` holds at every scale.
+    fn decimals_for_doubles() -> Vec<Decimal> {
+        let mut values: Vec<Decimal> = [
+            "0.1",
+            "0.3",
+            "0.5",
+            "1",
+            "1.5",
+            "2.5",
+            "-2.75",
+            "0.30000000000000004",
+            "12345678901234.5",
+            "123456789012345.678",
+            "9007199254740991",
+            "9007199254740992",
+            "9007199254740993",
+            "-9007199254740993",
+            "4503599627370496.5",
+            "4503599627370496.4999999",
+            "4503599627370496.5000001",
+            "900719925474099.3",
+            "0.0000000000000000000000000001",
+            "7.9228162514264337593543950335",
+            "-7.9228162514264337593543950335",
+            "79228162514264337593543950335",
+            "-79228162514264337593543950335",
+            "0.0000000000000000000001",
+            "0.00000000000000000000001",
+            "1.0000000000000000000001",
+            "10000000000000000000000",
+            "100000000000000000000000",
+            "0",
+            "0.00",
+            "-0",
+            "-0.000",
+        ]
+        .into_iter()
+        .map(|s| Decimal::from_str(s).unwrap_or_else(|e| panic!("{s}: {e}")))
+        .collect();
+        // The edge of the direct conversion: mantissas 2^53 − 1, 2^53 and
+        // 2^53 + 1 at every scale, either sign.
+        for mantissa in [(1i128 << 53) - 1, 1 << 53, (1 << 53) + 1] {
+            for scale in 0..=28 {
+                values.push(Decimal::from_i128_with_scale(mantissa, scale));
+                values.push(Decimal::from_i128_with_scale(-mantissa, scale));
+            }
+        }
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..20000 {
+            let bits = [20u64, 53, 54, 64, 96][rng.below(5) as usize];
+            let mut mantissa =
+                (u128::from(rng.next()) << 64 | u128::from(rng.next())) >> (128 - bits);
+            if bits == 53 {
+                mantissa >>= rng.below(50);
+            }
+            let scale = rng.below(29) as u32;
+            let signed = if rng.below(2) == 0 {
+                mantissa as i128
+            } else {
+                -(mantissa as i128)
+            };
+            values.push(Decimal::from_i128_with_scale(signed, scale));
+        }
+        values
+    }
+
+    #[test]
+    fn decimals_become_the_double_of_their_text() {
+        for d in decimals_for_doubles() {
+            let want = parsed_bits(&d.to_string());
+            let value = XmlValue::decimal(d);
+            assert_eq!(value.as_double().map(f64::to_bits), want, "as_double {d}");
+            #[cfg(feature = "xsd11")]
+            assert_eq!(
+                Some(crate::xpath::atomize::to_number(&value).to_bits()),
+                want,
+                "to_number {d}"
+            );
+        }
+    }
+
+    /// `as_decimal` of an `xs:integer` is the `Decimal` its text parses to:
+    /// the same mantissa and scale, and none beyond `Decimal`'s range.
+    #[test]
+    fn integers_become_the_decimal_of_their_text() {
+        let two = BigInt::from(2);
+        let ten = BigInt::from(10);
+        let mut values: Vec<BigInt> = vec![
+            BigInt::from(0),
+            BigInt::from(1),
+            BigInt::from(i128::MAX),
+            BigInt::from(i128::MIN),
+            two.pow(127),
+            two.pow(200),
+        ];
+        for base in [
+            two.pow(96),
+            ten.pow(28),
+            ten.pow(29),
+            two.pow(64),
+            two.pow(53),
+        ] {
+            for delta in -2i32..=2 {
+                values.push(&base + delta);
+            }
+        }
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        for _ in 0..2000 {
+            let digits: Vec<u32> = (0..=rng.below(4)).map(|_| rng.next() as u32).collect();
+            values.push(BigInt::from_slice(num_bigint::Sign::Plus, &digits));
+        }
+        let negated: Vec<BigInt> = values.iter().map(|v| -v).collect();
+        values.extend(negated);
+        for i in values {
+            let want = i
+                .to_string()
+                .parse::<Decimal>()
+                .ok()
+                .map(|d| (d.mantissa(), d.scale()));
+            let got = XmlValue::integer(i.clone())
+                .as_decimal()
+                .map(|d| (d.mantissa(), d.scale()));
+            assert_eq!(got, want, "{i}");
+        }
+    }
+
+    /// `ExactDecimal::to_f64` and `to_f32` are the doubles and floats of the
+    /// canonical text.
+    #[test]
+    fn exact_decimals_become_the_float_of_their_text() {
+        let mut values: Vec<String> = [
+            "0.1",
+            "0.3",
+            "1.5",
+            "-2.75",
+            "123.25",
+            "1234567.25",
+            "8388607.5",
+            "16777216",
+            "16777217",
+            "16777216.5",
+            "-16777217",
+            "123456789012345",
+            "1234567890123456",
+            "9007199254740993",
+            "0.000000000000000000001",
+            "0.0000000000000000000001",
+            "0.00000000001",
+            "0.0000000001",
+            "340282356779733661637539395458142568448",
+            "340282366920938463463374607431768211456",
+            "100000000000000000000000000000.5",
+            "79228162514264337593543950336.25",
+            "0",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut rng = Rng(0x0f1e_2d3c_4b5a_6978);
+        for _ in 0..20000 {
+            let digits = 1 + rng.below(30) as usize;
+            let mut text: String = (0..digits)
+                .map(|_| char::from(b'0' + rng.below(10) as u8))
+                .collect();
+            let point = rng.below(digits as u64 + 1) as usize;
+            text.insert(point, '.');
+            if rng.below(2) == 0 {
+                text.insert(0, '-');
+            }
+            values.push(text);
+        }
+        for text in values {
+            let value = x(&text);
+            let canonical = value.to_string();
+            assert_eq!(
+                value.to_f64().to_bits(),
+                canonical.parse::<f64>().unwrap().to_bits(),
+                "to_f64 {text}"
+            );
+            assert_eq!(
+                value.to_f32().to_bits(),
+                canonical.parse::<f32>().unwrap().to_bits(),
+                "to_f32 {text}"
+            );
+        }
     }
 }

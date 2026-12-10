@@ -100,7 +100,8 @@
 
 use std::ptr;
 
-use crate::namespace::XML_NAMESPACE;
+use crate::ids::NameId;
+use crate::namespace::{QNameIds, XML_NAMESPACE};
 use crate::navigator::{DomNavigator, DomNodeType, NamespaceAxisScope, TypedValue};
 use crate::schema::SchemaSet;
 use crate::types::value::XmlValue;
@@ -613,15 +614,6 @@ enum Annotate {
     Preserve,
 }
 
-/// One source attribute, read off before the target element is opened.
-struct CopiedAttribute {
-    local_name: String,
-    namespace_uri: String,
-    prefix: String,
-    value: String,
-    binding: Option<NodeSchemaBinding>,
-}
-
 /// The declarations the source element made itself, `xml` excluded.
 fn local_declarations<N: DomNavigator>(nav: &N) -> Vec<(String, String)> {
     let mut decls = Vec::new();
@@ -801,7 +793,7 @@ impl<'a> BufferDocumentBuilder<'a> {
                 name: qualified_name(attr),
             });
         }
-        if self.content_state().children_started {
+        if self.has_content() {
             return Err(CopyError::AttributeAfterContent {
                 name: qualified_name(attr),
             });
@@ -840,7 +832,6 @@ impl<'a> BufferDocumentBuilder<'a> {
             self.declare_namespace_on_open_element(decl_prefix, decl_uri)?;
         }
 
-        self.sync_last_attribute();
         let attr_ref = self.attribute(local_name, namespace_uri, &prefix, &value)?;
         if let Some(binding) = binding {
             self.set_node_binding(attr_ref, binding)?;
@@ -948,10 +939,9 @@ impl<'a> BufferDocumentBuilder<'a> {
         if self.content_state().last_atomic {
             self.text(" ");
         }
+        // `text` recorded the content.
         self.text(&text);
-        let state = self.content_state_mut();
-        state.children_started = true;
-        state.last_atomic = true;
+        self.content_state_mut().last_atomic = true;
         Ok(())
     }
 
@@ -1031,9 +1021,22 @@ impl<'a> BufferDocumentBuilder<'a> {
         }
     }
 
-    /// Opens the copy of one element: its declarations and attributes are read
-    /// off the source *before* `start_element`, because that is where the
-    /// builder takes an element's declarations.
+    /// Opens the copy of one element: its declarations and its attributes'
+    /// names are read off the source *before* `start_element`, because that is
+    /// where the builder takes an element's declarations; the attributes are
+    /// then read again, each added as it is read, its value borrowed.
+    ///
+    /// An attribute is added only with the prefix the namespace fixup bound to
+    /// its own namespace URI: the second reading ends at the first place where
+    /// it reaches no attribute, or one in another namespace than the first
+    /// reading found there, so a source whose attributes change between the
+    /// two readings loses attributes but never names one wrongly.
+    ///
+    /// When the source gives its names as ids of the builder's own table,
+    /// asked with that table ([`DomNavigator::name_ids`]), the names go in as
+    /// those ids and are not looked up again. Ids of any other table, from a
+    /// source that answers without looking at the table it is asked about,
+    /// are not used: the names go in as strings.
     fn start_copied_element<N: CopySource>(
         &mut self,
         nav: &N,
@@ -1041,21 +1044,13 @@ impl<'a> BufferDocumentBuilder<'a> {
         mode: Annotate,
         fixup: &mut NamespaceFixup,
     ) -> Result<(), CopyError> {
-        let mut attributes: Vec<CopiedAttribute> = Vec::new();
+        let table = self.names();
+        let mut attr_names: Vec<(String, String)> = Vec::new();
         let mut attr = nav.clone();
-        if attr.move_to_first_attribute() {
+        let has_attributes = attr.move_to_first_attribute();
+        if has_attributes {
             loop {
-                attributes.push(CopiedAttribute {
-                    local_name: attr.local_name().to_string(),
-                    namespace_uri: attr.namespace_uri().to_string(),
-                    prefix: attr.prefix().to_string(),
-                    value: attr.value_ref().into_owned(),
-                    binding: if mode == Annotate::Preserve {
-                        attr.schema_binding()
-                    } else {
-                        None
-                    },
-                });
+                attr_names.push((attr.prefix().to_string(), attr.namespace_uri().to_string()));
                 if !attr.move_to_next_attribute() {
                     break;
                 }
@@ -1069,32 +1064,81 @@ impl<'a> BufferDocumentBuilder<'a> {
         };
         let keep_refs: Vec<(&str, &str)> =
             keep.iter().map(|(p, u)| (p.as_str(), u.as_str())).collect();
-        let attr_refs: Vec<(&str, &str)> = attributes
-            .iter()
-            .map(|a| (a.prefix.as_str(), a.namespace_uri.as_str()))
-            .collect();
-        let (decls, names) =
-            fixup.declarations_for((nav.prefix(), nav.namespace_uri()), &attr_refs, &keep_refs);
-        let decl_refs: Vec<(&str, &str)> = decls
+        let attr_refs: Vec<(&str, &str)> = attr_names
             .iter()
             .map(|(p, u)| (p.as_str(), u.as_str()))
             .collect();
+        let (decls, names) =
+            fixup.declarations_for((nav.prefix(), nav.namespace_uri()), &attr_refs, &keep_refs);
 
-        let elem_ref = self.start_element(
-            nav.local_name(),
-            nav.namespace_uri(),
-            nav.prefix(),
-            &decl_refs,
-        )?;
-        for (attribute, (prefix, _)) in attributes.iter().zip(names.iter()) {
-            let attr_ref = self.attribute(
-                &attribute.local_name,
-                &attribute.namespace_uri,
-                prefix,
-                &attribute.value,
-            )?;
-            if let Some(binding) = attribute.binding {
-                self.set_node_binding(attr_ref, binding)?;
+        let elem_ref = match nav.name_ids(table).filter(|ids| ptr::eq(ids.names, table)) {
+            Some(ids) => {
+                let decl_ids: Vec<(NameId, NameId)> = decls
+                    .iter()
+                    .map(|(p, u)| (table.add(p), table.add(u)))
+                    .collect();
+                self.start_element_interned(ids, &decl_ids)?
+            }
+            None => {
+                let decl_refs: Vec<(&str, &str)> = decls
+                    .iter()
+                    .map(|(p, u)| (p.as_str(), u.as_str()))
+                    .collect();
+                self.start_element(
+                    nav.local_name(),
+                    nav.namespace_uri(),
+                    nav.prefix(),
+                    &decl_refs,
+                )?
+            }
+        };
+        if has_attributes {
+            // The attributes again, now to add them. `prefix` is bound to
+            // `namespace`, the namespace of the attribute the first reading
+            // found here. A source that no longer reaches an attribute here,
+            // or reaches one in another namespace, ends them: what it cannot
+            // reach is not copied, the element is never read as one, and no
+            // attribute is stored with a prefix bound to another namespace.
+            let mut attr = nav.clone();
+            for (index, (prefix, namespace)) in names.iter().enumerate() {
+                let reached = if index == 0 {
+                    attr.move_to_first_attribute()
+                } else {
+                    attr.move_to_next_attribute()
+                };
+                if !reached {
+                    break;
+                }
+                let value = attr.value_ref();
+                let attr_ref = match attr.name_ids(table).filter(|ids| ptr::eq(ids.names, table)) {
+                    Some(ids) => {
+                        if table.try_resolve_ref(ids.namespace_uri) != Some(namespace.as_str()) {
+                            break;
+                        }
+                        // The fixup may store the attribute with another prefix.
+                        let ids = if table.try_resolve_ref(ids.prefix) == Some(prefix.as_str()) {
+                            ids
+                        } else {
+                            QNameIds {
+                                prefix: table.add(prefix),
+                                ..ids
+                            }
+                        };
+                        self.attribute_interned(ids, &value)?
+                    }
+                    None => {
+                        let uri = attr.namespace_uri();
+                        if uri != namespace {
+                            break;
+                        }
+                        self.attribute(attr.local_name(), uri, prefix, &value)?
+                    }
+                };
+                if mode == Annotate::Preserve {
+                    if let Some(binding) = attr.schema_binding() {
+                        self.set_node_binding(attr_ref, binding)?;
+                    }
+                }
             }
         }
         if mode == Annotate::Preserve {
@@ -1925,5 +1969,473 @@ mod tests {
                 ("q".to_string(), "urn:kept".to_string()),
             ],
         );
+    }
+
+    // ── Names, from every kind of source ──────────────────────────────
+
+    /// Names of every kind a copy carries: a default namespace and its
+    /// undeclaration, prefixed elements and attributes, an attribute whose
+    /// prefix the target binds to another URI, `xml:` attributes, `xml:id`s.
+    const NAMES_SOURCE: &str = concat!(
+        r#"<r xmlns="urn:d" xmlns:p="urn:p" xmlns:k="urn:k">"#,
+        r#"<p:a p:x="1" k:y="2" xml:id="first" plain="3">"#,
+        r#"<b xmlns="">t</b>"#,
+        r#"<k:c xmlns:q="urn:q" q:z="4" xml:lang="en"/>"#,
+        r#"</p:a>"#,
+        r#"<d xml:id="second" k:w="5">u<!--n--><?pi data?></d>"#,
+        r#"</r>"#,
+    );
+
+    /// A copy and the elements its `xml:id`s name.
+    type Copied = (String, Option<u32>, Option<u32>);
+
+    /// A buffer navigator that answers `name_ids` with the ids of its own
+    /// document's table, whatever table it is asked about.
+    #[derive(Clone)]
+    struct IgnoresTheTable<'d>(BufferDocNavigator<'d>, &'d NameTable);
+
+    impl DomNavigator for IgnoresTheTable<'_> {
+        fn is_same_position(&self, other: &Self) -> bool {
+            self.0.is_same_position(&other.0)
+        }
+        fn compare_position(&self, other: &Self) -> crate::navigator::XmlNodeOrder {
+            self.0.compare_position(&other.0)
+        }
+        fn move_to(&mut self, other: &Self) -> bool {
+            self.0.move_to(&other.0)
+        }
+        fn move_to_root(&mut self) {
+            self.0.move_to_root()
+        }
+        fn move_to_parent(&mut self) -> bool {
+            self.0.move_to_parent()
+        }
+        fn move_to_first_child(&mut self) -> bool {
+            self.0.move_to_first_child()
+        }
+        fn move_to_next_sibling(&mut self) -> bool {
+            self.0.move_to_next_sibling()
+        }
+        fn move_to_prev_sibling(&mut self) -> bool {
+            self.0.move_to_prev_sibling()
+        }
+        fn move_to_first_attribute(&mut self) -> bool {
+            self.0.move_to_first_attribute()
+        }
+        fn move_to_next_attribute(&mut self) -> bool {
+            self.0.move_to_next_attribute()
+        }
+        fn move_to_first_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+            self.0.move_to_first_namespace(scope)
+        }
+        fn move_to_next_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+            self.0.move_to_next_namespace(scope)
+        }
+        fn move_to_following(&mut self, kind: DomNodeType, end: Option<&Self>) -> bool {
+            self.0.move_to_following(kind, end.map(|end| &end.0))
+        }
+        fn node_type(&self) -> DomNodeType {
+            self.0.node_type()
+        }
+        fn local_name(&self) -> &str {
+            self.0.local_name()
+        }
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn namespace_uri(&self) -> &str {
+            self.0.namespace_uri()
+        }
+        fn prefix(&self) -> &str {
+            self.0.prefix()
+        }
+        fn name_ids(&self, names: &NameTable) -> Option<QNameIds<'_>> {
+            let _ = names;
+            self.0.name_ids(self.1)
+        }
+        fn value(&self) -> String {
+            self.0.value()
+        }
+        fn base_uri(&self) -> &str {
+            self.0.base_uri()
+        }
+        fn schema_type(&self) -> Option<crate::ids::SimpleTypeKey> {
+            self.0.schema_type()
+        }
+        fn typed_value(&self) -> crate::navigator::TypedValue {
+            self.0.typed_value()
+        }
+    }
+
+    impl CopySource for IgnoresTheTable<'_> {}
+
+    /// How a [`FlakyAttributes`] reads an element's attributes, counting every
+    /// `move_to_first_attribute` of the copy.
+    #[derive(Clone, Copy, Debug)]
+    enum Reading {
+        /// Every second reading finds none.
+        NoneTheSecondTime,
+        /// Every second reading finds only the first.
+        FirstOnlyTheSecondTime,
+        /// Every odd reading starts at the second attribute, every even one at
+        /// the first.
+        Shifted,
+        /// Every even reading starts at the second attribute.
+        Unshift,
+    }
+
+    /// A buffer navigator whose attributes are not the same each time they
+    /// are read (see [`Reading`]).
+    #[derive(Clone)]
+    struct FlakyAttributes<'d> {
+        nav: BufferDocNavigator<'d>,
+        reading: Reading,
+        reads: &'d std::cell::Cell<u32>,
+        /// This reading stops after the first attribute.
+        short: bool,
+    }
+
+    impl DomNavigator for FlakyAttributes<'_> {
+        fn is_same_position(&self, other: &Self) -> bool {
+            self.nav.is_same_position(&other.nav)
+        }
+        fn compare_position(&self, other: &Self) -> crate::navigator::XmlNodeOrder {
+            self.nav.compare_position(&other.nav)
+        }
+        fn move_to(&mut self, other: &Self) -> bool {
+            self.nav.move_to(&other.nav)
+        }
+        fn move_to_root(&mut self) {
+            self.nav.move_to_root()
+        }
+        fn move_to_parent(&mut self) -> bool {
+            self.nav.move_to_parent()
+        }
+        fn move_to_first_child(&mut self) -> bool {
+            self.nav.move_to_first_child()
+        }
+        fn move_to_next_sibling(&mut self) -> bool {
+            self.nav.move_to_next_sibling()
+        }
+        fn move_to_prev_sibling(&mut self) -> bool {
+            self.nav.move_to_prev_sibling()
+        }
+        fn move_to_first_attribute(&mut self) -> bool {
+            self.reads.set(self.reads.get() + 1);
+            let even = self.reads.get().is_multiple_of(2);
+            self.short = false;
+            let skip_first = match (self.reading, even) {
+                (Reading::NoneTheSecondTime, true) => return false,
+                (Reading::FirstOnlyTheSecondTime, true) => {
+                    self.short = true;
+                    false
+                }
+                (Reading::Shifted, false) | (Reading::Unshift, true) => true,
+                _ => false,
+            };
+            self.nav.move_to_first_attribute() && (!skip_first || self.nav.move_to_next_attribute())
+        }
+        fn move_to_next_attribute(&mut self) -> bool {
+            !self.short && self.nav.move_to_next_attribute()
+        }
+        fn move_to_first_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+            self.nav.move_to_first_namespace(scope)
+        }
+        fn move_to_next_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+            self.nav.move_to_next_namespace(scope)
+        }
+        fn move_to_following(&mut self, kind: DomNodeType, end: Option<&Self>) -> bool {
+            self.nav.move_to_following(kind, end.map(|end| &end.nav))
+        }
+        fn node_type(&self) -> DomNodeType {
+            self.nav.node_type()
+        }
+        fn local_name(&self) -> &str {
+            self.nav.local_name()
+        }
+        fn name(&self) -> &str {
+            self.nav.name()
+        }
+        fn namespace_uri(&self) -> &str {
+            self.nav.namespace_uri()
+        }
+        fn prefix(&self) -> &str {
+            self.nav.prefix()
+        }
+        fn value(&self) -> String {
+            self.nav.value()
+        }
+        fn base_uri(&self) -> &str {
+            self.nav.base_uri()
+        }
+        fn schema_type(&self) -> Option<crate::ids::SimpleTypeKey> {
+            self.nav.schema_type()
+        }
+        fn typed_value(&self) -> crate::navigator::TypedValue {
+            self.nav.typed_value()
+        }
+    }
+
+    impl CopySource for FlakyAttributes<'_> {}
+
+    /// The copier reads an element's attributes twice: for the namespaces
+    /// they need, then to add them. When the second reading finds fewer, an
+    /// attribute it cannot reach is not copied, and nothing that is not an
+    /// attribute is added in its place.
+    #[test]
+    fn attributes_a_source_no_longer_has_are_not_copied() {
+        for (source, none, first_only) in [
+            (
+                r#"<a a="01"><a a="02"/></a>"#,
+                r#"<a><a/></a>"#,
+                r#"<a a="01"><a a="02"/></a>"#,
+            ),
+            (
+                r#"<r x="1" y="2">t<s z="3">u</s></r>"#,
+                r#"<r>t<s>u</s></r>"#,
+                r#"<r x="1">t<s z="3">u</s></r>"#,
+            ),
+            (
+                r#"<p:a xmlns:p="urn:p" p:a="1"><p:a p:a="2" a="3"/><a a="4" p:a="5"/></p:a>"#,
+                r#"<p:a xmlns:p="urn:p"><p:a/><a/></p:a>"#,
+                r#"<p:a xmlns:p="urn:p" p:a="1"><p:a p:a="2"/><a a="4"/></p:a>"#,
+            ),
+        ] {
+            for (reading, expected) in [
+                (Reading::NoneTheSecondTime, none),
+                (Reading::FirstOnlyTheSecondTime, first_only),
+            ] {
+                let got = flaky_copy(source, reading, CopyOptions::default());
+                assert_eq!(got, Ok(expected.to_string()), "{source}, {reading:?}");
+            }
+        }
+    }
+
+    /// `source`'s document element copied from a [`FlakyAttributes`] that
+    /// reads as `reading`, serialized.
+    fn flaky_copy(source: &str, reading: Reading, opts: CopyOptions) -> Result<String, String> {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let doc = parse(source, &arena, &names);
+        let reads = std::cell::Cell::new(0);
+        let flaky = FlakyAttributes {
+            nav: element_at(&doc, &[0]),
+            reading,
+            reads: &reads,
+            short: false,
+        };
+        let mut builder = new_builder(&arena, &names);
+        builder.copy_subtree(&flaky, opts).expect("copies");
+        let copy = builder.finalize().expect("finalizes");
+        serialize::to_string(&copy.create_navigator(), &Default::default())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// When the second reading reaches other attributes than the first, at the
+    /// same places, an attribute is added only with a prefix bound to its own
+    /// namespace: the copy serializes, and holds attributes of the source,
+    /// rightly named.
+    #[test]
+    fn attributes_a_source_reads_in_another_order_keep_their_namespaces() {
+        // The copies when the source reads shifted and unshifted, each with
+        // namespaces preserved and not.
+        for (source, expected) in [
+            (r#"<a a="01"><a a="02"/></a>"#, [r#"<a><a/></a>"#; 4]),
+            (
+                r#"<p:a xmlns:p="urn:p" p:a="1"><p:a p:a="2" a="3"/><a a="4" p:a="5"/></p:a>"#,
+                [r#"<p:a xmlns:p="urn:p"><p:a/><a/></p:a>"#; 4],
+            ),
+            (
+                r#"<r x="1" y="2">t<s z="3">u</s></r>"#,
+                [
+                    r#"<r x="1">t<s>u</s></r>"#,
+                    r#"<r x="1">t<s>u</s></r>"#,
+                    r#"<r y="2">t<s>u</s></r>"#,
+                    r#"<r y="2">t<s>u</s></r>"#,
+                ],
+            ),
+            (
+                r#"<e xmlns:p="urn:p" xmlns:q="urn:q" a="1" p:b="2" q:c="3"><f q:c="4" a="5" p:b="6"/></e>"#,
+                [r#"<e xmlns:p="urn:p" xmlns:q="urn:q"><f/></e>"#; 4],
+            ),
+            (
+                r#"<e xmlns:p="urn:p"><f xmlns:p="urn:q" p:x="1" b="2"/><g b="3" p:x="4"/></e>"#,
+                [
+                    r#"<e xmlns:p="urn:p"><f xmlns:p="urn:q"/><g/></e>"#,
+                    r#"<e><f xmlns:p="urn:q"/><g xmlns:p="urn:p"/></e>"#,
+                    r#"<e xmlns:p="urn:p"><f xmlns:p="urn:q"/><g/></e>"#,
+                    r#"<e><f/><g xmlns:p="urn:p"/></e>"#,
+                ],
+            ),
+        ] {
+            let cases = [Reading::Shifted, Reading::Unshift]
+                .into_iter()
+                .flat_map(|reading| {
+                    [CopyNamespaces::Preserve, CopyNamespaces::NoPreserve]
+                        .map(|namespaces| (reading, namespaces))
+                });
+            for ((reading, namespaces), expected) in cases.zip(expected) {
+                let opts = CopyOptions {
+                    namespaces,
+                    ..CopyOptions::default()
+                };
+                let got = flaky_copy(source, reading, opts);
+                assert_eq!(
+                    got,
+                    Ok(expected.to_string()),
+                    "{source}, {reading:?}, {namespaces:?}"
+                );
+            }
+        }
+    }
+
+    /// `NAMES_SOURCE`'s element at `path` copied with `opts` into an element
+    /// `out` in the default namespace `urn:t` that binds `k` to `urn:other`:
+    /// from a buffer document over the builder's table, from one over another
+    /// table, from roxmltree, and from the one over another table through a
+    /// navigator that gives the ids of that table when it is asked for ids of
+    /// the builder's (whose names then go in as strings).
+    fn copied_from_every_source(path: &[usize], opts: CopyOptions) -> [Copied; 4] {
+        let names = NameTable::new();
+        let other = NameTable::new();
+        let source_arena = Bump::new();
+        let same = parse(NAMES_SOURCE, &source_arena, &names);
+        let foreign = parse(NAMES_SOURCE, &source_arena, &other);
+        let ro = roxmltree::Document::parse(NAMES_SOURCE).expect("parses");
+        let copy = |source: usize| -> Copied {
+            let arena = Bump::new();
+            let mut builder = new_builder(&arena, &names);
+            builder
+                .start_element("out", "urn:t", "", &[("", "urn:t"), ("k", "urn:other")])
+                .expect("starts");
+            builder.end_of_attributes();
+            match source {
+                0 => builder.copy_subtree(&element_at(&same, path), opts),
+                1 => builder.copy_subtree(&element_at(&foreign, path), opts),
+                3 => {
+                    builder.copy_subtree(&IgnoresTheTable(element_at(&foreign, path), &other), opts)
+                }
+                _ => {
+                    let mut nav = RoXmlNavigator::new(&ro);
+                    for &index in path {
+                        assert!(nav.move_to_first_child());
+                        for _ in 0..index {
+                            assert!(nav.move_to_next_sibling());
+                        }
+                    }
+                    builder.copy_subtree(&nav, opts)
+                }
+            }
+            .expect("copies");
+            builder.end_element().expect("ends");
+            let doc = builder.finalize().expect("finalizes");
+            (
+                xml_of(&doc),
+                doc.get_element_by_id("first"),
+                doc.get_element_by_id("second"),
+            )
+        };
+        [copy(0), copy(1), copy(2), copy(3)]
+    }
+
+    #[test]
+    fn every_source_copies_the_same_names() {
+        let no_inherit = CopyOptions {
+            inherit: false,
+            ..CopyOptions::default()
+        };
+        let no_preserve = CopyOptions {
+            namespaces: CopyNamespaces::NoPreserve,
+            ..CopyOptions::default()
+        };
+        let neither = CopyOptions {
+            namespaces: CopyNamespaces::NoPreserve,
+            inherit: false,
+            ..CopyOptions::default()
+        };
+        let cases: [(&[usize], CopyOptions, &str, bool, bool); 6] = [
+            (
+                &[0],
+                CopyOptions::default(),
+                concat!(
+                    r#"<out xmlns="urn:t" xmlns:k="urn:other">"#,
+                    r#"<r xmlns="urn:d" xmlns:k="urn:k" xmlns:p="urn:p">"#,
+                    r#"<p:a p:x="1" k:y="2" xml:id="first" plain="3">"#,
+                    r#"<b xmlns="">t</b><k:c xmlns:q="urn:q" q:z="4" xml:lang="en"/></p:a>"#,
+                    r#"<d xml:id="second" k:w="5">u<!--n--><?pi data?></d></r></out>"#
+                ),
+                true,
+                true,
+            ),
+            (
+                &[0, 0],
+                CopyOptions::default(),
+                concat!(
+                    r#"<out xmlns="urn:t" xmlns:k="urn:other">"#,
+                    r#"<p:a xmlns:ns0="urn:k" xmlns:p="urn:p" p:x="1" ns0:y="2" xml:id="first" plain="3">"#,
+                    r#"<b xmlns="">t</b><k:c xmlns:k="urn:k" xmlns:q="urn:q" q:z="4" xml:lang="en"/></p:a></out>"#
+                ),
+                true,
+                false,
+            ),
+            (
+                &[0, 0],
+                no_inherit,
+                concat!(
+                    r#"<out xmlns="urn:t" xmlns:k="urn:other">"#,
+                    r#"<p:a xmlns:k="urn:k" xmlns:p="urn:p" p:x="1" k:y="2" xml:id="first" plain="3">"#,
+                    r#"<b xmlns="">t</b><k:c xmlns:q="urn:q" q:z="4" xml:lang="en"/></p:a></out>"#
+                ),
+                true,
+                false,
+            ),
+            (
+                &[0, 0],
+                no_preserve,
+                concat!(
+                    r#"<out xmlns="urn:t" xmlns:k="urn:other">"#,
+                    r#"<p:a xmlns:ns0="urn:k" xmlns:p="urn:p" p:x="1" ns0:y="2" xml:id="first" plain="3">"#,
+                    r#"<b xmlns="">t</b><k:c xmlns:k="urn:k" xmlns:q="urn:q" q:z="4" xml:lang="en"/></p:a></out>"#
+                ),
+                true,
+                false,
+            ),
+            (
+                &[0, 0, 1],
+                neither,
+                concat!(
+                    r#"<out xmlns="urn:t" xmlns:k="urn:other">"#,
+                    r#"<k:c xmlns:k="urn:k" xmlns:q="urn:q" q:z="4" xml:lang="en"/></out>"#
+                ),
+                false,
+                false,
+            ),
+            (
+                &[0, 1],
+                no_preserve,
+                concat!(
+                    r#"<out xmlns="urn:t" xmlns:k="urn:other">"#,
+                    r#"<d xmlns="urn:d" xmlns:ns0="urn:k" xml:id="second" ns0:w="5">"#,
+                    r#"u<!--n--><?pi data?></d></out>"#
+                ),
+                false,
+                true,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (path, opts, expected, first, second) in cases {
+            let copies = copied_from_every_source(path, opts);
+            for (source, (xml, first_id, second_id)) in copies.iter().enumerate() {
+                if xml != expected || first_id.is_some() != first || second_id.is_some() != second {
+                    wrong.push(format!(
+                        "{path:?} source {source}: {xml} {first_id:?} {second_id:?}"
+                    ));
+                }
+            }
+            if copies.iter().any(|copy| copy != &copies[0]) {
+                wrong.push(format!("{path:?}: the sources differ"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

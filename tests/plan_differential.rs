@@ -3178,16 +3178,16 @@ mod values {
     fn list_value(r: &mut Rng, items: &[String], n: usize) -> String {
         let mut s = String::new();
         if r.chance(15) {
-            s.push_str(r.pick(SEPARATORS));
+            s.push_str(r.pick::<&str>(SEPARATORS));
         }
         for i in 0..n {
             if i > 0 {
-                s.push_str(r.pick(SEPARATORS));
+                s.push_str(r.pick::<&str>(SEPARATORS));
             }
             s.push_str(r.pick(items).trim());
         }
         if r.chance(15) {
-            s.push_str(r.pick(SEPARATORS));
+            s.push_str(r.pick::<&str>(SEPARATORS));
         }
         s
     }
@@ -3677,7 +3677,7 @@ mod values {
             if !constraints || !r.chance(50) {
                 String::new()
             } else {
-                format!(" {kind}=\"{}\"", esc(r.pick(&pool)))
+                format!(" {kind}=\"{}\"", esc(r.pick(&pool).as_str()))
             }
         };
         let (gf, uf, ud, wf, wd) = (

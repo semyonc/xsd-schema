@@ -3,6 +3,8 @@
 //! This module implements XPath 2.0 string functions, delegating to
 //! the implementations in `xpath::string_ops`.
 
+use std::borrow::Cow;
+
 use crate::types::value::XmlValue;
 use crate::types::XmlTypeCode;
 use crate::xpath::collation::{self, ActiveCollation};
@@ -139,12 +141,13 @@ pub fn string_length<N: DomNavigator>(
         ));
     }
 
-    let source = if args.is_empty() {
+    // The context node's string value is only read: borrow it.
+    let source: Cow<'_, str> = if args.is_empty() {
         // Use context item
         match &context.context_item {
             Some(item) => match item {
-                XmlItem::Atomic(v) => v.to_string_value(),
-                XmlItem::Node(n) => n.value(),
+                XmlItem::Atomic(v) => Cow::Owned(v.to_string_value()),
+                XmlItem::Node(n) => n.value_ref(),
             },
             None => {
                 return Err(XPathError::XPDY0002 {
@@ -153,7 +156,7 @@ pub fn string_length<N: DomNavigator>(
             }
         }
     } else {
-        atomize_to_string(args.into_iter().next().unwrap())?
+        Cow::Owned(atomize_to_string(args.into_iter().next().unwrap())?)
     };
 
     let len = string_ops::string_length(&source);
@@ -176,12 +179,13 @@ pub fn normalize_space<N: DomNavigator>(
         ));
     }
 
-    let source = if args.is_empty() {
+    // The context node's string value is only read: borrow it.
+    let source: Cow<'_, str> = if args.is_empty() {
         // Use context item
         match &context.context_item {
             Some(item) => match item {
-                XmlItem::Atomic(v) => v.to_string_value(),
-                XmlItem::Node(n) => n.value(),
+                XmlItem::Atomic(v) => Cow::Owned(v.to_string_value()),
+                XmlItem::Node(n) => n.value_ref(),
             },
             None => {
                 return Err(XPathError::XPDY0002 {
@@ -190,7 +194,7 @@ pub fn normalize_space<N: DomNavigator>(
             }
         }
     } else {
-        atomize_to_string(args.into_iter().next().unwrap())?
+        Cow::Owned(atomize_to_string(args.into_iter().next().unwrap())?)
     };
 
     let result = string_ops::normalize_space(&source);

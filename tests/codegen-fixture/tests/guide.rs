@@ -120,7 +120,7 @@ schema documents (5):
 
 not covered (0): a document that needs one of these is left to the dynamic validator
 
-pattern facets: 2 with a table, 0 without:
+pattern steps: 2 with a table, 0 without:
 "#;
 
 fn document(name: &str) -> Vec<u8> {

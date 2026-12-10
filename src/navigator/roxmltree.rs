@@ -10,8 +10,11 @@ use std::collections::HashSet;
 use ::roxmltree::{Document, Node, NodeType};
 
 use crate::ids::SimpleTypeKey;
+use crate::namespace::table::XML_NAMESPACE;
 
-use super::{DomNavigator, DomNodeType, NamespaceAxisScope, TypedValue, XmlNodeOrder};
+use super::{
+    DomNavigator, DomNodeType, NamespaceAxisScope, NavigatorError, TypedValue, XmlNodeOrder,
+};
 
 /// The data of a processing instruction, which is its XDM string value.
 ///
@@ -282,6 +285,16 @@ impl<'a> RoXmlNavigator<'a> {
 
         false
     }
+}
+
+/// Whether an attribute value, normalized as an ID is (XML white space
+/// stripped at both ends and collapsed inside), is `id`, which has no white
+/// space: the value must be that one token. No string is built.
+fn is_id_value(value: &str, id: &str) -> bool {
+    let mut tokens = value
+        .split([' ', '\t', '\r', '\n'])
+        .filter(|token| !token.is_empty());
+    tokens.next() == Some(id) && tokens.next().is_none()
 }
 
 /// Read a lexical QName out of a document's source text, starting at `offset`.
@@ -791,11 +804,83 @@ impl<'a> DomNavigator for RoXmlNavigator<'a> {
         // roxmltree is schema-unaware — all nodes are untyped
         TypedValue::Untyped
     }
+
+    /// The first element of this navigator's document, in document order,
+    /// whose `xml:id` attribute has the value `id` once normalized as the
+    /// xml:id Recommendation asks (§4: "normalized according to the rules for
+    /// attribute-value normalization on attributes of type ID"): white space
+    /// stripped at both ends and collapsed inside, as the id index of a
+    /// `BufferDocument` (`xsd11`) keys it, so that both navigators find the
+    /// same element. `id` is an NCName (`fn:id`
+    /// passes its tokens); a value that is not one never matches, as F&O 1.0
+    /// §15.5.2 says of such a node that it "will never be selected".
+    ///
+    /// A roxmltree document has no id index, so each call scans the document.
+    /// Only `xml:id` makes an element answer: the navigator does not read a
+    /// DTD's attribute types, and its nodes carry no schema type.
+    fn find_element_by_id(&self, id: &str) -> Result<Option<Self>, NavigatorError> {
+        if !crate::namespace::is_ncname(id) {
+            return Ok(None);
+        }
+        let found = self.doc.descendants().find(|node| {
+            node.is_element()
+                && node
+                    .attribute((XML_NAMESPACE, "id"))
+                    .is_some_and(|value| is_id_value(value, id))
+        });
+        Ok(found.map(|node| {
+            let mut nav = self.clone();
+            nav.cursor = RoCursor::Node(node);
+            nav.name_cache.clear();
+            nav
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The element `find_element_by_id` lands on, by name, or `None`.
+    fn element_by_id(nav: &RoXmlNavigator<'_>, id: &str) -> Option<String> {
+        nav.find_element_by_id(id)
+            .expect("the lookup does not fail")
+            .map(|found| {
+                assert_eq!(found.node_type(), DomNodeType::Element);
+                found.local_name().to_string()
+            })
+    }
+
+    /// An `xml:id` is normalized as an ID is (xml:id 1.0 §4) before it is
+    /// compared; the first element in document order wins, as in the id index
+    /// of a buffer document; the lookup is the same from every node of the
+    /// document, and the found navigator keeps the document's base URI.
+    #[test]
+    fn find_element_by_id_reads_xml_id() {
+        let doc = parse(concat!(
+            r#"<r><a xml:id=" a1 "><t>x</t></a><b xml:id="b&#9;2"/><c id="c1"/>"#,
+            r#"<d xml:id="dup"/><e xml:id="dup"/><f xml:id="1f"/></r>"#,
+        ));
+        let root = RoXmlNavigator::with_base_uri(&doc, "urn:base");
+        assert_eq!(element_by_id(&root, "a1").as_deref(), Some("a"));
+        assert_eq!(element_by_id(&root, "dup").as_deref(), Some("d"));
+        for absent in ["b", "2", "b 2", "c1", "1f", " a1", "x"] {
+            assert_eq!(element_by_id(&root, absent), None, "{absent:?}");
+        }
+
+        let mut text = root.clone();
+        assert!(text.move_to_first_child()); // r
+        assert!(text.move_to_first_child()); // a
+        let mut attribute = text.clone();
+        assert!(attribute.move_to_first_attribute());
+        assert!(text.move_to_first_child()); // t
+        assert!(text.move_to_first_child()); // its text
+        for from in [&text, &attribute] {
+            let found = from.find_element_by_id("dup").unwrap().expect("found");
+            assert_eq!(found.local_name(), "d");
+            assert_eq!(found.base_uri(), "urn:base");
+        }
+    }
 
     fn parse(xml: &str) -> Document<'_> {
         Document::parse(xml).unwrap()

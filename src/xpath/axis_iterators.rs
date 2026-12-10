@@ -6,7 +6,7 @@
 use super::context::XPathContext;
 use super::error::XPathError;
 use super::iterator::{XmlItemRef, XmlNodeIterator};
-use super::node_test::NodeTest;
+use super::node_test::{NodeTest, StepNodeTest};
 use super::{DomNavigator, DomNodeType, NamespaceAxisScope};
 
 use crate::types::ItemType;
@@ -125,7 +125,7 @@ fn descendant_element_kind(node_test: &Option<NodeTest>) -> DomNodeType {
 #[derive(Clone)]
 struct AxisNodeIteratorBase<'a, I: XmlNodeIterator> {
     context: XPathContext<'a>,
-    node_test: Option<NodeTest>,
+    node_test: Option<StepNodeTest<'a>>,
     match_self: bool,
     iter: I,
     curr: Option<I::Navigator>,
@@ -140,6 +140,7 @@ impl<'a, I: XmlNodeIterator> AxisNodeIteratorBase<'a, I> {
         match_self: bool,
         iter: I,
     ) -> Self {
+        let node_test = node_test.map(|test| StepNodeTest::new(test, context.names));
         Self {
             context,
             node_test,
@@ -719,8 +720,8 @@ impl<'a, I: XmlNodeIterator> XmlNodeIterator for SpecialDescendantNodeIterator<'
 #[derive(Clone)]
 pub struct ChildOverDescendantsNodeIterator<'a, I: XmlNodeIterator> {
     context: XPathContext<'a>,
-    node_tests: Vec<NodeTest>,
-    last_test: NodeTest,
+    node_tests: Vec<StepNodeTest<'a>>,
+    last_test: StepNodeTest<'a>,
     iter: I,
     curr: Option<I::Navigator>,
     kind: DomNodeType,
@@ -737,6 +738,12 @@ impl<'a, I: XmlNodeIterator> ChildOverDescendantsNodeIterator<'a, I> {
             .expect("ChildOverDescendants requires at least one NodeTest")
             .clone();
         let kind = descendant_element_kind(&Some(last_test.clone()));
+        let names = context.names;
+        let last_test = StepNodeTest::new(last_test, names);
+        let node_tests = node_tests
+            .into_iter()
+            .map(|test| StepNodeTest::new(test, names))
+            .collect();
         Self {
             context,
             node_tests,
@@ -751,7 +758,7 @@ impl<'a, I: XmlNodeIterator> ChildOverDescendantsNodeIterator<'a, I> {
         }
     }
 
-    fn test_item(&self, nav: &I::Navigator, test: &NodeTest) -> bool {
+    fn test_item(&self, nav: &I::Navigator, test: &StepNodeTest<'a>) -> bool {
         test.matches(nav, &self.context)
     }
 
@@ -1560,5 +1567,102 @@ mod tests {
 
         let names = collect_local_names(&mut iter);
         assert_eq!(names, vec!["c".to_string()]);
+    }
+
+    /// Expanded-name tests in every position of a child-over-descendants
+    /// chain: a name in no namespace, a namespace wildcard, an element test
+    /// with a name, and a name the table does not hold.
+    #[test]
+    fn child_over_descendants_by_expanded_name() {
+        use crate::namespace::qname::QualifiedName;
+
+        let doc = roxmltree::Document::parse(concat!(
+            "<root xmlns:p='urn:p'>",
+            "<a><b><c i='1'/></b></a>",
+            "<p:a><b><c i='2'/><p:c i='3'/></b></p:a>",
+            "<x><b><c i='4'/></b></x>",
+            "</root>",
+        ))
+        .expect("parse xml");
+        let mut nav = RoXmlNavigator::new(&doc);
+        nav.move_to_first_child();
+        let table = NameTable::new();
+        let local = |name: &str| QualifiedName::new(None, table.add(name), None);
+        let in_p = |name: &str| QualifiedName::new(Some(table.add("urn:p")), table.add(name), None);
+        let element = |name: QualifiedName| {
+            NodeTest::Type(SequenceType::one(ItemType::element(
+                Some(NameTest::QName(name)),
+                None,
+                false,
+            )))
+        };
+        let run = |tests: Vec<NodeTest>| -> Vec<String> {
+            let base = VecNodeIterator::new(vec![XmlItem::Node(nav.clone())]);
+            let mut iter =
+                ChildOverDescendantsNodeIterator::new(XPathContext::new(&table), tests, base);
+            let mut found = Vec::new();
+            while iter.move_next().unwrap() {
+                match iter.current() {
+                    Some(XmlItemRef::Node(node)) => {
+                        let mut attribute = node.clone();
+                        assert!(attribute.move_to_first_attribute());
+                        found.push(format!(
+                            "{{{}}}{}{}",
+                            node.namespace_uri(),
+                            node.local_name(),
+                            attribute.value()
+                        ));
+                    }
+                    _ => panic!("expected node item"),
+                }
+            }
+            found
+        };
+        let unresolved = QualifiedName::new(None, crate::ids::NameId(u32::MAX - 1), None);
+
+        assert_eq!(
+            run(vec![
+                element(local("a")),
+                NodeTest::Name(NameTest::QName(local("b"))),
+                element(local("c"))
+            ]),
+            ["{}c1"]
+        );
+        assert_eq!(
+            run(vec![
+                element(in_p("a")),
+                element(local("b")),
+                NodeTest::Name(NameTest::NamespaceWildcard(table.add("c")))
+            ]),
+            ["{}c2", "{urn:p}c3"]
+        );
+        assert_eq!(
+            run(vec![
+                NodeTest::Name(NameTest::LocalWildcard(table.add("urn:p"))),
+                element(local("b")),
+                element(in_p("c"))
+            ]),
+            ["{urn:p}c3"]
+        );
+        assert_eq!(
+            run(vec![
+                NodeTest::Name(NameTest::Wildcard),
+                element(local("b")),
+                element(local("c"))
+            ]),
+            ["{}c1", "{}c2", "{}c4"]
+        );
+        assert!(run(vec![
+            element(local("x")),
+            element(local("b")),
+            element(unresolved.clone())
+        ])
+        .is_empty());
+        assert!(run(vec![
+            element(unresolved),
+            element(local("b")),
+            element(local("c"))
+        ])
+        .is_empty());
     }
 }

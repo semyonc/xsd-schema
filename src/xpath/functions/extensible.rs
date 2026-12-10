@@ -199,6 +199,11 @@ pub trait FunctionCatalog: std::fmt::Debug {
 /// Trait for eval-time function dispatch.
 ///
 /// Implementors execute functions identified by `FunctionHandle`.
+///
+/// The engine may answer the two focus functions `fn:position()` and
+/// `fn:last()` itself, without calling [`eval`](Self::eval), in a predicate
+/// that selects by position (`[last()]`, `[position() = 2]`): bound to their
+/// built-in handles, they keep their F&O meaning.
 pub trait FunctionEvaluator<N: DomNavigator> {
     /// Evaluate a function with the given arguments.
     ///
@@ -665,7 +670,7 @@ impl<N: DomNavigator> FunctionEvaluator<N> for XPath10Evaluator {
                             // XPath 1.0 §4.4: the string value read as a
                             // Number, or NaN.
                             crate::xpath::iterator::XmlItem::Node(nav) => {
-                                atomize::xpath10_string_to_number(&nav.value())
+                                atomize::xpath10_string_to_number(&nav.value_ref())
                             }
                             crate::xpath::iterator::XmlItem::Atomic(v) => {
                                 atomize::to_number_xpath10(&v)

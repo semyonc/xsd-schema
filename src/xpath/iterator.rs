@@ -10,8 +10,9 @@ use num_bigint::BigInt;
 
 use crate::types::XmlValue;
 
+use super::document_order::{sort_in_document_order, TreeOrder};
 use super::error::XPathError;
-use super::item_set::{ItemSet, XPathComparer};
+use super::item_set::ItemSet;
 use super::DomNavigator;
 
 /// XPath item (node or atomic value).
@@ -418,7 +419,27 @@ pub struct DocumentOrderNodeIterator<N: DomNavigator> {
 }
 
 impl<N: DomNavigator> DocumentOrderNodeIterator<N> {
-    pub fn new<I: XmlNodeIterator<Navigator = N>>(mut base: I) -> Result<Self, XPathError> {
+    /// The items of `base` in document order, duplicate nodes removed.
+    ///
+    /// Nodes of trees the navigator cannot order against each other
+    /// ([`XmlNodeOrder::Unknown`](crate::navigator::XmlNodeOrder::Unknown))
+    /// are ordered tree by tree, the trees in the order of their first node
+    /// in `base`.
+    ///
+    /// # Errors
+    ///
+    /// XPTY0018 if `base` holds both nodes and atomic values, and the errors
+    /// of `base`.
+    pub fn new<I: XmlNodeIterator<Navigator = N>>(base: I) -> Result<Self, XPathError> {
+        Self::in_tree_order(base, &mut TreeOrder::default())
+    }
+
+    /// [`new`](Self::new), with the trees the navigator cannot order taking
+    /// their places in `trees`, the order of an evaluation's trees.
+    pub(crate) fn in_tree_order<I: XmlNodeIterator<Navigator = N>>(
+        mut base: I,
+        trees: &mut TreeOrder<N>,
+    ) -> Result<Self, XPathError> {
         let mut is_node: Option<bool> = None;
         let mut items = ItemSet::new();
 
@@ -439,8 +460,7 @@ impl<N: DomNavigator> DocumentOrderNodeIterator<N> {
         }
 
         if is_node == Some(true) {
-            let comparer = XPathComparer::new();
-            items.sort_with(&comparer);
+            sort_in_document_order(items.as_mut_slice(), trees);
         }
 
         Ok(Self {

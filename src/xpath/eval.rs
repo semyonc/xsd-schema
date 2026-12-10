@@ -20,11 +20,11 @@ use crate::ids::NameId;
 use crate::types::{
     ItemType, NameTest as RuntimeNameTest, SequenceType, XmlTypeCardinality, XmlTypeCode,
 };
-use crate::xpath::arena::{AstArena, AstNodeId};
+use crate::xpath::arena::{AstArena, AstNodeId, NumericLiteral};
 use crate::xpath::ast::{
     AstNode, Axis, BinaryOpKind, FilterExprNode, ForBinding, ForNode, ItemTypeNode,
     NodeTest as AstNodeTest, OccurrenceIndicator, PathExprNode, PathStepNode, QuantifiedNode,
-    QuantifierKind, TypeExprKind, TypeExprNode, ValueNode,
+    QuantifierKind, TypeExprKind, TypeExprNode, ValueNode, VarRefNode,
 };
 use crate::xpath::axis_iterators::{
     AncestorAxis, AttributeAxis, ChildAxis, DescendantNodeIterator, FollowingNodeIterator,
@@ -33,13 +33,14 @@ use crate::xpath::axis_iterators::{
 };
 use crate::xpath::cast::occurrence_allows_count;
 use crate::xpath::context::{DynamicContext, XPathContext};
+use crate::xpath::document_order::TreeOrder;
 use crate::xpath::error::XPathError;
 use crate::xpath::functions::{
     atomize_sequence, atomize_to_double, atomize_to_single_opt, effective_boolean_value,
-    effective_boolean_value_10, string_of_single, XPathValue,
+    effective_boolean_value_10, string_of_single, FunctionHandle, FunctionId, XPathValue,
 };
 use crate::xpath::iterator::{
-    DocumentOrderNodeIterator, VecNodeIterator, XmlItem, XmlNodeIterator,
+    DocumentOrderNodeIterator, VecNodeIterator, XmlItem, XmlItemRef, XmlNodeIterator,
 };
 use crate::xpath::node_ops::{following_node, get_root, preceding_node, same_node};
 use crate::xpath::node_test::{
@@ -51,7 +52,9 @@ use crate::xpath::operators::{
     general_lt_iter_collated, general_ne_iter_collated,
 };
 use crate::xpath::schema_cast::{cast_value, resolve_cast_target, CastTarget};
-use crate::xpath::sequence_ops::{except_nodes, intersect_nodes, union_nodes};
+use crate::xpath::sequence_ops::{
+    except_with_tree_order, intersect_with_tree_order, union_with_tree_order,
+};
 use crate::xpath::DomNodeType;
 use crate::xpath::{DomNavigator, XPathMode};
 
@@ -126,8 +129,22 @@ pub fn eval_node<N: DomNavigator>(
                     });
                 }
             }
+            // A numeric literal's value, converted when the expression was
+            // bound. A decimal literal's depends on the mode (a double in
+            // XPath 1.0): the value kept serves the mode it is of.
+            let mode = ctx.static_context.mode();
+            let kept = match value_node {
+                ValueNode::Integer(_) | ValueNode::Double(_) => arena.literal(id),
+                ValueNode::Decimal(_) => arena.literal(id).filter(|kept| {
+                    matches!(kept, NumericLiteral::Double(_)) == (mode == XPathMode::XPath10)
+                }),
+                _ => None,
+            };
+            if let Some(kept) = kept {
+                return Ok(literal_value(kept));
+            }
             // Convert ValueNode to XPathValue
-            eval_value(value_node, ctx.static_context.mode())
+            eval_value(value_node, mode)
         }
 
         AstNode::ContextItem(_) => {
@@ -140,18 +157,7 @@ pub fn eval_node<N: DomNavigator>(
             }
         }
 
-        AstNode::VarRef(var_ref) => {
-            // Get the variable value from the context
-            let slot = var_ref
-                .slot
-                .ok_or_else(|| XPathError::Internal("Variable reference not bound".to_string()))?;
-
-            ctx.get_variable(slot)
-                .cloned()
-                .ok_or_else(|| XPathError::XPDY0002 {
-                    message: format!("Variable ${} is not set", var_ref.local_name),
-                })
-        }
+        AstNode::VarRef(var_ref) => variable_value(ctx, var_ref).cloned(),
 
         AstNode::If(if_node) => {
             // Evaluate condition and return appropriate branch
@@ -199,7 +205,7 @@ pub fn eval_node<N: DomNavigator>(
 
         AstNode::PathExpr(path_expr) => eval_path_expr(arena, path_expr, ctx),
 
-        AstNode::FilterExpr(filter_expr) => eval_filter_expr(arena, filter_expr, ctx),
+        AstNode::FilterExpr(filter_expr) => eval_filter_expr(arena, id, filter_expr, ctx),
 
         AstNode::Range(range) => {
             let start_val = eval_node(arena, range.start, ctx)?;
@@ -506,6 +512,31 @@ pub fn eval_node<N: DomNavigator>(
                         }
                     }
 
+                    // One item against one item: the one pair, without the
+                    // loops' iterators.
+                    if !ctx.static_context.xpath10_compatibility() {
+                        if let (Some(l), Some(r)) = (
+                            crate::xpath::operators::single_item(&left_val),
+                            crate::xpath::operators::single_item(&right_val),
+                        ) {
+                            let static_context = ctx.static_context;
+                            let tz = ctx.effective_implicit_timezone();
+                            let deferred = ctx.deferred_default_collation();
+                            if let Some(result) =
+                                crate::xpath::operators::general_compare_single_items(
+                                    bin_op.kind,
+                                    static_context,
+                                    l,
+                                    r,
+                                    deferred.as_ref(),
+                                    tz,
+                                )?
+                            {
+                                return Ok(XPathValue::boolean(result));
+                            }
+                        }
+                    }
+
                     let left_iter = VecNodeIterator::new(left_val.into_vec());
                     let right_iter = VecNodeIterator::new(right_val.into_vec());
 
@@ -597,10 +628,13 @@ pub fn eval_node<N: DomNavigator>(
                     let left_vec = left_val.into_vec();
                     let right_vec = right_val.into_vec();
 
+                    let trees = &mut ctx.tree_order;
                     let result = match bin_op.kind {
-                        BinaryOpKind::Union => union_nodes(left_vec, right_vec)?,
-                        BinaryOpKind::Intersect => intersect_nodes(left_vec, right_vec)?,
-                        BinaryOpKind::Except => except_nodes(left_vec, right_vec)?,
+                        BinaryOpKind::Union => union_with_tree_order(left_vec, right_vec, trees)?,
+                        BinaryOpKind::Intersect => {
+                            intersect_with_tree_order(left_vec, right_vec, trees)?
+                        }
+                        BinaryOpKind::Except => except_with_tree_order(left_vec, right_vec, trees)?,
                         _ => unreachable!(),
                     };
                     Ok(XPathValue::from_sequence(result))
@@ -1316,24 +1350,33 @@ fn eval_path_expr<N: DomNavigator>(
         )
     });
 
-    // Determine the starting nodes based on path type
-    let starting_nodes: Vec<N> = if path_expr.is_absolute {
+    // A relative path whose one step is a primary expression is that
+    // expression: its value as it is, with a sequence of no item or one item
+    // given as `from_sequence` gives it, as the loop below would.
+    if first_is_primary && !path_expr.is_absolute && path_expr.steps.len() == 1 {
+        return Ok(match eval_node(arena, path_expr.steps[0], ctx)? {
+            XPathValue::Sequence(items) => XPathValue::from_sequence(items),
+            value => value,
+        });
+    }
+
+    // The node the path starts from, held as it is: a first axis step runs
+    // over it without a vector of one item.
+    let mut start: Option<N> = if path_expr.is_absolute {
         // Absolute path: start from document root
-        vec![document_root(ctx.require_context_node()?)?]
+        Some(document_root(ctx.require_context_node()?)?)
     } else if first_is_primary {
         // First step is a primary expression - no initial context nodes needed
-        Vec::new()
+        None
     } else {
         // Relative path: start from context node
-        let context_node = ctx.require_context_node()?;
-        vec![context_node.clone()]
+        Some(ctx.require_context_node()?.clone())
     };
 
     // Process steps sequentially. Every `/` is the XPath 2.0 §3.2 operation
     // `E1/E2`, so each step is evaluated once per item of the sequence that
     // reaches it and the per-item results are combined.
-    let mut current_nodes: Vec<XmlItem<N>> =
-        starting_nodes.into_iter().map(XmlItem::Node).collect();
+    let mut current_nodes: Vec<XmlItem<N>> = Vec::new();
     let mut shape = SequenceShape::SINGLE_NODE;
     let step_count = path_expr.steps.len();
 
@@ -1353,15 +1396,25 @@ fn eval_path_expr<N: DomNavigator>(
                 AstNode::PathStep(_)
             );
 
-        current_nodes = match arena.get(step_id) {
+        let step = arena.get(step_id);
+        if !matches!(step, AstNode::PathStep(_)) {
+            if let Some(node) = start.take() {
+                current_nodes = vec![XmlItem::Node(node)];
+            }
+        }
+        current_nodes = match step {
             AstNode::PathStep(path_step) => {
                 let axis = path_step.axis;
                 // A forward axis over an input that is already in document
                 // order without duplicates needs no sort at all.
                 let already_ordered = axis_step_keeps_document_order(axis, shape);
-                let items = eval_axis_step(arena, path_step, current_nodes, ctx)?;
+                let input = match start.take() {
+                    Some(node) => StepInput::One(node),
+                    None => StepInput::Many(current_nodes),
+                };
+                let items = eval_axis_step(arena, step_id, path_step, input, ctx)?;
                 let sorted = if normalize && !already_ordered {
-                    sort_document_order(items)?
+                    sort_document_order(items, &mut ctx.tree_order)?
                 } else {
                     items
                 };
@@ -1380,7 +1433,7 @@ fn eval_path_expr<N: DomNavigator>(
                 // E1, at its position in E1, with E1's size (§2.1.2).
                 let items = eval_expr_step(arena, step_id, current_nodes, ctx)?;
                 shape = SequenceShape::UNKNOWN;
-                combine_expr_step_results(items, normalize)?
+                combine_expr_step_results(items, normalize, &mut ctx.tree_order)?
             }
         };
 
@@ -1391,6 +1444,50 @@ fn eval_path_expr<N: DomNavigator>(
     }
 
     Ok(XPathValue::from_sequence(current_nodes))
+}
+
+/// What an axis step runs over: the one node a path starts from, held as it
+/// is, or the items the previous step gave.
+enum StepInput<N: DomNavigator> {
+    One(N),
+    Many(Vec<XmlItem<N>>),
+}
+
+/// The base iterator of an axis step: the nodes it runs over, borrowed.
+#[derive(Clone)]
+struct SliceNodeIterator<'s, N: DomNavigator> {
+    items: &'s [XmlItem<N>],
+    index: Option<usize>,
+}
+
+impl<N: DomNavigator> XmlNodeIterator for SliceNodeIterator<'_, N> {
+    type Navigator = N;
+
+    fn current(&self) -> Option<XmlItemRef<'_, N>> {
+        self.index.and_then(|i| match self.items.get(i) {
+            Some(XmlItem::Node(node)) => Some(XmlItemRef::Node(node)),
+            Some(XmlItem::Atomic(value)) => Some(XmlItemRef::Atomic(value)),
+            None => None,
+        })
+    }
+
+    fn current_position(&self) -> Option<usize> {
+        self.index
+    }
+
+    fn move_next(&mut self) -> Result<bool, XPathError> {
+        let next = match self.index {
+            None => 0,
+            Some(i) => i + 1,
+        };
+        if next < self.items.len() {
+            self.index = Some(next);
+            Ok(true)
+        } else {
+            self.index = None;
+            Ok(false)
+        }
+    }
 }
 
 /// What is statically known about the node sequence feeding a path step.
@@ -1481,12 +1578,13 @@ fn axis_step_result_shape(axis: Axis, input: SequenceShape, normalized: bool) ->
 /// A sequence of fewer than two items is returned untouched.
 fn sort_document_order<N: DomNavigator>(
     items: Vec<XmlItem<N>>,
+    trees: &mut TreeOrder<N>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
     if items.len() < 2 {
         return Ok(items);
     }
     let iter = VecNodeIterator::new(items);
-    let mut doc_order_iter = DocumentOrderNodeIterator::new(iter)?;
+    let mut doc_order_iter = DocumentOrderNodeIterator::in_tree_order(iter, trees)?;
     collect_iterator(&mut doc_order_iter)
 }
 
@@ -1498,6 +1596,7 @@ fn sort_document_order<N: DomNavigator>(
 fn combine_expr_step_results<N: DomNavigator>(
     items: Vec<XmlItem<N>>,
     normalize: bool,
+    trees: &mut TreeOrder<N>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
     let mut has_node = false;
     let mut has_atomic = false;
@@ -1511,7 +1610,7 @@ fn combine_expr_step_results<N: DomNavigator>(
         return Err(XPathError::XPTY0018);
     }
     if has_node && normalize {
-        return sort_document_order(items);
+        return sort_document_order(items, trees);
     }
     Ok(items)
 }
@@ -1525,52 +1624,126 @@ fn combine_expr_step_results<N: DomNavigator>(
 /// single pass; the pass records where each context node's own run starts.
 fn eval_axis_step<N: DomNavigator>(
     arena: &AstArena,
+    step_id: AstNodeId,
     step: &PathStepNode,
-    input_nodes: Vec<XmlItem<N>>,
+    input: StepInput<N>,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
-    // Convert input to nodes only (XPTY0019 if atomic values present)
-    let nodes: Vec<N> = input_nodes
-        .into_iter()
-        .map(|item| match item {
-            XmlItem::Node(n) => Ok(n),
-            XmlItem::Atomic(_) => Err(XPathError::XPTY0019),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if nodes.is_empty() {
-        return Ok(Vec::new());
-    }
+    // The nodes the axis runs over, borrowed: the one node a path starts
+    // from as an array of one, or the items the previous step gave, which
+    // must all be nodes (XPTY0019).
+    let one;
+    let many;
+    let nodes: &[XmlItem<N>] = match input {
+        StepInput::One(node) => {
+            one = [XmlItem::Node(node)];
+            &one
+        }
+        StepInput::Many(items) => {
+            if items.iter().any(|item| matches!(item, XmlItem::Atomic(_))) {
+                return Err(XPathError::XPTY0019);
+            }
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            many = items;
+            &many
+        }
+    };
 
     // Convert the step's node test to runtime NodeTest
-    let node_test = step_to_node_test(step, ctx.static_context)?;
+    let kept = arena.kept_step(step_id);
+    let node_test = match kept.and_then(|kept| kept.node_test.as_ref()) {
+        Some(test) => Some(test.clone()),
+        None => step_to_node_test(step, ctx.static_context)?,
+    };
 
-    // Create the base iterator from input nodes
-    let base_iter = VecNodeIterator::new(nodes.into_iter().map(XmlItem::Node).collect());
+    // A first predicate that selects by position keeps one item of each run.
+    // With one context node there is one run, so `[n]` needs only the first
+    // `n` items the axis yields, in axis order: the axis stops there. (It
+    // raises no error a later node could have raised: the only one is
+    // XPTY0019, for an atomic input, refused above.)
+    let computed;
+    let shapes = match kept {
+        Some(kept) => &kept.shapes,
+        None => {
+            computed = PredicateShapes::of(arena, &step.predicates);
+            &computed
+        }
+    };
+    let first = shapes.get(0);
+    let limit = match first {
+        Some(Positional::At(n)) if nodes.len() == 1 => Some(n),
+        _ => None,
+    };
 
-    // Apply axis iterator
-    let xpath_ctx = ctx.static_context.clone();
+    // Apply axis iterator. It reads the static context only to test a node:
+    // a test that reads nothing of it but the name table gets a context of the
+    // name table alone, which allocates nothing, and one that reads the schema
+    // set a copy of the whole.
+    let xpath_ctx = if node_test.as_ref().is_none_or(NodeTest::reads_only_names) {
+        XPathContext::new(ctx.static_context.names)
+    } else {
+        ctx.static_context.clone()
+    };
     let want_runs = !step.predicates.is_empty();
     // The runtime node test carries the whole kind test — for `element(N, T)`
     // and `attribute(N, T)` the TypeName and the nilled clause too (XPath 2.0
     // §2.5.4.3, §2.5.4.5) — so the predicates below see only the nodes the
     // whole test selects.
-    let stepped = apply_axis_iterator(step.axis, node_test, xpath_ctx, base_iter, want_runs)?;
+    let base_iter = SliceNodeIterator {
+        items: nodes,
+        index: None,
+    };
+    let stepped =
+        apply_axis_iterator(step.axis, node_test, xpath_ctx, base_iter, want_runs, limit)?;
 
     // Apply predicates if any
     if step.predicates.is_empty() {
         return Ok(stepped.items);
     }
 
-    let mut result = Vec::with_capacity(stepped.items.len());
-    for (run, &start) in stepped.run_starts.iter().enumerate() {
-        let end = stepped
-            .run_starts
-            .get(run + 1)
-            .copied()
-            .unwrap_or(stepped.items.len());
-        let run_items = stepped.items[start..end].to_vec();
-        result.extend(eval_predicates(arena, &step.predicates, ctx, run_items)?);
+    // Each run is moved out of the step's items, not copied; with a
+    // positional first predicate only its one item is.
+    let AxisStepItems { items, run_starts } = stepped;
+    let total = items.len();
+    let mut result = Vec::with_capacity(match first {
+        Some(_) => run_starts.len(),
+        None => total,
+    });
+    let mut items = items.into_iter();
+    for (run, &start) in run_starts.iter().enumerate() {
+        let end = run_starts.get(run + 1).copied().unwrap_or(total);
+        let mut run_items = items.by_ref().take(end - start);
+        let Some(shape) = first else {
+            result.extend(eval_predicates(
+                arena,
+                &step.predicates,
+                shapes,
+                0,
+                ctx,
+                run_items.collect(),
+            )?);
+            continue;
+        };
+        let picked = shape.index(end - start).and_then(|i| run_items.nth(i));
+        // The rest of the run, so that the next run starts at its own start.
+        run_items.for_each(drop);
+        let Some(item) = picked else {
+            continue;
+        };
+        if step.predicates.len() == 1 {
+            result.push(item);
+        } else {
+            result.extend(eval_predicates(
+                arena,
+                &step.predicates,
+                shapes,
+                1,
+                ctx,
+                vec![item],
+            )?);
+        }
     }
     Ok(result)
 }
@@ -1717,53 +1890,55 @@ struct AxisStepItems<N: DomNavigator> {
 ///
 /// When `want_runs` is set, the result records where each input node's own run
 /// of results starts, which is what a step's predicates need as their input
-/// sequence (§3.2.2).
+/// sequence (§3.2.2). A `limit` stops the axis after that many items; it is for
+/// one input node, whose one run it cuts short.
 fn apply_axis_iterator<N: DomNavigator>(
     axis: Axis,
     node_test: Option<NodeTest>,
     ctx: XPathContext<'_>,
-    base_iter: VecNodeIterator<N>,
+    base_iter: SliceNodeIterator<'_, N>,
     want_runs: bool,
+    limit: Option<usize>,
 ) -> Result<AxisStepItems<N>, XPathError> {
     match axis {
         Axis::Child => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, ChildAxis);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::Descendant => {
             let mut iter = DescendantNodeIterator::new(ctx, node_test, false, base_iter);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::DescendantOrSelf => {
             let mut iter = DescendantNodeIterator::new(ctx, node_test, true, base_iter);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::Attribute => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, AttributeAxis);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::SelfAxis => {
             // SelfAxis returns current node via move_to_first, so match_self=false
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, SelfAxis);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::Parent => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, ParentAxis);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::Ancestor => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, AncestorAxis);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::AncestorOrSelf => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, true, base_iter, AncestorAxis);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::FollowingSibling => {
             let mut iter = SequentialAxisNodeIterator::new(
@@ -1773,7 +1948,7 @@ fn apply_axis_iterator<N: DomNavigator>(
                 base_iter,
                 FollowingSiblingAxis,
             );
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::PrecedingSibling => {
             let mut iter = SequentialAxisNodeIterator::new(
@@ -1783,15 +1958,15 @@ fn apply_axis_iterator<N: DomNavigator>(
                 base_iter,
                 PrecedingSiblingAxis,
             );
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::Following => {
             let mut iter = FollowingNodeIterator::new(ctx, node_test, base_iter);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::Preceding => {
             let mut iter = PrecedingNodeIterator::new(ctx, node_test, base_iter);
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
         Axis::Namespace => {
             let mut iter = SequentialAxisNodeIterator::new(
@@ -1801,7 +1976,7 @@ fn apply_axis_iterator<N: DomNavigator>(
                 base_iter,
                 NamespaceAxis::default(),
             );
-            collect_axis_iterator(&mut iter, want_runs)
+            collect_axis_iterator(&mut iter, want_runs, limit)
         }
     }
 }
@@ -1829,11 +2004,16 @@ fn collect_iterator<I: XmlNodeIterator>(
 /// Every axis iterator in [`crate::xpath::axis_iterators`] restarts
 /// `sequential_position()` at 1 when it moves on to the next input node, which
 /// is what delimits the runs.
+///
+/// With a `limit` (only with `want_runs`) no item past the first `limit` is
+/// asked for.
 fn collect_axis_iterator<I: XmlNodeIterator>(
     iter: &mut I,
     want_runs: bool,
+    limit: Option<usize>,
 ) -> Result<AxisStepItems<I::Navigator>, XPathError> {
     if !want_runs {
+        debug_assert!(limit.is_none(), "a limit is for the runs of a step");
         return Ok(AxisStepItems {
             items: collect_iterator(iter)?,
             run_starts: Vec::new(),
@@ -1843,7 +2023,7 @@ fn collect_axis_iterator<I: XmlNodeIterator>(
     let mut results = Vec::new();
     let mut run_starts = Vec::new();
     let mut prev_pos = 0usize;
-    while iter.move_next()? {
+    while limit.is_none_or(|limit| results.len() < limit) && iter.move_next()? {
         if let Some(item_ref) = iter.current() {
             let pos = iter.sequential_position();
             debug_assert!(
@@ -1878,21 +2058,67 @@ fn collect_axis_iterator<I: XmlNodeIterator>(
 /// Evaluate a filter expression (`expr[predicate][predicate]...`).
 fn eval_filter_expr<N: DomNavigator>(
     arena: &AstArena,
+    id: AstNodeId,
     filter_expr: &FilterExprNode,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<XPathValue<N>, XPathError> {
-    // Evaluate the base expression
-    let base_value = eval_node(arena, filter_expr.base, ctx)?;
-
     // If no predicates, return base value directly
     if filter_expr.predicates.is_empty() {
-        return Ok(base_value);
+        return eval_node(arena, filter_expr.base, ctx);
     }
 
-    // Apply predicates
-    let items = base_value.into_vec();
-    let filtered = eval_predicates(arena, &filter_expr.predicates, ctx, items)?;
+    let computed;
+    let shapes = match arena.kept_step(id) {
+        Some(kept) => &kept.shapes,
+        None => {
+            computed = PredicateShapes::of(arena, &filter_expr.predicates);
+            &computed
+        }
+    };
+
+    // `$v[n]`, `$v[last()]`: the variable's value is read where it is bound,
+    // and only the item the first predicate keeps is copied, not the whole
+    // sequence.
+    if let (Some(first), AstNode::VarRef(var_ref)) = (
+        shapes.get(0),
+        arena.get(unwrap_operand(arena, filter_expr.base)),
+    ) {
+        let picked = {
+            let items = variable_value(ctx, var_ref)?.as_slice();
+            first.index(items.len()).map(|i| items[i].clone())
+        };
+        let Some(item) = picked else {
+            return Ok(XPathValue::empty());
+        };
+        if filter_expr.predicates.len() == 1 {
+            return Ok(XPathValue::from_item(item));
+        }
+        let filtered = eval_predicates(arena, &filter_expr.predicates, shapes, 1, ctx, vec![item])?;
+        return Ok(XPathValue::from_sequence(filtered));
+    }
+
+    // Evaluate the base expression, then apply predicates
+    let items = eval_node(arena, filter_expr.base, ctx)?.into_vec();
+    let filtered = eval_predicates(arena, &filter_expr.predicates, shapes, 0, ctx, items)?;
     Ok(XPathValue::from_sequence(filtered))
+}
+
+/// The value bound to the variable `var_ref` refers to.
+///
+/// # Errors
+///
+/// `Internal` when the reference was never bound to a slot, and XPDY0002 when
+/// its slot holds no value (an external variable that was not set).
+fn variable_value<'c, N: DomNavigator>(
+    ctx: &'c DynamicContext<'_, N>,
+    var_ref: &VarRefNode,
+) -> Result<&'c XPathValue<N>, XPathError> {
+    let slot = var_ref
+        .slot
+        .ok_or_else(|| XPathError::Internal("Variable reference not bound".to_string()))?;
+    ctx.get_variable(slot).ok_or_else(|| XPathError::XPDY0002 {
+        message: format!("Variable ${} is not set", var_ref.local_name),
+    })
 }
 
 /// Evaluate predicates on a sequence of items.
@@ -1900,15 +2126,26 @@ fn eval_filter_expr<N: DomNavigator>(
 /// Each predicate is evaluated in order. For each predicate:
 /// - If the predicate evaluates to a number, select the item at that position
 /// - Otherwise, use effective boolean value to filter
+///
+/// A predicate whose [`Positional`] shape is in `shapes` (read from
+/// `predicates`) is not evaluated: the item at its position is taken. The
+/// predicates before `from` are not applied: the caller already has.
 fn eval_predicates<N: DomNavigator>(
     arena: &AstArena,
     predicates: &[AstNodeId],
+    shapes: &PredicateShapes,
+    from: usize,
     ctx: &mut DynamicContext<'_, N>,
     mut items: Vec<XmlItem<N>>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
-    for &pred_id in predicates {
+    for (index, &pred_id) in predicates.iter().enumerate().skip(from) {
         if items.is_empty() {
             break;
+        }
+
+        if let Some(shape) = shapes.get(index) {
+            shape.keep(&mut items);
+            continue;
         }
 
         let size = items.len();
@@ -1965,6 +2202,210 @@ fn eval_predicates<N: DomNavigator>(
     }
 
     Ok(items)
+}
+
+/// A predicate that selects by position alone, recognized in the tree so that
+/// the predicate is not evaluated once per item.
+///
+/// XPath 2.0 §3.2.2: a predicate whose value is a number keeps the item whose
+/// context position equals it. The shapes are the ones whose value is known
+/// without a focus, or is the focus itself: an integer literal (`[3]`),
+/// `fn:last()` (`[last()]`), and `fn:position()` compared with an integer
+/// literal by `=` or `eq`, either side (`[position() = 3]`, `[3 eq
+/// position()]`). None of them raises an error or a warning, and they give
+/// the same answer in XPath 1.0 mode, where the literal is an `xs:integer` too
+/// and the two focus functions return the same values as doubles. Anything
+/// else — `[1.0]`, `[1e0]`, `[-1]` (a unary minus), `[1 + 0]` — is evaluated
+/// for every item.
+///
+/// `fn:last()` and `fn:position()` are recognized by their built-in handles,
+/// as [`crate::xpath::deps`] reads them: they are answered here, with their F&O
+/// meaning, without a call to the context's function evaluator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Positional {
+    /// The item at this 1-based position, if the sequence has one. `0`
+    /// selects nothing, and so does an all-digit literal too large for
+    /// `usize`, which is read as `0`: no position equals it.
+    At(usize),
+    /// The last item.
+    Last,
+}
+
+/// How many wrappers [`Positional::of`] looks through around one operand: a
+/// parenthesized literal, `[(1)]`, is an `Expr` in a `PathExpr` in an `Expr`
+/// in a `PathExpr`.
+const POSITIONAL_WRAPPERS: usize = 4;
+
+impl Positional {
+    /// The shape of the predicate `pred`, or `None` for the general path.
+    fn of(arena: &AstArena, pred: AstNodeId) -> Option<Self> {
+        let operand = |id| arena.get(unwrap_operand(arena, id));
+        let at = |literal: &AstNode| match literal {
+            AstNode::Value(ValueNode::Integer(text)) => position_literal(text).map(Positional::At),
+            _ => None,
+        };
+        match operand(pred) {
+            node @ AstNode::Value(_) => at(node),
+            node if is_focus_call(node, FunctionId::Last) => Some(Positional::Last),
+            AstNode::BinaryOp(op)
+                if matches!(op.kind, BinaryOpKind::GeneralEq | BinaryOpKind::ValueEq) =>
+            {
+                let (left, right) = (operand(op.left), operand(op.right));
+                if is_focus_call(left, FunctionId::Position) {
+                    at(right)
+                } else if is_focus_call(right, FunctionId::Position) {
+                    at(left)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The 0-based index of the item this shape selects from a sequence of
+    /// `size` items, if there is one: the position, counted in the sequence
+    /// as the predicate sees it, less one.
+    fn index(self, size: usize) -> Option<usize> {
+        match self {
+            Positional::At(n) => n.checked_sub(1).filter(|&i| i < size),
+            Positional::Last => size.checked_sub(1),
+        }
+    }
+
+    /// Keep the one item of a non-empty `items` this shape selects, or none.
+    fn keep<T>(self, items: &mut Vec<T>) {
+        match self.index(items.len()) {
+            Some(i) => {
+                items.swap(0, i);
+                items.truncate(1);
+            }
+            None => items.clear(),
+        }
+    }
+}
+
+/// The value of an integer literal as a position: its text read as `usize`
+/// when it is all ASCII digits (`0` when it overflows), else `None`. The
+/// parser gives only such text; a tree built through [`AstArena::add`] may
+/// hold any other, which takes the general path.
+fn position_literal(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.parse::<usize>().unwrap_or(0))
+}
+
+/// Whether `node` is a call of `fn:last()` or `fn:position()` (`which`) bound
+/// to the built-in function.
+fn is_focus_call(node: &AstNode, which: FunctionId) -> bool {
+    matches!(
+        node,
+        AstNode::FunctionCall(call)
+            if call.args.is_empty()
+                && call.function_handle == Some(FunctionHandle::from(which))
+    )
+}
+
+/// Look through the wrappers that evaluate to their one operand: an `Expr` of
+/// one item, and a relative `PathExpr` whose one step is a literal, a function
+/// call, a variable reference or an `Expr` (a primary, which
+/// [`eval_path_expr`] evaluates once with the outer focus). At most
+/// [`POSITIONAL_WRAPPERS`] of them.
+fn unwrap_operand(arena: &AstArena, mut id: AstNodeId) -> AstNodeId {
+    for _ in 0..POSITIONAL_WRAPPERS {
+        id = match arena.get(id) {
+            AstNode::Expr(expr) if expr.items.len() == 1 => expr.items[0],
+            AstNode::PathExpr(path)
+                if !path.is_absolute
+                    && path.steps.len() == 1
+                    && matches!(
+                        arena.get(path.steps[0]),
+                        AstNode::Value(_)
+                            | AstNode::FunctionCall(_)
+                            | AstNode::VarRef(_)
+                            | AstNode::Expr(_)
+                    ) =>
+            {
+                path.steps[0]
+            }
+            _ => return id,
+        };
+    }
+    id
+}
+
+/// The [`Positional`] shapes of the predicates of one step or filter
+/// expression, read once for an evaluation of it, not once per context node.
+#[derive(Debug, Clone)]
+struct PredicateShapes {
+    /// The shapes of the first predicates.
+    first: [Option<Positional>; PredicateShapes::INLINE],
+    /// The shapes of the predicates after them; empty for most expressions.
+    rest: Vec<Option<Positional>>,
+}
+
+impl PredicateShapes {
+    /// How many shapes are kept without an allocation.
+    const INLINE: usize = 4;
+
+    fn of(arena: &AstArena, predicates: &[AstNodeId]) -> Self {
+        let mut first = [None; Self::INLINE];
+        for (shape, &pred) in first.iter_mut().zip(predicates) {
+            *shape = Positional::of(arena, pred);
+        }
+        let rest = predicates
+            .iter()
+            .skip(Self::INLINE)
+            .map(|&pred| Positional::of(arena, pred))
+            .collect();
+        PredicateShapes { first, rest }
+    }
+
+    /// The shape of predicate `index`, if it has one.
+    fn get(&self, index: usize) -> Option<Positional> {
+        match self.first.get(index) {
+            Some(shape) => *shape,
+            None => self.rest.get(index - Self::INLINE).copied().flatten(),
+        }
+    }
+}
+
+/// What an evaluation of a path step or a filter expression would compute
+/// from the tree alone: kept by the arena once the whole expression is bound
+/// ([`keep_steps`]).
+#[derive(Debug, Clone)]
+pub(crate) struct KeptStep {
+    shapes: PredicateShapes,
+    /// A path step's runtime node test, when binding resolved its name test.
+    node_test: Option<NodeTest>,
+}
+
+/// Keep, for every path step and filter expression of `arena`, what an
+/// evaluation would compute from the tree alone. Call once the whole
+/// expression is bound: the arena drops it at its next change.
+pub(crate) fn keep_steps(arena: &mut AstArena) {
+    let mut kept = Vec::new();
+    for id in 0..arena.len() as AstNodeId {
+        let (predicates, node_test) = match arena.get(id) {
+            AstNode::PathStep(step) => (
+                &step.predicates,
+                step.resolved_test.as_ref().map(|resolved| {
+                    name_test_for_principal_kind(resolved.clone(), principal_node_kind(step.axis))
+                }),
+            ),
+            AstNode::FilterExpr(filter) if !filter.predicates.is_empty() => {
+                (&filter.predicates, None)
+            }
+            _ => continue,
+        };
+        if predicates.is_empty() && node_test.is_none() {
+            continue;
+        }
+        let shapes = PredicateShapes::of(arena, predicates);
+        kept.push((id, KeptStep { shapes, node_test }));
+    }
+    arena.set_kept_steps(kept);
 }
 
 use std::ops::ControlFlow;
@@ -2188,25 +2629,38 @@ fn eval_value<N: DomNavigator>(
             Ok(XPathValue::integer(i))
         }
 
-        ValueNode::Decimal(s) => {
-            if mode == XPathMode::XPath10 {
-                // XPath 1.0: all numbers are doubles
-                let d: f64 = s.parse().unwrap_or(f64::NAN);
-                Ok(XPathValue::double(d))
-            } else {
-                // XPath 2.0 §3.1.1: the value of a decimal literal is the
-                // literal cast to xs:decimal — never a rounded neighbour.
-                let d = crate::xpath::cast::decimal_from_lexical(s)?;
-                Ok(XPathValue::decimal(d))
-            }
-        }
+        ValueNode::Decimal(s) => decimal_literal(s, mode).map(|value| literal_value(&value)),
 
-        ValueNode::Double(s) => {
-            let d: f64 = s.parse().unwrap_or(f64::NAN);
-            Ok(XPathValue::double(d))
-        }
+        ValueNode::Double(s) => Ok(literal_value(&double_literal(s))),
 
         ValueNode::Typed(xml_value) => Ok(XPathValue::from_atomic(xml_value.clone())),
+    }
+}
+
+/// The value of the decimal literal `s` in `mode`.
+pub(crate) fn decimal_literal(s: &str, mode: XPathMode) -> Result<NumericLiteral, XPathError> {
+    if mode == XPathMode::XPath10 {
+        // XPath 1.0: all numbers are doubles
+        Ok(NumericLiteral::Double(s.parse().unwrap_or(f64::NAN)))
+    } else {
+        // XPath 2.0 §3.1.1: the value of a decimal literal is the
+        // literal cast to xs:decimal — never a rounded neighbour.
+        crate::xpath::cast::decimal_from_lexical(s).map(NumericLiteral::Decimal)
+    }
+}
+
+/// The value of the double literal `s`.
+pub(crate) fn double_literal(s: &str) -> NumericLiteral {
+    NumericLiteral::Double(s.parse().unwrap_or(f64::NAN))
+}
+
+/// A numeric literal's value as an XPath value.
+#[inline]
+fn literal_value<N: DomNavigator>(literal: &NumericLiteral) -> XPathValue<N> {
+    match literal {
+        NumericLiteral::Integer(i) => XPathValue::integer(i.clone()),
+        NumericLiteral::Decimal(d) => XPathValue::decimal(*d),
+        NumericLiteral::Double(d) => XPathValue::double(*d),
     }
 }
 

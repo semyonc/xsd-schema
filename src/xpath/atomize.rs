@@ -12,6 +12,8 @@
 //! - For empty sequences, returns None
 //! - For sequences with more than one item, raises XPTY0004
 
+use std::borrow::Cow;
+
 use super::error::XPathError;
 use super::functions::XPathValue;
 use super::iterator::XmlItem;
@@ -106,6 +108,11 @@ impl Iterator for ListMembers {
 impl ExactSizeIterator for ListMembers {}
 
 impl ListMembers {
+    /// The members not taken yet, in order.
+    pub(crate) fn into_vec(self) -> Vec<XmlValue> {
+        self.items.collect()
+    }
+
     /// At most one member: `None` for an empty list, the member for one, and
     /// the type error `XPTY0004` for more — the rule of every operand and
     /// parameter that takes an optional single atomic value (XPath 2.0 §3.1.5,
@@ -394,8 +401,8 @@ fn atomic_to_number(atom: &XmlAtomicValue) -> f64 {
     match atom {
         XmlAtomicValue::Double(d) => *d,
         XmlAtomicValue::Float(f) => *f as f64,
-        XmlAtomicValue::Decimal(d) => d.to_string().parse().unwrap_or(f64::NAN),
-        XmlAtomicValue::Integer(i) => i.to_string().parse().unwrap_or(f64::NAN),
+        XmlAtomicValue::Decimal(d) => crate::types::exact_decimal::decimal_to_f64(d),
+        XmlAtomicValue::Integer(i) => crate::types::exact_decimal::integer_to_f64(i),
         XmlAtomicValue::Boolean(b) => {
             if *b {
                 1.0
@@ -487,35 +494,45 @@ pub(crate) fn unwrap_union_owned(value: XmlValue) -> XmlValue {
 /// of the first node in document order, or "" if empty.
 /// For atomic values, delegates to the standard string conversion.
 pub(crate) fn first_node_string_value<N: DomNavigator>(value: &XPathValue<N>) -> String {
+    match xpath10_string_item(value) {
+        Some(XmlItem::Node(n)) => n.value(),
+        Some(XmlItem::Atomic(v)) => v.to_string_value(),
+        None => String::new(),
+    }
+}
+
+/// [`first_node_string_value`] for a reader: a node's string value is
+/// borrowed where the navigator can lend it.
+fn first_node_string<N: DomNavigator>(value: &XPathValue<N>) -> Cow<'_, str> {
+    match xpath10_string_item(value) {
+        Some(XmlItem::Node(n)) => n.value_ref(),
+        Some(XmlItem::Atomic(v)) => Cow::Owned(v.to_string_value()),
+        None => Cow::Borrowed(""),
+    }
+}
+
+/// The item whose string value is the XPath 1.0 string of `value`: the first
+/// node in document order, else the first item when it is atomic; `None` for
+/// the empty string.
+fn xpath10_string_item<N: DomNavigator>(value: &XPathValue<N>) -> Option<&XmlItem<N>> {
     match value {
-        XPathValue::Empty => String::new(),
-        XPathValue::Item(XmlItem::Node(n)) => n.value(),
-        XPathValue::Item(XmlItem::Atomic(v)) => v.to_string_value(),
+        XPathValue::Empty => None,
+        XPathValue::Item(item) => Some(item),
         XPathValue::Sequence(items) => {
             // Find the document-order-first node in a single pass
-            let mut first_node: Option<&N> = None;
+            let mut first_node: Option<&XmlItem<N>> = None;
             for item in items {
                 if let XmlItem::Node(n) = item {
-                    if let Some(current) = first_node {
-                        if crate::xpath::node_ops::compare_document_order(n, current)
-                            == std::cmp::Ordering::Less
-                        {
-                            first_node = Some(n);
-                        }
-                    } else {
-                        first_node = Some(n);
+                    match first_node {
+                        Some(XmlItem::Node(current))
+                            if crate::xpath::node_ops::compare_document_order(n, current)
+                                != std::cmp::Ordering::Less => {}
+                        _ => first_node = Some(item),
                     }
                 }
             }
-            if let Some(n) = first_node {
-                return n.value();
-            }
             // Fallback: if no nodes, use first atomic's string value
-            if let Some(XmlItem::Atomic(v)) = items.first() {
-                v.to_string_value()
-            } else {
-                String::new()
-            }
+            first_node.or_else(|| items.first().filter(|item| item.is_atomic()))
         }
     }
 }
@@ -536,7 +553,7 @@ pub(crate) fn to_number_10<N: DomNavigator>(value: &XPathValue<N>) -> f64 {
     match value {
         XPathValue::Empty => f64::NAN,
         XPathValue::Item(XmlItem::Atomic(v)) => to_number_xpath10(v),
-        _ => xpath10_string_to_number(&to_string_10(value)),
+        _ => xpath10_string_to_number(&first_node_string(value)),
     }
 }
 

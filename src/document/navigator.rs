@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::ids::{NameId, SimpleTypeKey, TypeKey};
+use crate::namespace::{well_known, NameTable, QNameIds};
 use crate::navigator::{
     DomNavigator, DomNodeType, NamespaceAxisScope, NavigatorError, TypedValue, XmlNodeOrder,
 };
@@ -283,6 +284,59 @@ impl<'a> BufferDocNavigator<'a> {
         self.current_ns = NsRef::NULL;
         self.attr_index = 0;
         self.ns_list.clear();
+    }
+
+    /// The previous sibling of the current node — a child of `parent_ref`
+    /// that is not its first content child — found from the document layout,
+    /// in as many steps as the deepest node at the end of that sibling's
+    /// subtree is deep in it.
+    ///
+    /// The flat node layout is document order (the builder allocates every
+    /// node as it is reached, an element's attribute pairs directly after the
+    /// element and before its content), so the node just before the current
+    /// one is the previous sibling, one of its attribute pairs, or the last
+    /// node inside it; its parent links lead up to the previous sibling.
+    ///
+    /// The node reached is taken only when it is not an attribute and its
+    /// `next_sibling` is the current node: exactly the link
+    /// [`prev_sibling_by_chain`](Self::prev_sibling_by_chain) looks for, so
+    /// the answer is that walk's whenever this one gives one. `None` — no
+    /// such node, as for a cursor that sits on an attribute node without its
+    /// virtual parent — leaves the question to that walk.
+    fn prev_sibling_by_layout(&self, parent_ref: u32) -> Option<u32> {
+        let mut cursor = self.current.checked_sub(1)?;
+        loop {
+            let node = self.doc.nodes.get(cursor);
+            if node.parent == parent_ref {
+                let linked =
+                    node.node_type() != NodeType::Attribute && node.next_sibling == self.current;
+                return linked.then_some(cursor);
+            }
+            // A parent comes before its children in the layout; a link that
+            // does not lead up (or `NULL`) ends the walk.
+            if node.parent >= cursor {
+                return None;
+            }
+            cursor = node.parent;
+        }
+    }
+
+    /// The previous sibling of the current node by the sibling chain: the
+    /// child of its parent, from `first` (the parent's first content child)
+    /// on, whose `next_sibling` is the current node. Costs the current node's
+    /// position among its siblings.
+    fn prev_sibling_by_chain(&self, first: u32) -> Option<u32> {
+        let mut child = first;
+        loop {
+            let next = self.doc.nodes.get(child).next_sibling;
+            if next == self.current {
+                return Some(child);
+            }
+            if next == NULL {
+                return None;
+            }
+            child = next;
+        }
     }
 
     /// Restore cursor state from saved values (for position-unchanged-on-false).
@@ -889,17 +943,16 @@ impl<'a> DomNavigator for BufferDocNavigator<'a> {
         if first == self.current {
             return false;
         }
-        let mut child = first;
-        loop {
-            let next = self.doc.nodes.get(child).next_sibling;
-            if next == self.current {
-                self.current = child;
-                return true;
+        let previous = match self.prev_sibling_by_layout(parent_ref) {
+            Some(previous) => Some(previous),
+            None => self.prev_sibling_by_chain(first),
+        };
+        match previous {
+            Some(previous) => {
+                self.current = previous;
+                true
             }
-            if next == NULL {
-                return false;
-            }
-            child = next;
+            None => false,
         }
     }
 
@@ -1084,6 +1137,38 @@ impl<'a> DomNavigator for BufferDocNavigator<'a> {
         }
     }
 
+    /// The ids of an element's or attribute's name as the document keeps them,
+    /// and a namespace node's prefix, in no namespace and with no prefix, when
+    /// `names` is the table the document was built over. `None` for another
+    /// table, before anything of the node is read, and for other nodes.
+    #[inline]
+    fn name_ids(&self, names: &NameTable) -> Option<QNameIds<'_>> {
+        if !std::ptr::eq(names, self.doc.names) {
+            return None;
+        }
+        if self.is_on_namespace() {
+            return Some(QNameIds {
+                names: self.doc.names,
+                local_name: self.ns_node().prefix,
+                namespace_uri: well_known::EMPTY,
+                prefix: well_known::EMPTY,
+            });
+        }
+        let node = self.node();
+        match node.node_type() {
+            NodeType::Element | NodeType::Attribute => {
+                let qname = self.doc.qname_table.get(node.value);
+                Some(QNameIds {
+                    names: self.doc.names,
+                    local_name: qname.local_name,
+                    namespace_uri: qname.namespace_uri,
+                    prefix: qname.prefix,
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn namespace_uri(&self) -> &str {
         if self.is_on_namespace() {
             // Namespace nodes themselves don't have a namespace URI
@@ -1208,8 +1293,7 @@ impl<'a> DomNavigator for BufferDocNavigator<'a> {
         if self.is_on_namespace() {
             return TypedValue::Untyped;
         }
-        let node = self.node();
-        if node.has_flag(Node::IS_NIL) {
+        if self.is_nilled() {
             return TypedValue::Nilled;
         }
         let binding = match self.schema_binding() {
@@ -1269,6 +1353,15 @@ impl<'a> DomNavigator for BufferDocNavigator<'a> {
             Ok(r) => TypedValue::Value(self.resolve_qname_typed_value(r.typed_value)),
             Err(_) => TypedValue::Untyped,
         }
+    }
+
+    /// The node's `IS_NIL` flag, which the typed builder sets on an element it
+    /// found nilled and a copy that preserves annotations replays; the typed
+    /// value answers [`TypedValue::Nilled`] from the same flag. The namespace
+    /// cursor keeps `current` on the owning element, so it is rejected
+    /// explicitly.
+    fn is_nilled(&self) -> bool {
+        !self.is_on_namespace() && self.node().has_flag(Node::IS_NIL)
     }
 
     /// The is-idrefs property (XDM 1.0 §5.6): set on an element or attribute
@@ -1796,6 +1889,481 @@ mod tests {
         assert!(nav.move_to_prev_sibling());
         assert_eq!(nav.local_name(), "a");
         assert!(!nav.move_to_prev_sibling());
+    }
+
+    /// Sibling lists of every shape the previous-sibling step meets: mixed
+    /// content (text, comments, processing instructions, CDATA, white space),
+    /// previous siblings with attributes and deep content, attributes on the
+    /// parent, namespace declarations, nodes around the document element, a
+    /// deep last sibling.
+    const PREV_SIBLING_DOCS: &[&str] = &[
+        "<r/>",
+        "<r><a/><b/><c/></r>",
+        "<r>t1<a/>t2<!--c--><?p d?><![CDATA[x]]>  <b>in</b> \n</r>",
+        "<r k='1' l='2'><a x='1' y='2'><b><c><d z='3'/></c></b></a><e/>\
+         <f w='1'><g>t</g>u</f><h a='1'/>v</r>",
+        "<r xmlns='urn:d' xmlns:p='urn:p'><p:a xmlns:q='urn:q' q:k='v'><q:b/></p:a>\
+         <b xmlns=''/><p:c/></r>",
+        "<!--before--><?pi one?><r><a/></r><!--after--><?pi two?>",
+        "<r><a><b><c><d><e/></d></c></b></a><x/><a><b><c><d><e>t</e></d></c></b></a>\
+         <y k='v'/></r>",
+    ];
+
+    /// `move_to_prev_sibling` as 0.4.0 computed it, for a cursor on `current`
+    /// with no virtual parent and no tree top: the child of the parent, from
+    /// its first content child on, whose `next_sibling` is `current`.
+    fn prev_sibling_by_the_sibling_chain(doc: &BufferDocument<'_>, current: u32) -> Option<u32> {
+        let parent = doc.nodes.get(current).parent;
+        if parent == NULL {
+            return None;
+        }
+        let first = doc.first_content_child_of(parent)?;
+        if first == current {
+            return None;
+        }
+        let mut child = first;
+        loop {
+            let next = doc.nodes.get(child).next_sibling;
+            if next == current {
+                return Some(child);
+            }
+            if next == NULL {
+                return None;
+            }
+            child = next;
+        }
+    }
+
+    /// The previous sibling `move_to_prev_sibling` gives for a cursor on every
+    /// node of `doc` — elements, text, comments, processing instructions,
+    /// attribute nodes and their value nodes, the end sentinel — against the
+    /// sibling chain.
+    fn assert_prev_sibling_is_the_chain_one(doc: &BufferDocument<'_>, what: &str) {
+        for current in 0..doc.nodes.len() {
+            let want = prev_sibling_by_the_sibling_chain(doc, current);
+            let mut nav = BufferDocNavigator::new(doc, current);
+            let got = nav.move_to_prev_sibling().then(|| nav.current_ref());
+            assert_eq!(got, want, "{what}: node {current}");
+            if got.is_none() {
+                assert_eq!(nav.current_ref(), current, "{what}: node {current} moved");
+            }
+        }
+    }
+
+    /// The schema of the typed document below: default attributes, a
+    /// default element value, mixed content.
+    const PREV_SIBLING_SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r">
+          <xs:complexType mixed="true">
+            <xs:sequence>
+              <xs:element name="a" minOccurs="0" maxOccurs="unbounded">
+                <xs:complexType>
+                  <xs:sequence>
+                    <xs:element name="b" minOccurs="0" type="xs:string" default="dflt"/>
+                  </xs:sequence>
+                  <xs:attribute name="d" type="xs:string" default="x"/>
+                </xs:complexType>
+              </xs:element>
+            </xs:sequence>
+            <xs:attribute name="k" type="xs:int" default="1"/>
+          </xs:complexType>
+        </xs:element>
+      </xs:schema>"#;
+
+    /// Documents from every path that builds one: text, a typed build (which
+    /// adds default attributes and values), a copy of each text document, and
+    /// a fragment buffer of several top-level trees built through the
+    /// builder's own calls.
+    fn prev_sibling_documents<'a>(
+        arena: &'a Bump,
+        names: &'a NameTable,
+        schema_set: &'a SchemaSet,
+    ) -> Vec<(String, BufferDocument<'a>)> {
+        use crate::document::{BufferDocumentBuilder, BufferDocumentOptions, CopyOptions};
+
+        let mut docs = Vec::new();
+        for xml in PREV_SIBLING_DOCS {
+            let parsed = build_doc(xml, arena, names);
+            let mut builder =
+                BufferDocumentBuilder::new(arena, names, None, BufferDocumentOptions::default())
+                    .unwrap();
+            builder
+                .copy_subtree(&parsed.create_navigator(), CopyOptions::default())
+                .unwrap();
+            docs.push((format!("copy of {xml}"), builder.finalize().unwrap()));
+            docs.push((xml.to_string(), parsed));
+        }
+
+        let typed = crate::document::build_typed_document(
+            "<r>t<a><b/></a>u<a/><!--c--><a d='y'><b>v</b></a></r>".as_bytes(),
+            arena,
+            schema_set,
+            BufferDocumentOptions::default(),
+        )
+        .unwrap();
+        docs.push(("typed".to_string(), typed));
+
+        let mut builder =
+            BufferDocumentBuilder::new(arena, names, None, BufferDocumentOptions::fragment())
+                .unwrap();
+        builder.start_element("a", "", "", &[]).unwrap();
+        builder.attribute("k", "", "", "v").unwrap();
+        builder.end_of_attributes();
+        builder.start_element("x", "", "", &[]).unwrap();
+        builder.end_of_attributes();
+        builder.text("deep");
+        builder.end_element().unwrap();
+        builder.end_element().unwrap();
+        builder.comment("c").unwrap();
+        builder.text("t");
+        builder.processing_instruction("p", "d").unwrap();
+        builder.start_element("b", "", "", &[]).unwrap();
+        builder.attribute("k", "", "", "w").unwrap();
+        builder.end_of_attributes();
+        builder.end_element().unwrap();
+        docs.push((
+            "fragment of four trees".to_string(),
+            builder.finalize().unwrap(),
+        ));
+        docs
+    }
+
+    fn prev_sibling_schema_set() -> SchemaSet {
+        let mut schema_set = SchemaSet::new();
+        crate::pipeline::load_and_process_schema(
+            PREV_SIBLING_SCHEMA.as_bytes(),
+            "prev-sibling.xsd",
+            &mut schema_set,
+            None,
+        )
+        .unwrap();
+        schema_set
+    }
+
+    #[test]
+    fn prev_sibling_is_the_sibling_chain_one_on_every_node() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let schema_set = prev_sibling_schema_set();
+        let docs = prev_sibling_documents(&arena, &names, &schema_set);
+        let typed = &docs.iter().find(|(what, _)| what == "typed").unwrap().1;
+        // The typed build really added the defaults, or it proves nothing.
+        assert_eq!(
+            crate::document::serialize::to_string(&typed.create_navigator(), &Default::default())
+                .unwrap(),
+            "<r k=\"1\">t<a d=\"x\"><b>dflt</b></a>u<a d=\"x\"/><!--c--><a d=\"y\"><b>v</b></a></r>"
+        );
+        for (what, doc) in &docs {
+            assert_prev_sibling_is_the_chain_one(doc, what);
+        }
+    }
+
+    /// Every node under and including `nav`'s: attributes and namespace nodes
+    /// too.
+    fn every_node_of<'a>(nav: BufferDocNavigator<'a>) -> Vec<BufferDocNavigator<'a>> {
+        let mut nodes = Vec::new();
+        let mut pending = vec![nav];
+        while let Some(node) = pending.pop() {
+            nodes.push(node.clone());
+            let mut attribute = node.clone();
+            if attribute.move_to_first_attribute() {
+                loop {
+                    nodes.push(attribute.clone());
+                    if !attribute.move_to_next_attribute() {
+                        break;
+                    }
+                }
+            }
+            let mut namespace = node.clone();
+            if namespace.move_to_first_namespace(NamespaceAxisScope::All) {
+                loop {
+                    nodes.push(namespace.clone());
+                    if !namespace.move_to_next_namespace(NamespaceAxisScope::All) {
+                        break;
+                    }
+                }
+            }
+            let mut child = node.clone();
+            if child.move_to_first_child() {
+                loop {
+                    pending.push(child.clone());
+                    if !child.move_to_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+        nodes
+    }
+
+    /// `value_ref` is `value` on every node of every building path's
+    /// documents — elements of one text run, of several and of none, the
+    /// document node, attributes, namespace nodes, comments and processing
+    /// instructions. XPath reads a node's string value through either.
+    #[test]
+    fn value_ref_is_value_on_every_node() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let schema_set = prev_sibling_schema_set();
+        let mut borrowed = 0;
+        let mut checked = 0;
+        for (what, doc) in prev_sibling_documents(&arena, &names, &schema_set) {
+            let doc = doc_ref(&arena, doc);
+            let mut root = doc.create_navigator();
+            root.move_to_root();
+            for nav in every_node_of(root) {
+                let value_ref = nav.value_ref();
+                assert_eq!(
+                    value_ref,
+                    nav.value(),
+                    "{what}: {:?} {}",
+                    nav.node_type(),
+                    nav.local_name()
+                );
+                borrowed += usize::from(matches!(value_ref, Cow::Borrowed(_)));
+                checked += 1;
+            }
+        }
+        assert!(checked > 250, "{checked}");
+        assert!(borrowed * 2 > checked, "{borrowed} of {checked}");
+    }
+
+    /// A schema with nillable elements of a simple and of a complex type.
+    const NILLABLE_SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="c">
+        <xs:sequence><xs:element name="v" type="xs:string" minOccurs="0"/></xs:sequence>
+        <xs:attribute name="k" type="xs:integer"/>
+      </xs:complexType>
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="i" type="xs:integer" nillable="true" maxOccurs="unbounded"/>
+        <xs:element name="c" type="c" nillable="true" maxOccurs="unbounded"/>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#;
+
+    /// Two nilled elements, `i[2]` and `c[2]`, each declaring the namespace
+    /// itself, so that their namespace nodes sit on a nilled element; and one
+    /// `xsi:nil="false"`.
+    const NILLABLE_INSTANCE: &str = concat!(
+        r#"<r><i>1</i><i xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/>"#,
+        r#"<i xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="false">2</i>"#,
+        r#"<c k="3"><v>t</v></c>"#,
+        r#"<c xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true" k="4"/></r>"#,
+    );
+
+    /// `is_nilled` is `typed_value() == Nilled` on every node — elements, the
+    /// document node, attributes, namespace nodes (whose cursor sits on the
+    /// owning element: on a nilled one too), text, comments — of the typed
+    /// document, of its copies that keep and that strip annotations, and of
+    /// the previous-sibling test's documents (`PREV_SIBLING_DOCS`) from every
+    /// building path.
+    #[test]
+    fn is_nilled_is_the_typed_value_nilled_on_every_node() {
+        use crate::document::{
+            Annotations, BufferDocumentBuilder, BufferDocumentOptions, CopyOptions,
+        };
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut schema_set = SchemaSet::new();
+        crate::pipeline::load_and_process_schema(
+            NILLABLE_SCHEMA.as_bytes(),
+            "nillable.xsd",
+            &mut schema_set,
+            None,
+        )
+        .unwrap();
+        let typed = crate::document::build_typed_document(
+            NILLABLE_INSTANCE.as_bytes(),
+            &arena,
+            &schema_set,
+            BufferDocumentOptions::default(),
+        )
+        .unwrap();
+        let copy = |annotations| {
+            let mut root = typed.create_navigator();
+            assert!(root.move_to_first_child());
+            let mut builder = BufferDocumentBuilder::new(
+                &arena,
+                &names,
+                Some(&schema_set),
+                BufferDocumentOptions::default(),
+            )
+            .unwrap();
+            let options = CopyOptions {
+                annotations,
+                ..CopyOptions::default()
+            };
+            builder.copy_subtree(&root, options).unwrap();
+            builder.finalize().unwrap()
+        };
+        let mut docs = vec![
+            (
+                "copy keeping annotations".to_string(),
+                copy(Annotations::Preserve),
+                2,
+            ),
+            (
+                "copy stripping annotations".to_string(),
+                copy(Annotations::Strip),
+                0,
+            ),
+        ];
+        let p9_schema_set = prev_sibling_schema_set();
+        for (what, doc) in prev_sibling_documents(&arena, &names, &p9_schema_set) {
+            docs.push((what, doc, 0));
+        }
+        docs.push(("typed".to_string(), typed, 2));
+
+        let mut namespaces_of_nilled = 0;
+        for (what, doc, want_nilled) in docs {
+            let doc = doc_ref(&arena, doc);
+            let mut root = doc.create_navigator();
+            root.move_to_root();
+            let mut nilled = 0;
+            for nav in every_node_of(root) {
+                assert_eq!(
+                    nav.is_nilled(),
+                    matches!(nav.typed_value(), TypedValue::Nilled),
+                    "{what}: {:?} {}",
+                    nav.node_type(),
+                    nav.local_name()
+                );
+                nilled += usize::from(nav.is_nilled());
+                if nav.node_type() == DomNodeType::Namespace {
+                    let mut owner = nav.clone();
+                    assert!(owner.move_to_parent());
+                    namespaces_of_nilled += usize::from(owner.is_nilled());
+                }
+            }
+            assert_eq!(nilled, want_nilled, "{what}");
+        }
+        assert!(namespaces_of_nilled >= 4, "{namespaces_of_nilled}");
+    }
+
+    /// Cursors whose previous-sibling step ends before any walk: an attribute
+    /// and a namespace node (virtual parent), a fragment's top node, an
+    /// orphan's top; and the walk back over a fragment's top-level trees.
+    #[test]
+    fn prev_sibling_of_attribute_namespace_and_top_nodes() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let doc = doc_ref(
+            &arena,
+            build_doc(
+                "<r xmlns:p='urn:p'><a k='1' l='2'/><b p:m='3'/></r>",
+                &arena,
+                &names,
+            ),
+        );
+        let mut nav = doc.create_navigator();
+        assert!(nav.move_to_first_child()); // r
+        assert!(nav.move_to_first_child()); // a
+        assert!(nav.move_to_next_sibling()); // b
+        let b = nav.current_ref();
+        let mut attr = nav.clone();
+        assert!(attr.move_to_first_attribute());
+        assert!(!attr.move_to_prev_sibling(), "an attribute has no sibling");
+        assert_eq!(attr.local_name(), "m");
+        let mut ns = nav.clone();
+        assert!(ns.move_to_first_namespace(NamespaceAxisScope::All));
+        assert!(
+            !ns.move_to_prev_sibling(),
+            "a namespace node has no sibling"
+        );
+
+        let mut orphan = BufferDocNavigator::new_orphan(doc, b);
+        assert!(!orphan.move_to_prev_sibling(), "an orphan has no sibling");
+
+        let schema_set = prev_sibling_schema_set();
+        let docs = prev_sibling_documents(&arena, &names, &schema_set);
+        let fragment = &docs.last().unwrap().1;
+        let mut nav = fragment.create_navigator();
+        assert!(nav.move_to_first_child());
+        let mut names_forward = vec![nav.local_name().to_string()];
+        while nav.move_to_next_sibling() {
+            names_forward.push(nav.local_name().to_string());
+        }
+        assert_eq!(names_forward, ["a", "", "", "p", "b"]);
+        let mut back = 0;
+        while nav.move_to_prev_sibling() {
+            back += 1;
+        }
+        assert_eq!(back, 4);
+        assert_eq!(nav.local_name(), "a");
+    }
+
+    /// The step back from a node reaches its previous sibling through the
+    /// layout — never through the sibling chain — for every document of every
+    /// building path: what the layout argument of `move_to_prev_sibling`
+    /// rests on.
+    #[test]
+    fn prev_sibling_is_found_from_the_layout_on_every_building_path() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let schema_set = prev_sibling_schema_set();
+        let mut found = 0;
+        for (what, doc) in &prev_sibling_documents(&arena, &names, &schema_set) {
+            for current in 0..doc.nodes.len() {
+                let Some(want) = prev_sibling_by_the_sibling_chain(doc, current) else {
+                    continue;
+                };
+                let parent = doc.nodes.get(current).parent;
+                let nav = BufferDocNavigator::new(doc, current);
+                assert_eq!(
+                    nav.prev_sibling_by_layout(parent),
+                    Some(want),
+                    "{what}: node {current}"
+                );
+                found += 1;
+            }
+        }
+        assert!(found >= 50, "{found} steps back");
+    }
+
+    /// 200,000 siblings, each element with an attribute and content: walked
+    /// back from the last one to the first, by the navigator and by
+    /// `preceding-sibling::`. The sibling chain takes minutes over this in a
+    /// debug build.
+    #[test]
+    fn prev_sibling_over_200000_siblings() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut xml = String::from("<r>");
+        for _ in 0..100_000 {
+            xml.push_str("<e k='v'><d><d/></d></e>t");
+        }
+        xml.push_str("</r>");
+        let doc = build_doc(&xml, &arena, &names);
+        let mut nav = doc.create_navigator();
+        assert!(nav.move_to_first_child()); // r
+        assert!(nav.move_to_first_child()); // the first e
+        let first = nav.current_ref();
+        while nav.move_to_next_sibling() {}
+        let mut back = 0;
+        while nav.move_to_prev_sibling() {
+            back += 1;
+        }
+        assert_eq!(back, 199_999);
+        assert_eq!(nav.current_ref(), first);
+
+        let ctx = XPathContext::new(&names);
+        let value = XPathExpr::compile(
+            "count(/r/node()[last()]/preceding-sibling::node()), \
+             count(/r/e[last()]/preceding-sibling::e)",
+            &ctx,
+        )
+        .unwrap()
+        .evaluator(&ctx)
+        .run_with_node(doc.create_navigator())
+        .unwrap();
+        let counts: Vec<String> = value
+            .into_vec()
+            .iter()
+            .map(|item| match item {
+                crate::xpath::iterator::XmlItem::Atomic(v) => v.to_string_value(),
+                crate::xpath::iterator::XmlItem::Node(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(counts, ["199999", "99999"]);
     }
 
     // ── 7. move_to_following ─────────────────────────────────────────

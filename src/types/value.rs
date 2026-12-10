@@ -215,8 +215,7 @@ impl XmlValue {
         match &self.value {
             XmlValueKind::Atomic(XmlAtomicValue::Decimal(d)) => Some(*d),
             XmlValueKind::Atomic(XmlAtomicValue::Integer(i)) => {
-                // Try to convert BigInt to Decimal
-                i.to_string().parse().ok()
+                crate::types::exact_decimal::integer_to_decimal(i)
             }
             _ => None,
         }
@@ -235,8 +234,12 @@ impl XmlValue {
         match &self.value {
             XmlValueKind::Atomic(XmlAtomicValue::Double(d)) => Some(*d),
             XmlValueKind::Atomic(XmlAtomicValue::Float(f)) => Some(*f as f64),
-            XmlValueKind::Atomic(XmlAtomicValue::Decimal(d)) => d.to_string().parse().ok(),
-            XmlValueKind::Atomic(XmlAtomicValue::Integer(i)) => i.to_string().parse().ok(),
+            XmlValueKind::Atomic(XmlAtomicValue::Decimal(d)) => {
+                Some(crate::types::exact_decimal::decimal_to_f64(d))
+            }
+            XmlValueKind::Atomic(XmlAtomicValue::Integer(i)) => {
+                Some(crate::types::exact_decimal::integer_to_f64(i))
+            }
             // An `xs:decimal` carried in lexical form (see `as_decimal`): the
             // nearest double, as casting `xs:decimal` to `xs:double` gives it.
             XmlValueKind::Atomic(XmlAtomicValue::String(s))

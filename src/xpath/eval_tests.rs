@@ -6271,7 +6271,7 @@ mod release_review_tests {
 
     /// Check `(expression, expected)` pairs over `instance`, validated against
     /// `schema`, with the schema set in the static context.
-    fn check_typed(schema: &str, instance: &str, cases: &[(&str, &str)]) {
+    pub(super) fn check_typed(schema: &str, instance: &str, cases: &[(&str, &str)]) {
         use crate::document::typed_builder::build_typed_document;
         use crate::document::BufferDocumentOptions;
         let mut schema_set = crate::schema::SchemaSet::xsd11();
@@ -6753,5 +6753,3023 @@ mod wave_b_error_tests {
             XPathError::more_than_one_item().error_code(),
             Some("XPTY0004")
         );
+    }
+}
+
+/// Functions that read a node's string value — `string-length()`,
+/// `normalize-space()`, `fn:id`, `fn:idref`, and XPath 1.0 `number()` and
+/// `number(node)` — answer as their forms over `string(.)` do, on every node
+/// of both navigators.
+mod node_value_read_tests {
+    use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::table::NameTable;
+    use crate::navigator::{DomNavigator, RoXmlNavigator};
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::functions::{XPath10Catalog, XPath10Evaluator};
+    use crate::xpath::{XPathContext, XPathMode};
+
+    const DOC: &str = concat!(
+        r#"<r xmlns:p="urn:p"><a xml:id="a1" k=" 12 " n="-.5" p:z="1e3">  x  y  <b>1e3</b>z"#,
+        r#"<!-- c  c --><?pi  d  ?></a><ref>a1  b2</ref><ref t=" b2 "/><b xml:id="b2">abc</b>"#,
+        r#"<num> -7.25 </num><e/></r>"#,
+    );
+
+    const XPATH20: [(&str, &str); 11] = [
+        (
+            "count(//(node() | @* | namespace::*)[string-length() != string-length(string(.))])",
+            "0",
+        ),
+        (
+            "count(//(node() | @* | namespace::*)[normalize-space() != normalize-space(string(.))])",
+            "0",
+        ),
+        ("count(//(node() | @* | namespace::*)) > 30", "true"),
+        (
+            "sum(//(node() | @*)/string-length()) = sum(//(node() | @*)/string-length(string(.)))",
+            "true",
+        ),
+        ("//a/string-length()", "12"),
+        ("//a/normalize-space()", "x y 1e3z"),
+        (
+            "deep-equal(id(//ref | //ref/@t), id(for $r in (//ref | //ref/@t) return string($r)))",
+            "true",
+        ),
+        (
+            "count(idref(//*/@xml:id)) = count(idref(for $a in //*/@xml:id return string($a)))",
+            "true",
+        ),
+        ("string-join(//@*/normalize-space(), '|')", "a1|12|-.5|1e3|b2|b2"),
+        ("string-join(id(//ref)/name(), ',')", "a,b"),
+        ("string-join(id(//ref/@t)/name(), ',')", "b"),
+    ];
+
+    const XPATH10: [(&str, &str); 7] = [
+        (
+            "count(//node()[string(number()) != string(number(string(.)))])",
+            "0",
+        ),
+        (
+            "count(//@*[string(number()) != string(number(string(.)))])",
+            "0",
+        ),
+        (
+            "count(//node()[string(number(.)) != string(number(string(.)))])",
+            "0",
+        ),
+        (
+            "count(//@*[string(number(.)) != string(number(string(.)))])",
+            "0",
+        ),
+        ("number(//a/@k)", "12"),
+        ("number(//a/@n)", "-0.5"),
+        ("number(//num)", "-7.25"),
+    ];
+
+    fn eval<N: DomNavigator>(nav: N, names: &NameTable, expr: &str, xpath10: bool) -> String {
+        let expr = format!("string({expr})");
+        let catalog = XPath10Catalog;
+        let ctx = if xpath10 {
+            XPathContext::new(names)
+                .with_mode(XPathMode::XPath10)
+                .with_function_catalog(&catalog)
+        } else {
+            XPathContext::new(names)
+        };
+        let compiled = XPathExpr::compile(&expr, &ctx).unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let value = compiled
+            .evaluator(&ctx)
+            .run_with_node_and_setup(Some(nav), |e| {
+                if xpath10 {
+                    e.context().set_function_evaluator(Some(&XPath10Evaluator));
+                }
+            })
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let strings: Vec<String> = value
+            .into_vec()
+            .iter()
+            .filter_map(|item| item.to_owned_string())
+            .collect();
+        strings.join(" ")
+    }
+
+    #[test]
+    fn node_string_values_read_as_string_of_the_node() {
+        let names = NameTable::new();
+        let doc = roxmltree::Document::parse(DOC).expect("parse xml");
+        let arena = bumpalo::Bump::new();
+        let buffer =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(DOC.as_bytes())
+                .expect("parse xml");
+        let buffer_root = || BufferDocNavigator::new(&buffer, buffer.root());
+        for (cases, xpath10) in [(&XPATH20[..], false), (&XPATH10[..], true)] {
+            for (expr, want) in cases {
+                let roxml = eval(RoXmlNavigator::new(&doc), &names, expr, xpath10);
+                assert_eq!(roxml, *want, "roxmltree: {expr}");
+                let buffered = eval(buffer_root(), &names, expr, xpath10);
+                assert_eq!(buffered, *want, "buffer: {expr}");
+            }
+        }
+    }
+
+    /// `fn:id` (F&O 1.0 §15.5.2) selects an element by its `xml:id`, whose
+    /// value is normalized as an ID is (xml:id 1.0 §4): white space stripped
+    /// at both ends and collapsed inside. A value that is not an NCName once
+    /// normalized is never selected; an `id` attribute in no namespace or in
+    /// another one is not an `xml:id`. Both navigators give the same answers.
+    #[test]
+    fn id_selects_the_same_elements_over_both_navigators() {
+        const IDS: &str = concat!(
+            r#"<r xmlns:p="urn:p"><a xml:id="  a1 "/><b xml:id="b&#10;2"/><c xml:id="1c"/>"#,
+            "<d id=\"d1\"/><e p:id=\"e1\"/><f xml:id=\"\tf1\n\"/>",
+            r#"<g xml:id="g1"><h xml:id="h1">t</h></g></r>"#,
+        );
+        const CASES: [(&str, &str); 12] = [
+            ("string-join(id('a1')/name(), ',')", "a"),
+            ("string-join(id(' a1  ')/name(), ',')", "a"),
+            ("count(id('b'))", "0"),
+            ("count(id('2'))", "0"),
+            ("count(id('b 2'))", "0"),
+            ("count(id('1c'))", "0"),
+            ("count(id('d1 e1'))", "0"),
+            // literal white space in an attribute value is a space already
+            ("string-join(id('f1')/name(), ',')", "f"),
+            // in document order, each element once
+            ("string-join(id('h1 g1 a1 h1')/name(), ',')", "a,g,h"),
+            // from any node of the document: a text node, an attribute
+            ("string-join(id('a1', //h/text())/name(), ',')", "a"),
+            ("string-join(id('h1', //g/@xml:id)/name(), ',')", "h"),
+            ("string-join(id('x a1 y')/name(), ',')", "a"),
+        ];
+        let names = NameTable::new();
+        let doc = roxmltree::Document::parse(IDS).expect("parse xml");
+        let arena = bumpalo::Bump::new();
+        let buffer =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(IDS.as_bytes())
+                .expect("parse xml");
+        let mut wrong = Vec::new();
+        for (expr, want) in CASES {
+            let buffered = eval(
+                BufferDocNavigator::new(&buffer, buffer.root()),
+                &names,
+                expr,
+                false,
+            );
+            let roxml = eval(RoXmlNavigator::new(&doc), &names, expr, false);
+            for (navigator, got) in [("buffer", buffered), ("roxmltree", roxml)] {
+                if got != want {
+                    wrong.push(format!("{navigator}: `{expr}` gives {got:?}, not {want:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+/// Predicates that select by position alone (`[3]`, `[last()]`,
+/// `[position() = 3]`) take the item at that position without evaluating the
+/// predicate per item; every result here is the one evaluating it gives.
+mod positional_predicate_tests {
+    use std::cell::Cell;
+
+    use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::table::NameTable;
+    use crate::navigator::DomNavigator;
+    use crate::types::sequence::SequenceType;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::context::DynamicContext;
+    use crate::xpath::error::XPathError;
+    use crate::xpath::functions::{
+        BuiltinEvaluator, DynamicFunctionSignature, FunctionEvaluator, FunctionHandle, FunctionId,
+        FunctionSet, XPath10Catalog, XPath10Evaluator, XPathValue, FN_NAMESPACE,
+    };
+    use crate::xpath::iterator::XmlItem;
+    use crate::xpath::{XPathContext, XPathMode};
+
+    const DOC: &str = concat!(
+        r#"<r><s><e a="1">1</e><e>2</e><e a="3">3</e></s>"#,
+        r#"<s><e>4</e><e a="5">5</e></s><t/></r>"#,
+    );
+
+    /// `(expression, result)`: the items' string values joined by a space.
+    const XPATH20: &[(&str, &str)] = &[
+        // Each shape on a range.
+        ("(1 to 5)[1]", "1"),
+        ("(1 to 5)[3]", "3"),
+        ("(1 to 5)[5]", "5"),
+        ("(1 to 5)[last()]", "5"),
+        ("(1 to 5)[position() = 2]", "2"),
+        ("(1 to 5)[2 = position()]", "2"),
+        ("(1 to 5)[position() eq 4]", "4"),
+        ("(1 to 5)[4 eq position()]", "4"),
+        ("(1 to 5)[(2)]", "2"),
+        ("(1 to 5)[((2))]", "2"),
+        ("(1 to 5)[01]", "1"),
+        ("(1 to 5)[position() = (3)]", "3"),
+        ("(7)[1]", "7"),
+        ("(7)[last()]", "7"),
+        ("(7)[2]", ""),
+        // A literal that is not a position in the sequence.
+        ("(1 to 5)[0]", ""),
+        ("(1 to 5)[6]", ""),
+        ("(1 to 5)[9999]", ""),
+        ("(1 to 5)[99999999999999999999999999]", ""),
+        ("(1 to 5)[position() = 0]", ""),
+        ("(1 to 5)[position() = 99999999999999999999999999]", ""),
+        // Not an integer literal: evaluated per item, as before.
+        ("(1 to 5)[1.0]", "1"),
+        ("(1 to 5)[2.0]", "2"),
+        ("(1 to 5)[1.5]", ""),
+        ("(1 to 5)[2e0]", "2"),
+        ("(1 to 5)[-1]", ""),
+        ("(1 to 5)[+2]", "2"),
+        ("(1 to 5)[1 + 1]", "2"),
+        ("(1 to 5)[last() - 1]", "4"),
+        ("(1 to 5)[position() = 2.0]", "2"),
+        ("(1 to 5)[position() != 2]", "1 3 4 5"),
+        ("(1 to 5)[position() le 2]", "1 2"),
+        ("(1 to 5)[position() = (1, 3)]", "1 3"),
+        ("(1 to 5)[position() = last()]", "5"),
+        ("(1 to 5)[. = 2]", "2"),
+        // Atomic and node filters.
+        ("('a', 'b', 'c')[2]", "b"),
+        ("('a', 'b', 'c')[last()]", "c"),
+        ("(/r/s/e)[1]", "1"),
+        ("(/r/s/e)[4]", "4"),
+        ("(/r/s/e)[last()]", "5"),
+        ("(/r/s/e)[position() = 3]", "3"),
+        ("(//e)[6]", ""),
+        ("(/r/t/e)[1]", ""),
+        ("(/r/t/e)[last()]", ""),
+        // A second predicate counts in what the first one kept.
+        ("(1 to 5)[. > 2][1]", "3"),
+        ("(1 to 5)[1][. > 2]", ""),
+        ("(1 to 5)[2][1]", "2"),
+        ("(1 to 5)[1][2]", ""),
+        ("(1 to 5)[last()][1]", "5"),
+        ("(1 to 5)[last()][last()]", "5"),
+        ("(1 to 10)[. mod 2 = 0][last()]", "10"),
+        ("(1 to 10)[. mod 2 = 0][position() = 2]", "4"),
+        ("(1 to 10)[position() > 3][2]", "5"),
+        ("(/r/s/e)[@a][2]", "3"),
+        ("(/r/s/e)[2][@a]", ""),
+        // More predicates than are kept without an allocation.
+        ("(1 to 10)[. > 1][. > 2][. > 3][. > 4][1]", "5"),
+        ("(1 to 10)[. > 1][. > 2][. > 3][. > 4][last()]", "10"),
+        ("(1 to 10)[1][1][1][1][1][1]", "1"),
+        ("(1 to 10)[last()][1][1][1][1][last()]", "10"),
+        ("(1 to 10)[. > 1][. > 2][. > 3][. > 4][. > 5][2]", "7"),
+        // A child step, each context node its own sequence.
+        ("/r/s/e[1]", "1 4"),
+        ("/r/s/e[last()]", "3 5"),
+        ("/r/s/e[3]", "3"),
+        ("/r/s/e[position() = 2]", "2 5"),
+        ("/r/s/e[0]", ""),
+        ("/r/s/e[1.0]", "1 4"),
+        ("/r/s/e[1.5]", ""),
+        ("/r/s/e[1e0]", "1 4"),
+        ("/r/s/e[-1]", ""),
+        ("/r/s/e[1][@a]", "1"),
+        ("/r/s/e[@a][1]", "1 5"),
+        ("/r/s/e[@a][last()]", "3 5"),
+        ("/r/s/e[last()][1]", "3 5"),
+    ];
+
+    /// The same shapes in XPath 1.0 mode, with the 1.0 function library: the
+    /// literals are integers, the two focus functions doubles.
+    const XPATH10: &[(&str, &str)] = &[
+        ("/r/s/e[1]", "1 4"),
+        ("/r/s/e[last()]", "3 5"),
+        ("/r/s/e[position() = 2]", "2 5"),
+        ("/r/s/e[2 = position()]", "2 5"),
+        ("/r/s/e[(2)]", "2 5"),
+        ("/r/s/e[0]", ""),
+        ("/r/s/e[9999]", ""),
+        ("/r/s/e[1.0]", "1 4"),
+        ("/r/s/e[1.5]", ""),
+        ("/r/s/e[-1]", ""),
+        ("/r/s/e[1][@a]", "1"),
+        ("/r/s/e[@a][1]", "1 5"),
+        ("(/r/s/e)[4]", "4"),
+        ("(/r/s/e)[last()]", "5"),
+        ("(/r/s/e)[position() = 3]", "3"),
+        ("(/r/s/e)[@a][last()]", "5"),
+        ("/r/t/e[1e0]", ""),
+    ];
+
+    /// The string values of the items of `value`, joined by a space.
+    fn render<N: DomNavigator>(value: XPathValue<N>) -> String {
+        let strings: Vec<String> = value
+            .into_vec()
+            .iter()
+            .map(|item| match item {
+                XmlItem::Node(node) => node.value(),
+                XmlItem::Atomic(atomic) => atomic.to_string_value(),
+            })
+            .collect();
+        strings.join(" ")
+    }
+
+    fn evaluate(expr: &str, xpath10: bool) -> Result<String, XPathError> {
+        evaluate_with(expr, xpath10, None)
+    }
+
+    /// Evaluate `expr` over [`DOC`], with `counter` as the function
+    /// evaluator when given.
+    fn evaluate_with(
+        expr: &str,
+        xpath10: bool,
+        counter: Option<&FocusCalls>,
+    ) -> Result<String, XPathError> {
+        evaluate_on(DOC, expr, xpath10, counter)
+    }
+
+    /// Evaluate `expr` over the document `xml`.
+    fn evaluate_on(
+        xml: &str,
+        expr: &str,
+        xpath10: bool,
+        counter: Option<&FocusCalls>,
+    ) -> Result<String, XPathError> {
+        let names = NameTable::new();
+        let arena = bumpalo::Bump::new();
+        let doc =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(xml.as_bytes())
+                .expect("parse xml");
+        let catalog = XPath10Catalog;
+        let ctx = if xpath10 {
+            XPathContext::new(&names)
+                .with_mode(XPathMode::XPath10)
+                .with_function_catalog(&catalog)
+        } else {
+            XPathContext::new(&names)
+        };
+        let compiled = XPathExpr::compile(expr, &ctx)?;
+        let value = compiled.evaluator(&ctx).run_with_node_and_setup(
+            Some(BufferDocNavigator::new(&doc, doc.root())),
+            |e| {
+                if xpath10 {
+                    e.context().set_function_evaluator(Some(&XPath10Evaluator));
+                }
+                if let Some(counter) = counter {
+                    e.context().set_function_evaluator(Some(counter));
+                }
+            },
+        )?;
+        Ok(render(value))
+    }
+
+    #[test]
+    fn positional_predicates_select_as_evaluating_them_does() {
+        for &(expr, want) in XPATH20 {
+            let got = evaluate(expr, false).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got, want, "{expr}");
+        }
+        for &(expr, want) in XPATH10 {
+            let got = evaluate(expr, true).unwrap_or_else(|e| panic!("1.0 {expr}: {e}"));
+            assert_eq!(got, want, "1.0 {expr}");
+        }
+    }
+
+    /// The errors of predicates that look positional but are not: they are
+    /// still raised, by the same evaluation.
+    #[test]
+    fn predicates_that_are_not_positional_keep_their_errors() {
+        let code = |expr: &str, xpath10: bool| match evaluate(expr, xpath10) {
+            Ok(value) => panic!("{expr}: {value:?}, not an error"),
+            Err(e) => e.error_code(),
+        };
+        // A string compared with an integer.
+        assert_eq!(code("(1 to 5)[position() = '1']", false), Some("XPTY0004"));
+        assert_eq!(code("(1 to 5)['1' eq position()]", false), Some("XPTY0004"));
+        // XPath 1.0 has no double literal: XPST0003 once the predicate is
+        // evaluated, which it is only for a non-empty sequence.
+        assert_eq!(code("/r/s/e[1e0]", true), Some("XPST0003"));
+        assert_eq!(evaluate("/r/t/e[1e0]", true).unwrap(), "");
+    }
+
+    /// Counts the calls of `fn:position()` and `fn:last()` and evaluates
+    /// every function as the built-in evaluator does.
+    #[derive(Default)]
+    struct FocusCalls {
+        calls: Cell<usize>,
+    }
+
+    impl<N: DomNavigator> FunctionEvaluator<N> for FocusCalls {
+        fn eval(
+            &self,
+            handle: FunctionHandle,
+            ctx: &mut DynamicContext<'_, N>,
+            args: Vec<XPathValue<N>>,
+        ) -> Result<XPathValue<N>, XPathError> {
+            if handle == FunctionHandle::from(FunctionId::Position)
+                || handle == FunctionHandle::from(FunctionId::Last)
+            {
+                self.calls.set(self.calls.get() + 1);
+            }
+            BuiltinEvaluator.eval(handle, ctx, args)
+        }
+    }
+
+    /// The two focus functions in a positional predicate are answered without
+    /// a call to the function evaluator; in any other predicate it is called
+    /// once per item, as before.
+    #[test]
+    fn focus_functions_of_a_positional_predicate_are_not_called() {
+        for (expr, want, calls) in [
+            ("(1 to 5)[last()]", "5", 0),
+            ("(1 to 5)[position() = 2]", "2", 0),
+            ("(1 to 5)[3 eq position()]", "3", 0),
+            ("/r/s/e[last()]", "3 5", 0),
+            ("(1 to 5)[last() + 0]", "5", 5),
+            ("(1 to 5)[position() = 2 + 0]", "2", 5),
+            ("/r/s/e[last() + 0]", "3 5", 5),
+        ] {
+            let counter = FocusCalls::default();
+            let got = evaluate_with(expr, false, Some(&counter))
+                .unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got, want, "{expr}");
+            assert_eq!(counter.calls.get(), calls, "calls in {expr}");
+        }
+    }
+
+    /// A catalog that binds `fn:last()` to a function of its own gives the
+    /// call a handle that is not the built-in one: the predicate is evaluated
+    /// per item, with that function.
+    #[test]
+    fn a_last_bound_to_another_function_is_evaluated() {
+        let names = NameTable::new();
+        let arena = bumpalo::Bump::new();
+        let doc =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(DOC.as_bytes())
+                .expect("parse xml");
+        let mut functions: FunctionSet<BufferDocNavigator<'_>> = FunctionSet::with_builtins();
+        functions.register(
+            DynamicFunctionSignature::new(FN_NAMESPACE, "last", vec![], SequenceType::integer()),
+            |_ctx, _args| Ok(XPathValue::integer(num_bigint::BigInt::from(2))),
+        );
+        let ctx = XPathContext::new(&names).with_function_catalog(&functions);
+        for (expr, want) in [("(1 to 5)[last()]", "2"), ("/r/s/e[last()]", "2 5")] {
+            let compiled = XPathExpr::compile(expr, &ctx).unwrap();
+            let value = compiled
+                .evaluator(&ctx)
+                .run_with_node_and_setup(Some(BufferDocNavigator::new(&doc, doc.root())), |e| {
+                    e.context().set_function_evaluator(Some(&functions));
+                })
+                .unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(render(value), want, "{expr}");
+        }
+    }
+
+    /// Elements named by their `id`, with an `s` that has no `e`.
+    const AXES_DOC: &str = concat!(
+        r#"<r id="r"><s id="s1"><e id="e1"/><e id="e2" k="1"/>"#,
+        r#"<e id="e3"><f id="f1"/><f id="f2"/></e></s>"#,
+        r#"<s id="s2"><e id="e4" k="1"/><e id="e5"/></s><s id="s3"/></r>"#,
+    );
+
+    /// `(path, ids)`: the `id` of each node the path selects. A predicate of
+    /// a step counts in what the axis gives one context node, in the axis's
+    /// order — reverse document order on a reverse axis — whether the step
+    /// has one context node (where the axis stops at the position it needs)
+    /// or several.
+    const AXES: &[(&str, &str)] = &[
+        // One context node.
+        ("/r/s[1]/e[1]", "e1"),
+        ("/r/s[1]/e[2]", "e2"),
+        ("/r/s[1]/e[3]", "e3"),
+        ("/r/s[1]/e[4]", ""),
+        ("/r/s[1]/e[0]", ""),
+        ("/r/s[1]/e[last()]", "e3"),
+        ("/r/s[1]/e[position() = 2]", "e2"),
+        ("/r/s[3]/e[1]", ""),
+        ("/r/s[3]/e[last()]", ""),
+        ("/r/descendant::e[4]", "e4"),
+        ("/r/descendant::*[5]", "f1"),
+        ("/r/descendant::*[last()]", "s3"),
+        ("/r/descendant-or-self::*[1]", "r"),
+        ("//f[@id = 'f2']/preceding-sibling::*[1]", "f1"),
+        ("//e[@id = 'e5']/preceding-sibling::*[1]", "e4"),
+        ("//e[@id = 'e3']/preceding-sibling::*[last()]", "e1"),
+        ("//e[@id = 'e5']/preceding::*[1]", "e4"),
+        ("//e[@id = 'e5']/preceding::*[2]", "f2"),
+        ("//e[@id = 'e5']/preceding::*[last()]", "s1"),
+        ("//f[@id = 'f1']/ancestor::*[1]", "e3"),
+        ("//f[@id = 'f1']/ancestor::*[2]", "s1"),
+        ("//f[@id = 'f1']/ancestor::*[last()]", "r"),
+        ("//f[@id = 'f1']/ancestor::*[9]", ""),
+        ("//f[@id = 'f1']/ancestor-or-self::*[1]", "f1"),
+        ("//f[@id = 'f1']/parent::*[1]", "e3"),
+        ("//f[@id = 'f1']/self::*[1]", "f1"),
+        ("//e[@id = 'e2']/following::*[1]", "e3"),
+        ("//e[@id = 'e2']/following::*[3]", "f2"),
+        ("//e[@id = 'e2']/following::*[last()]", "s3"),
+        ("//e[@id = 'e1']/following-sibling::*[2]", "e3"),
+        ("//e[@id = 'e1']/following-sibling::*[last()]", "e3"),
+        ("count(/r/s[1]/e[2]/@*[2])", "1"),
+        ("count(/r/s[1]/e[2]/@*[3])", "0"),
+        // A predicate after a positional one, one context node.
+        ("/r/s[1]/e[2][@k]", "e2"),
+        ("/r/s[1]/e[3][@k]", ""),
+        ("/r/s[1]/e[2][1]", "e2"),
+        ("/r/s[1]/e[2][2]", ""),
+        ("/r/s[1]/e[last()][last()]", "e3"),
+        ("/r/s[1]/e[@k][1]", "e2"),
+        // Several context nodes: one selection per context node.
+        ("/r/s/e[1]", "e1 e4"),
+        ("/r/s/e[2]", "e2 e5"),
+        ("/r/s/e[3]", "e3"),
+        ("/r/s/e[last()]", "e3 e5"),
+        ("/r/s/e[position() = 1]", "e1 e4"),
+        ("/r/s/descendant::*[2]", "e2 e5"),
+        ("//e/preceding-sibling::*[1]", "e1 e2 e4"),
+        ("//e/following-sibling::*[1]", "e2 e3 e5"),
+        ("//f/ancestor::*[1]", "e3"),
+        ("//f/ancestor::*[last()]", "r"),
+        ("//e/ancestor::*[1]", "s1 s2"),
+        ("/r/s/e[1][@k]", "e4"),
+        ("/r/s/e[@k][1]", "e2 e4"),
+        ("/r/s/e[2][1]", "e2 e5"),
+        ("/r/s/e[1][2]", ""),
+        ("/r/s/e[last()][1]", "e3 e5"),
+        ("/r/s/e[last()][@k]", ""),
+        ("/r/s/e[@k]", "e2 e4"),
+        ("/r/s/e[position() > 1]", "e2 e3 e5"),
+    ];
+
+    #[test]
+    fn a_positional_predicate_of_a_step_counts_per_context_node_in_axis_order() {
+        for &(path, want) in AXES {
+            let expr = if path.starts_with("count(") {
+                path.to_string()
+            } else {
+                format!("string-join(for $n in {path} return string($n/@id), ' ')")
+            };
+            let got =
+                evaluate_on(AXES_DOC, &expr, false, None).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(got, want, "{path}");
+        }
+    }
+
+    /// Evaluate `expr` over [`AXES_DOC`] with the external variables `$a`
+    /// (every `e`), `$b` (three strings), `$c` (one integer) and `$d` (empty)
+    /// set, or with none of them set for `unset`; nodes are given by `id`.
+    fn evaluate_with_variables(expr: &str, unset: bool) -> Result<String, XPathError> {
+        let names = NameTable::new();
+        let arena = bumpalo::Bump::new();
+        let doc =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .expect("builder")
+                .build_bytes(AXES_DOC.as_bytes())
+                .expect("parse xml");
+        let root = || BufferDocNavigator::new(&doc, doc.root());
+        let ctx = XPathContext::new(&names);
+        let value = |source: &str| {
+            XPathExpr::compile(source, &ctx)
+                .and_then(|e| e.evaluator(&ctx).run_with_node(root()))
+                .unwrap_or_else(|e| panic!("{source}: {e}"))
+        };
+        let variables = [
+            ("a", value("//e")),
+            ("b", value("('x', 'y', 'z')")),
+            ("c", value("42")),
+            ("d", value("()")),
+        ];
+        let expr = format!(
+            "string-join(for $n in {expr} return \
+             if ($n instance of node()) then string($n/@id) else string($n), ' ')"
+        );
+        let compiled = XPathExpr::compile_with_vars(&expr, &ctx, &["a", "b", "c", "d"])?;
+        let result = compiled
+            .evaluator(&ctx)
+            .run_with_node_and_setup(Some(root()), |e| {
+                if !unset {
+                    for (name, value) in &variables {
+                        e.set_variable_by_name(name, value.clone())
+                            .expect("declared");
+                    }
+                }
+            })?;
+        Ok(render(result))
+    }
+
+    /// Each positional predicate and the same predicate in a form that is
+    /// evaluated per item (`+ 0`) select the same items from every kind of
+    /// sequence: steps from one and from several context nodes, forward and
+    /// reverse, node and atomic filters, a range, and variables holding
+    /// nodes, atomic values, one item and none.
+    #[test]
+    fn positional_predicates_select_what_their_evaluated_forms_select() {
+        const SOURCES: &[&str] = &[
+            "/r/s/e",
+            "/r/s[1]/e",
+            "/r/s[3]/e",
+            "/r/descendant::*",
+            "//e/preceding-sibling::*",
+            "//e[@id = 'e5']/preceding::*",
+            "//f[@id = 'f1']/ancestor::*",
+            "//e[@id = 'e2']/following::*",
+            "(/r/s/e)",
+            "(1 to 7)",
+            "$a",
+            "($a)",
+            "$b",
+            "$c",
+            "$d",
+        ];
+        const PREDICATES: &[(&str, &str)] = &[
+            ("[1]", "[1 + 0]"),
+            ("[2]", "[2 + 0]"),
+            ("[3]", "[3 + 0]"),
+            ("[5]", "[5 + 0]"),
+            ("[0]", "[0 + 0]"),
+            ("[9999]", "[9999 + 0]"),
+            ("[(2)]", "[(2 + 0)]"),
+            ("[last()]", "[last() + 0]"),
+            ("[position() = 2]", "[position() = 2 + 0]"),
+            ("[3 = position()]", "[3 + 0 = position()]"),
+            ("[position() eq 1]", "[position() eq 1 + 0]"),
+            ("[2][1]", "[2 + 0][1 + 0]"),
+            ("[1][2]", "[1 + 0][2 + 0]"),
+            ("[last()][1]", "[last() + 0][1 + 0]"),
+            ("[position() > 1][1]", "[position() > 1][1 + 0]"),
+            ("[position() > 1][last()]", "[position() > 1][last() + 0]"),
+        ];
+        let outcome = |expr: &str| match evaluate_with_variables(expr, false) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(e.error_code()),
+        };
+        let mut selected = 0;
+        for source in SOURCES {
+            for (shape, evaluated) in PREDICATES {
+                let fast = outcome(&format!("{source}{shape}"));
+                let general = outcome(&format!("{source}{evaluated}"));
+                assert_eq!(fast, general, "{source}{shape} against {source}{evaluated}");
+                if fast.as_ref().is_ok_and(|v| !v.is_empty()) {
+                    selected += 1;
+                }
+            }
+        }
+        // Most pairs select something: the comparison is not of empty results.
+        assert!(selected > 100, "{selected} non-empty selections");
+    }
+
+    /// A positional predicate on a variable reads it where it is bound; the
+    /// results, and the errors of a variable that is not set, are those of
+    /// the variable read whole.
+    #[test]
+    fn a_positional_predicate_on_a_variable_selects_from_its_value() {
+        for (expr, want) in [
+            ("$a[1]", "e1"),
+            ("$a[5]", "e5"),
+            ("$a[6]", ""),
+            ("$a[last()]", "e5"),
+            ("$a[position() = 4]", "e4"),
+            ("$a[2][@k]", "e2"),
+            ("$a[3][@k]", ""),
+            ("$a[@k][last()]", "e4"),
+            ("($a)[2]", "e2"),
+            ("$b[2]", "y"),
+            ("$b[last()]", "z"),
+            ("$c[1]", "42"),
+            ("$c[2]", ""),
+            ("$d[1]", ""),
+            ("$d[last()]", ""),
+            ("for $x in $a return $x[1]", "e1 e2 e3 e4 e5"),
+        ] {
+            let got =
+                evaluate_with_variables(expr, false).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got, want, "{expr}");
+        }
+        // Not set: the error, message included, of the variable read whole.
+        let unset = evaluate_with_variables("$a", true).unwrap_err().to_string();
+        assert!(unset.contains("XPDY0002"), "{unset}");
+        for expr in ["$a[1]", "$a[last()]", "($a)[2]", "$a[1][@k]"] {
+            let got = evaluate_with_variables(expr, true).unwrap_err().to_string();
+            assert_eq!(got, unset, "{expr}");
+        }
+    }
+
+    /// A variable reference that was never bound to a slot (a tree built
+    /// without the binder) is the same internal error with a positional
+    /// predicate as without one.
+    #[test]
+    fn an_unbound_variable_reference_is_the_same_error_under_a_predicate() {
+        use crate::xpath::arena::{AstArena, SourceSpan};
+        use crate::xpath::ast::{AstNode, FilterExprNode, ValueNode, VarRefNode};
+        use crate::xpath::eval::eval_node;
+
+        let span = SourceSpan::new(0, 0);
+        let mut arena = AstArena::new();
+        let var = arena.add(AstNode::VarRef(VarRefNode::new(
+            String::new(),
+            "a".to_string(),
+            span,
+        )));
+        let one = arena.add(AstNode::Value(ValueNode::Integer("1".to_string())));
+        let filter = arena.add(AstNode::FilterExpr(FilterExprNode::new(
+            var,
+            vec![one],
+            span,
+        )));
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        let mut dynamic: DynamicContext<'_, BufferDocNavigator<'_>> = DynamicContext::new(&ctx, 0);
+        let mut error = |id| match eval_node(&arena, id, &mut dynamic) {
+            Ok(_) => panic!("node {id} evaluated without its variable"),
+            Err(e) => e.to_string(),
+        };
+        let whole = error(var);
+        let filtered = error(filter);
+        assert!(whole.contains("not bound"), "{whole}");
+        assert_eq!(filtered, whole);
+    }
+}
+
+/// A relative path whose one step is a primary expression (a literal, a
+/// variable, a function call, `.`, a parenthesized or filter expression) gives
+/// that expression's value: the same kind of value (`Empty`, `Item`,
+/// `Sequence`) with the same items, as the whole expression and as an operand.
+mod a_path_of_one_primary_expression {
+    use super::*;
+    use crate::types::value::XmlValue;
+    use crate::xpath::api::XPathExpr;
+
+    type Nav = RoXmlNavigator<'static>;
+
+    const DOC: &str = "<r a='x'><c/><c/></r>";
+
+    /// The kind of `value` and its items, a node as its name.
+    fn shape(value: &XPathValue<Nav>) -> String {
+        let text = |items: &[XmlItem<Nav>]| {
+            items
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    XmlItem::Node(node) => format!("<{}>", node.local_name()),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        match value {
+            XPathValue::Empty => "Empty".to_string(),
+            XPathValue::Item(item) => format!("Item {}", text(std::slice::from_ref(item))),
+            XPathValue::Sequence(items) => format!("Sequence {}", text(items)),
+        }
+    }
+
+    /// The element `r` of [`DOC`].
+    fn element_r() -> Nav {
+        let doc: &'static roxmltree::Document<'static> =
+            Box::leak(Box::new(roxmltree::Document::parse(DOC).unwrap()));
+        let mut nav = RoXmlNavigator::new(doc);
+        assert!(nav.move_to_first_child());
+        nav
+    }
+
+    /// `expr` evaluated with `$v` bound to `v`, [`element_r`] as the context
+    /// node and the prefix `xs` in scope; its shape, or its error code.
+    fn evaluate(expr: &str, v: XPathValue<Nav>) -> String {
+        let names = NameTable::new();
+        let mut namespaces = crate::namespace::context::NamespaceContextSnapshot::default();
+        namespaces.bindings.push((
+            names.add("xs"),
+            names.add("http://www.w3.org/2001/XMLSchema"),
+        ));
+        let ctx = XPathContext::new(&names).with_namespaces(namespaces);
+        let compiled = XPathExpr::compile_with_vars(expr, &ctx, &["v"])
+            .unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let result = compiled
+            .evaluator(&ctx)
+            .run_with_node_and_setup(Some(element_r()), |eval| {
+                eval.set_variable_by_name("v", v).unwrap();
+            });
+        match result {
+            Ok(value) => shape(&value),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    fn int(i: i64) -> XmlItem<Nav> {
+        XmlItem::Atomic(XmlValue::integer(i.into()))
+    }
+
+    /// The values `$v` is bound to: each kind, and a `Sequence` of no item and
+    /// of one item, which a path gives as `Empty` and `Item`.
+    fn bindings() -> Vec<(&'static str, XPathValue<Nav>)> {
+        vec![
+            ("Empty", XPathValue::Empty),
+            ("Item", XPathValue::Item(int(1))),
+            ("Sequence of none", XPathValue::Sequence(Vec::new())),
+            ("Sequence of one", XPathValue::Sequence(vec![int(1)])),
+            (
+                "Sequence of three",
+                XPathValue::Sequence(vec![int(1), int(2), int(3)]),
+            ),
+            ("node", XPathValue::Item(XmlItem::Node(element_r()))),
+        ]
+    }
+
+    #[test]
+    fn literals_and_parenthesized_sequences_keep_their_kind() {
+        let cases = [
+            ("()", "Empty"),
+            ("(())", "Empty"),
+            ("(7)", "Item 7"),
+            ("(1, 2, 3)", "Sequence 1 2 3"),
+            ("((1, 2), 3)", "Sequence 1 2 3"),
+            ("'s'", "Item s"),
+            ("1.5", "Item 1.5"),
+            (".", "Item <r>"),
+            ("(.)", "Item <r>"),
+            ("(1, 2, 3)[2]", "Item 2"),
+            ("(1, 2, 3)[. > 1]", "Sequence 2 3"),
+            ("(1, 2, 3)[. > 5]", "Empty"),
+            ("reverse((1, 2))", "Sequence 2 1"),
+            ("reverse(())", "Empty"),
+            ("subsequence((1, 2, 3), 2, 1)", "Item 2"),
+            ("subsequence((1, 2, 3), 4)", "Empty"),
+            ("true()", "Item true"),
+            ("xs:integer('4')", "Item 4"),
+            ("1 to 3", "Sequence 1 2 3"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = evaluate(expr, XPathValue::Empty);
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_variable_keeps_its_kind_and_a_sequence_of_one_or_none_is_normalized() {
+        let expected = [
+            ("Empty", "Empty"),
+            ("Item", "Item 1"),
+            ("Sequence of none", "Empty"),
+            ("Sequence of one", "Item 1"),
+            ("Sequence of three", "Sequence 1 2 3"),
+            ("node", "Item <r>"),
+        ];
+        let mut wrong = Vec::new();
+        for ((name, v), (_, want)) in bindings().into_iter().zip(expected) {
+            for expr in ["$v", "($v)", "(($v))"] {
+                let got = evaluate(expr, v.clone());
+                if got != want {
+                    wrong.push(format!("{expr} with {name}: {got}, expected {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn as_an_operand_the_results_are_the_same() {
+        // One row per expression: the result with each binding of `bindings`.
+        let cases: [(&str, [&str; 6]); 9] = [
+            (
+                "count($v)",
+                ["Item 0", "Item 1", "Item 0", "Item 1", "Item 3", "Item 1"],
+            ),
+            (
+                "count(($v, ()))",
+                ["Item 0", "Item 1", "Item 0", "Item 1", "Item 3", "Item 1"],
+            ),
+            (
+                "$v = 2",
+                [
+                    "Item false",
+                    "Item false",
+                    "Item false",
+                    "Item false",
+                    "Item true",
+                    "error FORG0001",
+                ],
+            ),
+            (
+                "exists($v)",
+                [
+                    "Item false",
+                    "Item true",
+                    "Item false",
+                    "Item true",
+                    "Item true",
+                    "Item true",
+                ],
+            ),
+            (
+                "($v)[1]",
+                ["Empty", "Item 1", "Empty", "Item 1", "Item 1", "Item <r>"],
+            ),
+            (
+                "($v, 9)",
+                [
+                    "Item 9",
+                    "Sequence 1 9",
+                    "Item 9",
+                    "Sequence 1 9",
+                    "Sequence 1 2 3 9",
+                    "Sequence <r> 9",
+                ],
+            ),
+            (
+                "$v + 1",
+                [
+                    "Empty",
+                    "Item 2",
+                    "Empty",
+                    "Item 2",
+                    "error XPTY0004",
+                    "error FORG0001",
+                ],
+            ),
+            (
+                "$v/@a",
+                [
+                    "Empty",
+                    "error XPTY0019",
+                    "Empty",
+                    "error XPTY0019",
+                    "error XPTY0019",
+                    "Item <a>",
+                ],
+            ),
+            ("count(()) + count((1, 2, 3))", ["Item 3"; 6]),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            for ((name, v), want) in bindings().into_iter().zip(expected) {
+                let got = evaluate(expr, v);
+                if got != want {
+                    wrong.push(format!("{expr} with {name}: {got}, expected {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An absolute path and a path of more steps are not one primary
+    /// expression: they keep their own way.
+    #[test]
+    fn absolute_paths_and_longer_paths_are_unchanged() {
+        let cases = [
+            ("/", "Item <>"),
+            ("/r", "Item <r>"),
+            ("./c", "Sequence <c> <c>"),
+            ("(.)/c", "Sequence <c> <c>"),
+            ("(c, c)/..", "Item <r>"),
+            ("(1, 2)/string()", "error XPTY0019"),
+            ("c/(1, 2)", "Sequence 1 2 1 2"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = evaluate(expr, XPathValue::Empty);
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
+/// A path step gives its axis iterator the static context only to test each
+/// node. A name test, and a kind test without a type or a schema declaration,
+/// selects the same nodes whatever else the context holds; a test that names
+/// a type or a schema declaration reads the schema set.
+mod the_node_test_of_a_step {
+    use super::*;
+    use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::xpath::api::XPathExpr;
+
+    const DOC: &str = concat!(
+        r#"<d:r xmlns:d="urn:d" xmlns:p="urn:p" xmlns="urn:d" a="1" p:a="2">"#,
+        r#"<n/><p:n/><n xmlns=""/><m/><!--c--><?t x?>text</d:r>"#
+    );
+
+    /// A node as its kind and expanded name.
+    fn node_text(node: &BufferDocNavigator<'_>) -> String {
+        let name = |node: &BufferDocNavigator<'_>| match node.namespace_uri() {
+            "" => node.local_name().to_string(),
+            uri => format!("{{{uri}}}{}", node.local_name()),
+        };
+        match node.node_type() {
+            DomNodeType::Root => "/".to_string(),
+            DomNodeType::Element => name(node),
+            DomNodeType::Attribute => format!("@{}", name(node)),
+            DomNodeType::Namespace => format!("ns:{}={}", node.local_name(), node.value()),
+            DomNodeType::Comment => "comment".to_string(),
+            DomNodeType::ProcessingInstruction => format!("pi:{}", node.local_name()),
+            kind if kind.is_text_like() => format!("text:{}", node.value()),
+            kind => format!("{kind:?}"),
+        }
+    }
+
+    /// Each case over [`DOC`], from its document node, with `d` and `p` in
+    /// scope and `urn:d` the default element namespace.
+    fn check(cases: &[(&str, &str)]) {
+        let names = NameTable::new();
+        let arena = bumpalo::Bump::new();
+        let doc =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .unwrap()
+                .build_bytes(DOC.as_bytes())
+                .unwrap();
+        let mut namespaces = NamespaceContextSnapshot::default();
+        for (prefix, uri) in [("d", "urn:d"), ("p", "urn:p")] {
+            namespaces
+                .bindings
+                .push((names.add(prefix), names.add(uri)));
+        }
+        let ctx = XPathContext::new(&names)
+            .with_namespaces(namespaces)
+            .with_default_element_ns(names.add("urn:d"));
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = match XPathExpr::compile(expr, &ctx).and_then(|compiled| {
+                compiled
+                    .evaluator(&ctx)
+                    .run_with_node(doc.create_navigator())
+            }) {
+                Ok(value) => value
+                    .into_vec()
+                    .iter()
+                    .map(|item| match item {
+                        XmlItem::Node(node) => node_text(node),
+                        XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+            };
+            if got != *expected {
+                wrong.push(format!("{expr}: {got:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn name_tests_on_the_child_attribute_and_namespace_axes() {
+        check(&[
+            // The child axis: an unprefixed name is in the default element
+            // namespace.
+            ("/d:r/n", "{urn:d}n"),
+            ("/d:r/d:n", "{urn:d}n"),
+            ("/d:r/p:n", "{urn:p}n"),
+            ("/d:r/*", "{urn:d}n {urn:p}n n {urn:d}m"),
+            ("/d:r/p:*", "{urn:p}n"),
+            ("/d:r/d:*", "{urn:d}n {urn:d}m"),
+            ("/d:r/*:n", "{urn:d}n {urn:p}n n"),
+            ("/d:r/*:x", ""),
+            ("/d:r/child::n", "{urn:d}n"),
+            // The attribute axis: an unprefixed name is in no namespace.
+            ("/d:r/@a", "@a"),
+            ("/d:r/@p:a", "@{urn:p}a"),
+            ("/d:r/@*", "@a @{urn:p}a"),
+            ("/d:r/@p:*", "@{urn:p}a"),
+            ("/d:r/@d:*", ""),
+            ("/d:r/@*:a", "@a @{urn:p}a"),
+            ("/d:r/attribute::a", "@a"),
+            // The namespace axis: a namespace node's name is its prefix.
+            ("/d:r/namespace::p", "ns:p=urn:p"),
+            ("count(/d:r/namespace::*)", "4"),
+            ("/d:r/namespace::p:*", ""),
+            ("/d:r/namespace::*:p", "ns:p=urn:p"),
+            ("/d:r/namespace::d:p", ""),
+            // Other axes.
+            ("/d:r/n/self::n", "{urn:d}n"),
+            ("/d:r/p:n/parent::d:r", "{urn:d}r"),
+            ("/d:r/p:n/following-sibling::*:n", "n"),
+            ("/d:r/m/preceding-sibling::p:*", "{urn:p}n"),
+            ("//p:n/ancestor::*", "{urn:d}r"),
+            ("/descendant::n", "{urn:d}n"),
+        ]);
+    }
+
+    #[test]
+    fn kind_tests_without_a_type() {
+        check(&[
+            (
+                "/d:r/node()",
+                "{urn:d}n {urn:p}n n {urn:d}m comment pi:t text:text",
+            ),
+            ("/d:r/text()", "text:text"),
+            ("/d:r/comment()", "comment"),
+            ("/d:r/processing-instruction()", "pi:t"),
+            ("/d:r/processing-instruction('t')", "pi:t"),
+            ("/d:r/processing-instruction(u)", ""),
+            ("/d:r/element()", "{urn:d}n {urn:p}n n {urn:d}m"),
+            ("/d:r/element(n)", "{urn:d}n"),
+            ("/d:r/element(p:n)", "{urn:p}n"),
+            ("/d:r/element(*)", "{urn:d}n {urn:p}n n {urn:d}m"),
+            ("/d:r/attribute()", "@a @{urn:p}a"),
+            ("/d:r/attribute(a)", "@a"),
+            ("/d:r/attribute(p:*)", "error XPST0003"),
+            ("/d:r/attribute::attribute(p:a)", "@{urn:p}a"),
+            ("/d:r/n/..", "{urn:d}r"),
+            ("/d:r/../self::document-node()", "/"),
+            ("/d:r/self::document-node()", ""),
+            ("/d:r/n/ancestor-or-self::node()", "/ {urn:d}r {urn:d}n"),
+        ]);
+    }
+
+    /// `element(N, T)`, `attribute(N, T)`, `schema-element(N)` and
+    /// `schema-attribute(N)` read the schema set of the static context: a
+    /// substitution group member is a `schema-element` of its head, and an
+    /// element of a type derived from `T` an `element(*, T)`.
+    #[test]
+    fn type_and_schema_tests_read_the_schema_set() {
+        const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="head" type="xs:decimal"/>
+          <xs:element name="member" type="xs:integer" substitutionGroup="head"/>
+          <xs:attribute name="ga" type="xs:integer"/>
+          <xs:element name="doc">
+            <xs:complexType>
+              <xs:sequence>
+                <xs:element ref="head" maxOccurs="unbounded"/>
+                <xs:element name="s" type="xs:string"/>
+              </xs:sequence>
+              <xs:attribute ref="ga"/>
+            </xs:complexType>
+          </xs:element>
+        </xs:schema>"#;
+        const INSTANCE: &str = r#"<doc ga="3"><head>1.5</head><member>2</member><s>x</s></doc>"#;
+        super::release_review_tests::check_typed(
+            SCHEMA,
+            INSTANCE,
+            &[
+                ("/doc/schema-element(head)", "head|member"),
+                ("/doc/schema-element(member)", "member"),
+                ("/doc/element(*, xs:decimal)", "head|member"),
+                ("/doc/element(*, xs:integer)", "member"),
+                ("/doc/element(member, xs:integer)", "member"),
+                ("/doc/element(s, xs:integer)", "()"),
+                ("/doc/attribute::schema-attribute(ga)", "ga"),
+                ("/doc/attribute::attribute(ga, xs:integer)", "ga"),
+                ("/doc/attribute::attribute(*, xs:string)", "()"),
+                ("/doc/*", "head|member|s"),
+                ("/doc/element(s)", "s"),
+            ],
+        );
+    }
+}
+
+/// An integer literal evaluates to the integer its text denotes, at every
+/// evaluation, whatever happened to its node or its arena after the
+/// expression was bound.
+mod integer_literals {
+    use super::*;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::XPathMode;
+
+    type Nav = RoXmlNavigator<'static>;
+
+    /// The result of evaluating `root` of an arena already bound, as text, or
+    /// the error's code.
+    fn evaluate(arena: &AstArena, root: AstNodeId) -> String {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        let mut dynamic: DynamicContext<'_, Nav> = DynamicContext::new(&ctx, 0);
+        match eval_node(arena, root, &mut dynamic) {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => {
+                        format!("{:?} {}", atomic.type_code, atomic.to_string_value())
+                    }
+                    XmlItem::Node(_) => "node".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    /// An arena holding `literal` as an integer literal, bound; the literal's
+    /// id.
+    fn bound_literal(literal: &str) -> (AstArena, AstNodeId) {
+        let mut arena = AstArena::new();
+        let id = arena.add(AstNode::Value(ValueNode::Integer(literal.to_string())));
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        bind_node(&mut arena, id, &ctx, &mut NameBinder::new()).unwrap();
+        (arena, id)
+    }
+
+    /// `expr` compiled and evaluated without a context item, as text.
+    fn compiled(expr: &str, mode: XPathMode) -> String {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_mode(mode);
+        match XPathExpr::compile(expr, &ctx).and_then(|e| e.evaluator(&ctx).run::<Nav>()) {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => {
+                        format!("{:?} {}", atomic.type_code, atomic.to_string_value())
+                    }
+                    XmlItem::Node(_) => "node".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    #[test]
+    fn literals_beyond_i64_and_u128_keep_their_value() {
+        let cases = [
+            ("0", "Integer 0"),
+            ("007", "Integer 7"),
+            ("9223372036854775807", "Integer 9223372036854775807"),
+            ("9223372036854775808", "Integer 9223372036854775808"),
+            ("-9223372036854775809", "Integer -9223372036854775809"),
+            (
+                "340282366920938463463374607431768211456",
+                "Integer 340282366920938463463374607431768211456",
+            ),
+            (
+                "340282366920938463463374607431768211456 + 1",
+                "Integer 340282366920938463463374607431768211457",
+            ),
+            ("(1, 2, 2)", "Integer 1 Integer 2 Integer 2"),
+            ("2 * 3 + 4", "Integer 10"),
+            ("1 = 1", "Boolean true"),
+            ("(5 to 7)[2]", "Integer 6"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = compiled(expr, XPathMode::XPath20);
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An integer literal is an `xs:integer` in XPath 1.0 mode too (its
+    /// arithmetic is in doubles there).
+    #[test]
+    fn in_xpath_1_0_mode_an_integer_literal_evaluates_the_same_way() {
+        for (expr, in_1_0, in_2_0) in [
+            ("1", "Integer 1", "Integer 1"),
+            (
+                "9223372036854775808",
+                "Integer 9223372036854775808",
+                "Integer 9223372036854775808",
+            ),
+            ("2 + 3", "Double 5", "Integer 5"),
+            ("7 div 2", "Double 3.5", "Decimal 3.5"),
+        ] {
+            assert_eq!(
+                compiled(expr, XPathMode::XPath10),
+                in_1_0,
+                "{expr} in 1.0 mode"
+            );
+            assert_eq!(compiled(expr, XPathMode::XPath20), in_2_0, "{expr}");
+        }
+    }
+
+    /// A node handed out mutably after binding may get another text or
+    /// another kind: the evaluation then follows the node.
+    #[test]
+    fn a_literal_changed_through_get_mut_after_binding_evaluates_to_its_new_text() {
+        let (mut arena, id) = bound_literal("7");
+        assert_eq!(evaluate(&arena, id), "Integer 7");
+        *arena.get_mut(id) = AstNode::Value(ValueNode::Integer("8".to_string()));
+        assert_eq!(evaluate(&arena, id), "Integer 8");
+        *arena.get_mut(id) = AstNode::Value(ValueNode::String("s".to_string()));
+        assert_eq!(evaluate(&arena, id), "String s");
+
+        let (mut arena, id) = bound_literal("7");
+        *arena.try_get_mut(id).unwrap() = AstNode::Value(ValueNode::Integer("9".to_string()));
+        assert_eq!(evaluate(&arena, id), "Integer 9");
+
+        // Handed out and left as it was: the same value.
+        let (mut arena, id) = bound_literal("12");
+        let _ = arena.get_mut(id);
+        assert_eq!(evaluate(&arena, id), "Integer 12");
+    }
+
+    /// After `clear`, node ids start again at 0: a new literal there has its
+    /// own value, bound or not.
+    #[test]
+    fn a_cleared_arena_forgets_its_literals() {
+        let (mut arena, id) = bound_literal("5");
+        assert_eq!(id, 0);
+        arena.clear();
+        let id = arena.add(AstNode::Value(ValueNode::Integer("6".to_string())));
+        assert_eq!(id, 0);
+        assert_eq!(evaluate(&arena, id), "Integer 6");
+    }
+
+    /// A clone is changed independently of the original.
+    #[test]
+    fn a_cloned_arena_and_a_cloned_expression_keep_their_literals() {
+        let (mut arena, id) = bound_literal("3");
+        let copy = arena.clone();
+        *arena.get_mut(id) = AstNode::Value(ValueNode::Integer("4".to_string()));
+        assert_eq!(evaluate(&arena, id), "Integer 4");
+        assert_eq!(evaluate(&copy, id), "Integer 3");
+
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        let expr = XPathExpr::compile("40 + 2", &ctx).unwrap();
+        let clone = expr.clone();
+        drop(expr);
+        let value = clone.evaluator(&ctx).run::<Nav>().unwrap();
+        assert!(matches!(
+            value,
+            XPathValue::Item(XmlItem::Atomic(ref v)) if v.to_string_value() == "42"
+        ));
+    }
+
+    /// A literal whose text does not denote an integer (only a host's own
+    /// arena can hold one) is refused when it is evaluated, as before.
+    #[test]
+    fn a_literal_that_does_not_parse_is_refused_at_evaluation() {
+        let (arena, id) = bound_literal("1x");
+        assert_eq!(evaluate(&arena, id), "error FORG0001");
+        assert_eq!(evaluate(&arena, id), "error FORG0001");
+    }
+}
+
+/// Decimal and double literals: the value is that of the literal's text in the
+/// mode the expression is evaluated in, whether or not the expression was
+/// bound, and whatever was done to the arena after binding.
+mod decimal_and_double_literals {
+    use super::*;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::XPathMode;
+
+    type Nav = RoXmlNavigator<'static>;
+
+    /// A value as text: each item's type code and string value, or the
+    /// error's code.
+    fn show(result: Result<XPathValue<Nav>, XPathError>) -> String {
+        match result {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => {
+                        format!("{:?} {}", atomic.type_code, atomic.to_string_value())
+                    }
+                    XmlItem::Node(_) => "node".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    /// `root` of an arena evaluated in `mode`, as text.
+    fn evaluate(arena: &AstArena, root: AstNodeId, mode: XPathMode) -> String {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_mode(mode);
+        let mut dynamic: DynamicContext<'_, Nav> = DynamicContext::new(&ctx, 0);
+        show(eval_node(arena, root, &mut dynamic))
+    }
+
+    /// An arena holding `literal`, bound in `mode`; the literal's id.
+    fn bound(literal: ValueNode, mode: XPathMode) -> (AstArena, AstNodeId) {
+        let mut arena = AstArena::new();
+        let id = arena.add(AstNode::Value(literal));
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_mode(mode);
+        bind_node(&mut arena, id, &ctx, &mut NameBinder::new()).unwrap();
+        (arena, id)
+    }
+
+    fn decimal(text: &str) -> ValueNode {
+        ValueNode::Decimal(text.to_string())
+    }
+
+    fn double(text: &str) -> ValueNode {
+        ValueNode::Double(text.to_string())
+    }
+
+    /// `expr` compiled in `compiled_in` and evaluated, twice, in `run_in`.
+    fn compiled(expr: &str, compiled_in: XPathMode, run_in: XPathMode) -> String {
+        let names = NameTable::new();
+        let compile_ctx = XPathContext::new(&names).with_mode(compiled_in);
+        let run_ctx = XPathContext::new(&names).with_mode(run_in);
+        let compiled = match XPathExpr::compile(expr, &compile_ctx) {
+            Ok(compiled) => compiled,
+            Err(e) => return format!("error {}", e.error_code().unwrap_or("-")),
+        };
+        let first = show(compiled.evaluator(&run_ctx).run::<Nav>());
+        let second = show(compiled.evaluator(&run_ctx).run::<Nav>());
+        assert_eq!(first, second, "{expr}: a second evaluation differs");
+        first
+    }
+
+    fn in_mode(expr: &str, mode: XPathMode) -> String {
+        compiled(expr, mode, mode)
+    }
+
+    #[test]
+    fn decimal_and_double_literals_keep_their_value() {
+        let cases = [
+            ("1.5", "Decimal 1.5"),
+            (".5", "Decimal 0.5"),
+            ("1.", "Decimal 1"),
+            ("0.10", "Decimal 0.1"),
+            ("00012.3400", "Decimal 12.34"),
+            (
+                "79228162514264337593543950335.0",
+                "Decimal 79228162514264337593543950335",
+            ),
+            ("79228162514264337593543950336.0", "error FOAR0002"),
+            ("0.0000000000000000000000000000001", "Decimal 0"),
+            ("1.00000000000000000000000000001", "error FOCA0006"),
+            ("2.5e1", "Double 25"),
+            ("1E0", "Double 1"),
+            (".5e-1", "Double 0.05"),
+            ("1e400", "Double INF"),
+            ("1e-400", "Double 0"),
+            ("1.5 + 1.5", "Decimal 3"),
+            ("0.1 + 0.2 = 0.3", "Boolean true"),
+            ("0.1e0 + 0.2e0 = 0.3e0", "Boolean false"),
+            ("(1.5, 2.5e0, 1.5)", "Decimal 1.5 Double 2.5 Decimal 1.5"),
+            ("(10, 20, 30)[1.0]", "Integer 10"),
+            ("(10, 20, 30)[2.0e0]", "Integer 20"),
+            ("-1.5", "Decimal -1.5"),
+            ("1.5 * 2", "Decimal 3"),
+            ("2.5e1 * 2", "Double 50"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = in_mode(expr, XPathMode::XPath20);
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// In XPath 1.0 mode a decimal literal is a double, and a double literal
+    /// is refused.
+    #[test]
+    fn in_xpath_1_0_mode_a_decimal_literal_is_a_double() {
+        for (expr, expected) in [
+            ("1.5", "Double 1.5"),
+            (".5", "Double 0.5"),
+            ("0.1 + 0.2 = 0.3", "Boolean false"),
+            (
+                "79228162514264337593543950336.0",
+                "Double 7.922816251426434E28",
+            ),
+            ("2.5e1", "error XPST0003"),
+        ] {
+            assert_eq!(in_mode(expr, XPathMode::XPath10), expected, "{expr}");
+        }
+    }
+
+    /// The value follows the mode of the evaluation, not that of the binding.
+    #[test]
+    fn an_expression_bound_in_one_mode_takes_the_value_of_the_mode_it_runs_in() {
+        use XPathMode::{XPath10, XPath20};
+        for (expr, compiled_in, run_in, expected) in [
+            ("1.5", XPath20, XPath10, "Double 1.5"),
+            ("1.5", XPath10, XPath20, "Decimal 1.5"),
+            ("0.1 + 0.2 = 0.3", XPath20, XPath10, "Boolean false"),
+            ("0.1 + 0.2 = 0.3", XPath10, XPath20, "Boolean true"),
+            (
+                "79228162514264337593543950336.0",
+                XPath10,
+                XPath20,
+                "error FOAR0002",
+            ),
+            ("2.5e1", XPath20, XPath10, "error XPST0003"),
+        ] {
+            assert_eq!(
+                compiled(expr, compiled_in, run_in),
+                expected,
+                "{expr}, compiled in {compiled_in:?}, run in {run_in:?}"
+            );
+        }
+        // The arena itself, bound in one mode and evaluated in both.
+        for bound_in in [XPath10, XPath20] {
+            let (arena, id) = bound(decimal("2.25"), bound_in);
+            assert_eq!(evaluate(&arena, id, XPath10), "Double 2.25");
+            assert_eq!(evaluate(&arena, id, XPath20), "Decimal 2.25");
+        }
+    }
+
+    /// A node handed out mutably after binding may get another text or
+    /// another kind: the evaluation then follows the node.
+    #[test]
+    fn a_literal_changed_through_get_mut_after_binding_evaluates_to_its_new_text() {
+        use XPathMode::XPath20;
+        let (mut arena, id) = bound(decimal("1.5"), XPath20);
+        assert_eq!(evaluate(&arena, id, XPath20), "Decimal 1.5");
+        *arena.get_mut(id) = AstNode::Value(decimal("2.5"));
+        assert_eq!(evaluate(&arena, id, XPath20), "Decimal 2.5");
+        *arena.get_mut(id) = AstNode::Value(double("2.5"));
+        assert_eq!(evaluate(&arena, id, XPath20), "Double 2.5");
+        *arena.get_mut(id) = AstNode::Value(ValueNode::Integer("3".to_string()));
+        assert_eq!(evaluate(&arena, id, XPath20), "Integer 3");
+
+        let (mut arena, id) = bound(double("1e1"), XPath20);
+        *arena.try_get_mut(id).unwrap() = AstNode::Value(decimal("0.5"));
+        assert_eq!(evaluate(&arena, id, XPath20), "Decimal 0.5");
+
+        let (mut arena, id) = bound(double("1e1"), XPath20);
+        let _ = arena.get_mut(id);
+        assert_eq!(evaluate(&arena, id, XPath20), "Double 10");
+
+        let (mut arena, id) = bound(decimal("7.5"), XPath20);
+        let copy = arena.clone();
+        arena.clear();
+        assert_eq!(evaluate(&copy, id, XPath20), "Decimal 7.5");
+        let id = arena.add(AstNode::Value(double("8e0")));
+        assert_eq!(evaluate(&arena, id, XPath20), "Double 8");
+    }
+
+    /// A literal whose text does not convert (only a host's own arena can
+    /// hold one) is refused when it is evaluated, every time, as before.
+    #[test]
+    fn a_literal_that_does_not_convert_is_refused_at_evaluation() {
+        use XPathMode::{XPath10, XPath20};
+        let (arena, id) = bound(decimal("1x"), XPath20);
+        assert_eq!(evaluate(&arena, id, XPath20), "error FORG0001");
+        assert_eq!(evaluate(&arena, id, XPath20), "error FORG0001");
+        assert_eq!(evaluate(&arena, id, XPath10), "Double NaN");
+        let (arena, id) = bound(double("1x"), XPath20);
+        assert_eq!(evaluate(&arena, id, XPath20), "Double NaN");
+        assert_eq!(evaluate(&arena, id, XPath20), "Double NaN");
+    }
+}
+
+/// A general comparison of one item with one item, through the six
+/// operators: what each gives, which error it raises, and in which order
+/// the operands are atomized.
+mod a_general_comparison_of_two_single_items {
+    use super::*;
+    use crate::document::typed_builder::build_typed_document;
+    use crate::document::{BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::types::value::TimezoneOffset;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::collation::{Collation, CollationResolver};
+    use std::cell::Cell;
+    use std::cmp::Ordering;
+    use std::rc::Rc;
+
+    const OPERATORS: [&str; 6] = ["=", "!=", "<", "<=", ">", ">="];
+
+    pub(super) const UNTYPED: &str = concat!(
+        r#"<r n="5" s="abc" d="2000-01-01" du="P1D" ym="P1Y" name="x" "#,
+        r#"t="2000-01-01T00:00:00"><e>3</e></r>"#
+    );
+
+    const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="ints"><xs:list itemType="xs:integer"/></xs:simpleType>
+      <xs:element name="t">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="nil" type="xs:integer" nillable="true"/>
+            <xs:element name="int" type="xs:integer"/>
+            <xs:element name="eo">
+              <xs:complexType><xs:sequence><xs:element name="x"/></xs:sequence></xs:complexType>
+            </xs:element>
+          </xs:sequence>
+          <xs:attribute name="list" type="ints"/>
+          <xs:attribute name="one" type="ints"/>
+          <xs:attribute name="none" type="ints"/>
+          <xs:attribute name="i" type="xs:integer"/>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>"#;
+
+    const TYPED: &str = concat!(
+        r#"<t xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+        r#"list="1 2 3" one="4" none="" i="7">"#,
+        r#"<nil xsi:nil="true"/><int>2</int><eo><x/></eo></t>"#
+    );
+
+    pub(super) const CASELESS: &str = "http://example.com/collation/caseless";
+    const UNKNOWN: &str = "http://example.com/collation/unknown";
+
+    /// ASCII case-insensitive.
+    struct Caseless;
+
+    impl Collation for Caseless {
+        fn compare(&self, a: &str, b: &str) -> Ordering {
+            a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+        }
+    }
+
+    /// Knows [`CASELESS`], and counts how often it is asked.
+    #[derive(Default)]
+    pub(super) struct Counting {
+        asked: Cell<usize>,
+    }
+
+    impl std::fmt::Debug for Counting {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Counting")
+        }
+    }
+
+    impl CollationResolver for Counting {
+        fn resolve(&self, uri: &str) -> Option<Rc<dyn Collation>> {
+            self.asked.set(self.asked.get() + 1);
+            (uri == CASELESS).then(|| Rc::new(Caseless) as Rc<dyn Collation>)
+        }
+    }
+
+    /// What the static context holds besides the name table and `xs`.
+    #[derive(Default)]
+    pub(super) struct Setup<'a> {
+        pub(super) schema: Option<&'a str>,
+        pub(super) resolver: Option<&'a Counting>,
+        pub(super) default_collation: Option<&'a str>,
+        pub(super) timezone: Option<TimezoneOffset>,
+        pub(super) compatibility: bool,
+    }
+
+    /// For each `(left, right, expected)`, `left OP right` for the six
+    /// operators from the document node of `document`; `expected` holds the
+    /// six results (`T`, `F` or an error code), apart by spaces.
+    pub(super) fn check(setup: Setup<'_>, document: &str, cases: &[(&str, &str, &str)]) {
+        let mut schema_set = crate::schema::SchemaSet::xsd11();
+        if let Some(schema) = setup.schema {
+            crate::pipeline::load_and_process_schema(
+                schema.as_bytes(),
+                "t.xsd",
+                &mut schema_set,
+                None,
+            )
+            .expect("the fixture schema loads");
+        }
+        let names = &schema_set.name_table;
+        let arena = bumpalo::Bump::new();
+        let doc = if setup.schema.is_some() {
+            build_typed_document(
+                document.as_bytes(),
+                &arena,
+                &schema_set,
+                BufferDocumentOptions::default(),
+            )
+            .unwrap()
+        } else {
+            BufferDocumentBuilder::new(&arena, names, None, BufferDocumentOptions::default())
+                .unwrap()
+                .build_bytes(document.as_bytes())
+                .unwrap()
+        };
+        let mut namespaces = NamespaceContextSnapshot::default();
+        namespaces.bindings.push((
+            names.add("xs"),
+            names.add("http://www.w3.org/2001/XMLSchema"),
+        ));
+        let mut ctx = XPathContext::new(names)
+            .with_namespaces(namespaces)
+            .with_xpath10_compatibility(setup.compatibility);
+        if setup.schema.is_some() {
+            ctx = ctx.with_schema_set(&schema_set);
+        }
+        if let Some(resolver) = setup.resolver {
+            ctx = ctx.with_collation_resolver(resolver);
+        }
+        if let Some(uri) = setup.default_collation {
+            ctx = ctx.with_default_collation(uri);
+        }
+        if let Some(tz) = setup.timezone {
+            ctx = ctx.with_implicit_timezone(tz);
+        }
+        let mut wrong = Vec::new();
+        for (left, right, expected) in cases {
+            let got = OPERATORS
+                .iter()
+                .map(|op| {
+                    let expr = format!("{left} {op} {right}");
+                    let compiled = XPathExpr::compile(&expr, &ctx)
+                        .unwrap_or_else(|e| panic!("{expr} does not compile: {e}"));
+                    match compiled
+                        .evaluator(&ctx)
+                        .run_with_node(doc.create_navigator())
+                    {
+                        Ok(value) => match value.as_bool() {
+                            Some(true) => "T".to_string(),
+                            Some(false) => "F".to_string(),
+                            None => "?".to_string(),
+                        },
+                        Err(e) => e.error_code().unwrap_or("-").to_string(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if got != *expected {
+                wrong.push(format!("{left} OP {right}: {got:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn numbers_untyped_values_and_typed_values() {
+        check(
+            Setup::default(),
+            UNTYPED,
+            &[
+                // Two numerics of different types.
+                ("1", "1.5e0", "F T T T F F"),
+                ("2.5", "2", "F T F F T T"),
+                ("xs:float(1)", "1", "T F F T F T"),
+                // An untyped attribute against a number: compared as doubles,
+                // not as strings ("5" > "10" as strings).
+                ("/r/@n", "5", "T F F T F T"),
+                ("/r/@n", "10", "F T T T F F"),
+                ("10", "/r/@n", "F T F F T T"),
+                // … against a string, a date and durations.
+                ("/r/@s", "'abd'", "F T T T F F"),
+                ("/r/@d", "xs:date('2000-01-02')", "F T T T F F"),
+                ("/r/@du", "xs:dayTimeDuration('PT24H')", "T F F T F T"),
+                ("/r/@ym", "xs:yearMonthDuration('P12M')", "T F F T F T"),
+                // xs:duration has equality and no order: `<=` and `>=` are
+                // "equal, or less / greater".
+                ("/r/@du", "xs:duration('P1D')", "T F XPTY0004 T XPTY0004 T"),
+                (
+                    "xs:duration('P2D')",
+                    "/r/@du",
+                    "F T XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                // Two untyped values are compared as strings.
+                ("/r/@n", "/r/@s", "F T T T F F"),
+                ("/r/@n", "/r/@n", "T F F T F T"),
+                ("/r/e", "3", "T F F T F T"),
+                // Pairs that are not comparable.
+                (
+                    "xs:date('2000-01-01')",
+                    "1",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                (
+                    "'a'",
+                    "1",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                // An untyped value that does not cast to the other's type.
+                (
+                    "/r/@name",
+                    "1",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                (
+                    "1",
+                    "/r/@name",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                ("/r/@d", "xs:date('2000-01-02')", "F T T T F F"),
+                (
+                    "/r/@name",
+                    "xs:date('2000-01-02')",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                // Other values.
+                ("'abc'", "'abd'", "F T T T F F"),
+                ("true()", "false()", "F T F F T T"),
+                ("()", "1", "F F F F F F"),
+                ("(1, 2)", "2", "T T T T F T"),
+            ],
+        );
+    }
+
+    /// A nilled element atomizes to nothing; a list-typed node to one value
+    /// per member; an element of element-only content to an error.
+    #[test]
+    fn nilled_elements_lists_and_atomization_errors() {
+        let setup = || Setup {
+            schema: Some(SCHEMA),
+            ..Setup::default()
+        };
+        check(
+            setup(),
+            TYPED,
+            &[
+                ("/t/nil", "1", "F F F F F F"),
+                ("1", "/t/nil", "F F F F F F"),
+                ("/t/int", "/t/nil", "F F F F F F"),
+                // The left operand is atomized first: a nilled left operand
+                // gives false without atomizing the right one.
+                ("/t/nil", "/t/eo", "F F F F F F"),
+                (
+                    "/t/eo",
+                    "/t/nil",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+                (
+                    "/t/eo",
+                    "1",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+                // Both operands are atomized before either is cast.
+                (
+                    "xs:untypedAtomic('x')",
+                    "/t/eo",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+                // A list-typed attribute on either side.
+                ("/t/@list", "2", "T T T T T T"),
+                ("/t/@list", "5", "F T T T F F"),
+                ("2", "/t/@list", "T T T T T T"),
+                ("0", "/t/@list", "F T T T F F"),
+                ("/t/@list", "/t/@list", "T T T T T T"),
+                ("/t/@one", "4", "T F F T F T"),
+                ("/t/@none", "1", "F F F F F F"),
+                ("1", "/t/@none", "F F F F F F"),
+                // Typed values.
+                ("/t/@i", "7.0", "T F F T F T"),
+                ("/t/int", "/t/@i", "F T T T F F"),
+                (
+                    "/t/@i",
+                    "'7'",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+            ],
+        );
+    }
+
+    /// Two strings are compared under the default collation, which is
+    /// resolved only when two strings meet.
+    #[test]
+    fn two_strings_under_a_host_collation() {
+        let resolver = Counting::default();
+        check(
+            Setup {
+                resolver: Some(&resolver),
+                default_collation: Some(CASELESS),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[("1", "2", "F T T T F F"), ("/r/@n", "5", "T F F T F T")],
+        );
+        assert_eq!(resolver.asked.get(), 0, "no two strings met");
+        check(
+            Setup {
+                resolver: Some(&resolver),
+                default_collation: Some(CASELESS),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[
+                ("'a'", "'B'", "F T T T F F"),
+                ("'A'", "'a'", "T F F T F T"),
+                ("/r/@s", "'ABC'", "T F F T F T"),
+                ("'ABC'", "/r/@s", "T F F T F T"),
+            ],
+        );
+        assert!(resolver.asked.get() > 0);
+        check(
+            Setup {
+                resolver: Some(&resolver),
+                default_collation: Some(UNKNOWN),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[
+                ("1", "2", "F T T T F F"),
+                (
+                    "'a'",
+                    "'b'",
+                    "FOCH0002 FOCH0002 FOCH0002 FOCH0002 FOCH0002 FOCH0002",
+                ),
+            ],
+        );
+    }
+
+    /// A date/time value without a timezone is read in the implicit
+    /// timezone.
+    #[test]
+    fn the_implicit_timezone() {
+        let cases = |equal: &'static str| {
+            [
+                (
+                    "xs:dateTime('2000-01-01T00:00:00')",
+                    "xs:dateTime('2000-01-01T05:00:00Z')",
+                    equal,
+                ),
+                ("/r/@t", "xs:dateTime('2000-01-01T05:00:00Z')", equal),
+            ]
+        };
+        check(
+            Setup {
+                timezone: Some(TimezoneOffset(-300)),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &cases("T F F T F T"),
+        );
+        check(Setup::default(), UNTYPED, &cases("F T T T F F"));
+    }
+
+    /// In XPath 1.0 compatibility mode the operands are converted first.
+    #[test]
+    fn compatibility_mode() {
+        check(
+            Setup {
+                compatibility: true,
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[
+                ("'1'", "1", "T F F T F T"),
+                ("/r/@n", "true()", "T F F T F T"),
+                ("/r/@n", "5", "T F F T F T"),
+            ],
+        );
+    }
+}
+
+/// What the promotion of a general comparison gives for one pair, and what
+/// the comparisons give for string-like values stored in other ways and for
+/// sequences.
+mod promoting_a_pair_for_comparison {
+    use super::a_general_comparison_of_two_single_items::{
+        check, Counting, Setup, CASELESS, UNTYPED,
+    };
+    use super::*;
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::types::value::XmlValue;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::operators::magnitude_relationship_ctx;
+
+    type Nav = RoXmlNavigator<'static>;
+
+    /// The one atomic value `expr` evaluates to.
+    fn value(ctx: &XPathContext<'_>, expr: &str) -> XmlValue {
+        let compiled = XPathExpr::compile(expr, ctx).unwrap();
+        match compiled.evaluator(ctx).run::<Nav>().unwrap() {
+            XPathValue::Item(XmlItem::Atomic(value)) => value,
+            _ => panic!("{expr} is not one atomic value"),
+        }
+    }
+
+    /// The public promotion keeps its results: the type and text of each
+    /// operand after it, or the error's code.
+    #[test]
+    fn the_public_promotion_keeps_its_results() {
+        let names = NameTable::new();
+        let mut namespaces = NamespaceContextSnapshot::default();
+        namespaces.bindings.push((
+            names.add("xs"),
+            names.add("http://www.w3.org/2001/XMLSchema"),
+        ));
+        let ctx = XPathContext::new(&names).with_namespaces(namespaces);
+        let cases = [
+            ("xs:untypedAtomic('5')", "3", "Double 5 | Integer 3"),
+            ("3", "xs:untypedAtomic(' 5 ')", "Integer 3 | Double 5"),
+            ("xs:untypedAtomic('abc')", "'x'", "String abc | String x"),
+            ("'x'", "xs:untypedAtomic('abc')", "String x | String abc"),
+            (
+                "xs:untypedAtomic('abc')",
+                "xs:anyURI('u')",
+                "String abc | AnyUri u",
+            ),
+            (
+                "xs:untypedAtomic('abc')",
+                "xs:token('t')",
+                "String abc | Token t",
+            ),
+            (
+                "xs:untypedAtomic('2000-01-01')",
+                "xs:date('2000-01-02')",
+                "Date 2000-01-01 | Date 2000-01-02",
+            ),
+            (
+                "xs:dayTimeDuration('PT1H')",
+                "xs:untypedAtomic('PT60M')",
+                "DayTimeDuration PT1H | DayTimeDuration PT1H",
+            ),
+            // Two untyped values are both cast to xs:string.
+            (
+                "xs:untypedAtomic('a')",
+                "xs:untypedAtomic('b')",
+                "String a | String b",
+            ),
+            ("'s'", "1.5", "String s | Decimal 1.5"),
+            (
+                "true()",
+                "xs:untypedAtomic('1')",
+                "Boolean true | Boolean true",
+            ),
+            ("xs:untypedAtomic('x')", "1", "error FORG0001"),
+            (
+                "xs:date('2000-01-01')",
+                "xs:untypedAtomic('x')",
+                "error FORG0001",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (left, right, expected) in cases {
+            let (l, r) = (value(&ctx, left), value(&ctx, right));
+            let got = match magnitude_relationship_ctx(&ctx, &l, &r) {
+                Ok((l, r)) => format!(
+                    "{:?} {} | {:?} {}",
+                    l.type_code,
+                    l.to_string_value(),
+                    r.type_code,
+                    r.to_string_value()
+                ),
+                Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+            };
+            if got != expected {
+                wrong.push(format!("{left}, {right}: {got:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// `xs:anyURI` and a type derived from `xs:string` against a string and
+    /// an untyped value.
+    #[test]
+    fn string_like_values_of_other_types() {
+        check(
+            Setup::default(),
+            UNTYPED,
+            &[
+                ("xs:anyURI('http://a/b')", "'http://a/c'", "F T T T F F"),
+                ("'http://a/c'", "xs:anyURI('http://a/b')", "F T F F T T"),
+                ("xs:anyURI('abc')", "/r/@s", "T F F T F T"),
+                ("/r/@s", "xs:anyURI('abd')", "F T T T F F"),
+                ("xs:token('abc')", "/r/@s", "T F F T F T"),
+                ("/r/@s", "xs:token('abd')", "F T T T F F"),
+                (
+                    "xs:normalizedString('abc')",
+                    "xs:anyURI('abc')",
+                    "T F F T F T",
+                ),
+                ("xs:NCName('b')", "'a'", "F T F F T T"),
+            ],
+        );
+        let resolver = Counting::default();
+        check(
+            Setup {
+                resolver: Some(&resolver),
+                default_collation: Some(CASELESS),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[
+                ("xs:anyURI('ABC')", "'abc'", "T F F T F T"),
+                ("xs:token('ABC')", "/r/@s", "T F F T F T"),
+                ("/r/@s", "xs:anyURI('ABD')", "F T T T F F"),
+            ],
+        );
+    }
+
+    /// Sequences go through the loops, pair by pair.
+    #[test]
+    fn sequences() {
+        check(
+            Setup::default(),
+            UNTYPED,
+            &[
+                ("(1, 2)", "/r/@n", "F T T T F F"),
+                ("(/r/@n, 7)", "6", "F T T T T T"),
+                ("(/r/@s, 'zzz')", "'abd'", "F T T T T T"),
+                ("(xs:anyURI('a'), xs:anyURI('b'))", "'b'", "T T T T F T"),
+                ("(/r/@n, /r/@s)", "5", "T FORG0001 FORG0001 T FORG0001 T"),
+                (
+                    "(/r/@s, /r/@n)",
+                    "5",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                ("(/r/@n, /r/@d)", "(/r/@s, /r/@n)", "T T T T F T"),
+                (
+                    "(/r/@du, /r/@ym)",
+                    "xs:dayTimeDuration('PT24H')",
+                    "T FORG0001 FORG0001 T FORG0001 T",
+                ),
+            ],
+        );
+    }
+}
+
+/// A general comparison with an operand of one item whose type is a list
+/// type: the list against an item, an item against the list, two lists, a
+/// union with a list member, empty and one-member lists, and a list whose
+/// members are of different types. The results are those of the pairwise
+/// loops: their order of pairs, their errors, and their order of
+/// atomization.
+mod a_general_comparison_with_a_list_operand {
+    use super::a_general_comparison_of_two_single_items::{check, Setup};
+    use crate::document::typed_builder::build_typed_document;
+    use crate::document::{BufferDocNavigator, BufferDocumentOptions};
+    use crate::ids::{SimpleTypeKey, TypeKey};
+    use crate::navigator::{
+        DomNavigator, DomNodeType, NamespaceAxisScope, TypedValue, XmlNodeOrder,
+    };
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::context::XPathContext;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const OPERATORS: [&str; 6] = ["=", "!=", "<", "<=", ">", ">="];
+
+    const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="ints"><xs:list itemType="xs:integer"/></xs:simpleType>
+      <xs:simpleType name="intOrDate"><xs:union memberTypes="xs:integer xs:date"/></xs:simpleType>
+      <xs:simpleType name="mixed"><xs:list itemType="intOrDate"/></xs:simpleType>
+      <xs:simpleType name="intsOrDate"><xs:union memberTypes="ints xs:date"/></xs:simpleType>
+      <xs:simpleType name="strs"><xs:list itemType="xs:string"/></xs:simpleType>
+      <xs:element name="t">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="l" type="ints"/>
+            <xs:element name="le" type="ints"/>
+            <xs:element name="l1" type="ints"/>
+            <xs:element name="u" type="intsOrDate"/>
+            <xs:element name="ud" type="intsOrDate"/>
+            <xs:element name="i" type="xs:integer"/>
+            <xs:element name="nil" type="xs:integer" nillable="true"/>
+            <xs:element name="eo">
+              <xs:complexType><xs:sequence><xs:element name="x"/></xs:sequence></xs:complexType>
+            </xs:element>
+          </xs:sequence>
+          <xs:attribute name="li" type="ints"/>
+          <xs:attribute name="one" type="ints"/>
+          <xs:attribute name="none" type="ints"/>
+          <xs:attribute name="lo" type="ints"/>
+          <xs:attribute name="far" type="ints"/>
+          <xs:attribute name="m" type="mixed"/>
+          <xs:attribute name="md" type="mixed"/>
+          <xs:attribute name="mid" type="ints"/>
+          <xs:attribute name="mlong" type="mixed"/>
+          <xs:attribute name="s3" type="strs"/>
+          <xs:attribute name="s70" type="strs"/>
+          <xs:attribute name="s70c" type="strs"/>
+          <xs:attribute name="x10" type="strs"/>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>"#;
+
+    /// `lo` and `far` hold 80 members each, so that a comparison of the two
+    /// is a product of 6,400 pairs (the loops consider their index after 64).
+    /// `mid` holds 30, `mlong` a date and then 79 integers, none of them in
+    /// `mid`. `s3` is `a b c`, `s70` 70 strings none of which is one of
+    /// those, `s70c` the same with its last `c`, and `x10` ten times `x`.
+    fn typed() -> String {
+        let run = |from: u32| {
+            (from..from + 80)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let strings = |last: &str| {
+            let mut members: Vec<String> = (1..70).map(|i| format!("s{i}")).collect();
+            members.push(last.to_string());
+            members.join(" ")
+        };
+        format!(
+            concat!(
+                r#"<t xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+                r#"li="1 2 3" one="4" none="" lo="{}" far="{}" "#,
+                r#"m="1 2020-01-01" md="2020-01-01 1" "#,
+                r#"mid="{}" mlong="2020-01-01 {}" "#,
+                r#"s3="a b c" s70="{}" s70c="{}" x10="x x x x x x x x x x">"#,
+                "<l>1 2 3</l><le/><l1>2</l1><u>1 2</u><ud>2020-01-01</ud><i>2</i>",
+                r#"<nil xsi:nil="true"/><eo><x/></eo></t>"#
+            ),
+            run(1),
+            run(101),
+            run(101).split(' ').take(30).collect::<Vec<_>>().join(" "),
+            run(1).split(' ').take(79).collect::<Vec<_>>().join(" "),
+            strings("s70"),
+            strings("c"),
+        )
+    }
+
+    fn setup() -> Setup<'static> {
+        Setup {
+            schema: Some(SCHEMA),
+            ..Setup::default()
+        }
+    }
+
+    #[test]
+    fn a_list_against_an_item() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/@li", "2", "T T T T T T"),
+                ("/t/@li", "0", "F T F F T T"),
+                ("/t/@li", "3", "T T T T F T"),
+                ("/t/@li", "2.5", "F T T T T T"),
+                ("/t/@li", "xs:untypedAtomic('2')", "T T T T T T"),
+                ("/t/l", "/t/i", "T T T T T T"),
+                ("/t/@lo", "80", "T T T T F T"),
+                ("/t/@lo", "0", "F T F F T T"),
+                (
+                    "/t/@li",
+                    "'2'",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                (
+                    "/t/@li",
+                    "xs:untypedAtomic('x')",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                // A nilled right operand has no value; one of element-only
+                // content cannot be atomized.
+                ("/t/@li", "/t/nil", "F F F F F F"),
+                (
+                    "/t/@li",
+                    "/t/eo",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_item_against_a_list() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("2", "/t/@li", "T T T T T T"),
+                ("0", "/t/@li", "F T T T F F"),
+                ("/t/i", "/t/l", "T T T T T T"),
+                ("81", "/t/@lo", "F T F F T T"),
+                (
+                    "'2'",
+                    "/t/@li",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                ("/t/nil", "/t/@li", "F F F F F F"),
+                (
+                    "/t/eo",
+                    "/t/@li",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn two_lists() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/@li", "/t/l", "T T T T T T"),
+                ("/t/@li", "/t/@one", "F T T T F F"),
+                ("/t/@one", "/t/@li", "F T F F T T"),
+                ("/t/@lo", "/t/@lo", "T T T T T T"),
+                // Products of 6,400 pairs that the first pairs do not all
+                // decide.
+                ("/t/@lo", "/t/@far", "F T T T F F"),
+                ("/t/@far", "/t/@lo", "F T F F T T"),
+                ("/t/@none", "/t/@li", "F F F F F F"),
+                ("/t/@li", "/t/@none", "F F F F F F"),
+                ("/t/u", "/t/@li", "T T T T T T"),
+                ("/t/@m", "/t/@li", "T T T T XPTY0004 T"),
+                // 2,400 pairs, the first 30 of a date and an integer: under
+                // `=` their error is raised, though the pairs past the first
+                // 64 are all defined.
+                (
+                    "/t/@mlong",
+                    "/t/@mid",
+                    "XPTY0004 T XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+            ],
+        );
+    }
+
+    /// `u` and `ud` are of a union whose member types are a list type and
+    /// `xs:date`.
+    #[test]
+    fn a_union_with_a_list_member() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/u", "2", "T T T T F T"),
+                ("2", "/t/u", "T T F T T T"),
+                ("/t/ud", "xs:date('2020-01-01')", "T F F T F T"),
+                (
+                    "/t/u",
+                    "xs:date('2020-01-01')",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn empty_and_one_member_lists() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/le", "1", "F F F F F F"),
+                ("1", "/t/le", "F F F F F F"),
+                ("/t/@none", "/t/nil", "F F F F F F"),
+                ("/t/@one", "4", "T F F T F T"),
+                ("4", "/t/@one", "T F F T F T"),
+                ("/t/l1", "/t/@one", "F T T T F F"),
+                ("/t/l1", "/t/i", "T F F T F T"),
+            ],
+        );
+    }
+
+    /// `m` is "1 2020-01-01" and `md` "2020-01-01 1": members of two types.
+    /// For `=` and `!=` a pair whose operator is not defined is held back
+    /// and raised only if no pair holds; the other operators raise it when
+    /// they meet it.
+    #[test]
+    fn a_list_whose_members_are_of_two_types() {
+        let mixed = |eq: &str| format!("{eq} XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004");
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/@m", "1", "T XPTY0004 XPTY0004 T XPTY0004 T"),
+                ("/t/@m", "5", "XPTY0004 T T T XPTY0004 XPTY0004"),
+                ("/t/@md", "1", &mixed("T")),
+                ("1", "/t/@md", &mixed("T")),
+                ("xs:date('2020-01-01')", "/t/@m", &mixed("T")),
+            ],
+        );
+    }
+
+    /// When the left list has no member, the right operand is not atomized:
+    /// an operand of element-only content raises nothing.
+    #[test]
+    fn an_empty_left_list_leaves_the_right_operand_unatomized() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/le", "/t/eo", "F F F F F F"),
+                ("/t/@none", "/t/eo", "F F F F F F"),
+                (
+                    "/t/l1",
+                    "/t/eo",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+                (
+                    "/t/eo",
+                    "/t/le",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+            ],
+        );
+        for op in OPERATORS {
+            let expr = format!("/t/@none {op} /t/i");
+            let (_, read) = reads(&expr);
+            assert!(read.iter().any(|name| name == "none"), "{expr}: {read:?}");
+            assert!(!read.iter().any(|name| name == "i"), "{expr}: {read:?}");
+        }
+    }
+
+    /// The right operand is first atomized after the left one, whose typed
+    /// value is read whole: every member of a list at once.
+    #[test]
+    fn the_right_operand_is_atomized_after_the_whole_left_one() {
+        for op in OPERATORS {
+            for (left, right) in [
+                ("@li", "i"),
+                ("i", "@li"),
+                ("@li", "l"),
+                ("@m", "i"),
+                ("u", "@one"),
+            ] {
+                let expr = format!("/t/{left} {op} /t/{right}");
+                let (_, read) = reads(&expr);
+                let (left, right) = (left.trim_start_matches('@'), right.trim_start_matches('@'));
+                let first_left = read.iter().position(|name| name == left);
+                let first_right = read.iter().position(|name| name == right);
+                assert!(first_left.is_some(), "{expr}: {read:?}");
+                if first_right.is_some() {
+                    assert!(first_left < first_right, "{expr}: {read:?}");
+                }
+            }
+        }
+    }
+
+    /// Each operand is atomized once, a list-typed one too.
+    #[test]
+    fn each_operand_is_atomized_once() {
+        for op in OPERATORS {
+            for (left, right) in [
+                ("@li", "i"),
+                ("i", "@li"),
+                ("@li", "l"),
+                ("@lo", "@far"),
+                ("u", "@one"),
+                ("@md", "i"),
+            ] {
+                let expr = format!("/t/{left} {op} /t/{right}");
+                let (_, read) = reads(&expr);
+                let (left, right) = (left.trim_start_matches('@'), right.trim_start_matches('@'));
+                assert_eq!(read, [left, right], "{expr}");
+            }
+        }
+    }
+
+    /// A product of two lists of strings that its first 64 pairs do not
+    /// decide goes to the index or, when the collation gives no sort key, on
+    /// to the pairs after those 64: no pair is compared twice.
+    #[test]
+    fn two_lists_compare_no_pair_twice() {
+        for (expr, uri, result, calls) in [
+            // 210 pairs: every one without a sort key, the first 64 with one.
+            ("/t/@s3 = /t/@s70", COUNTED, "F", 210),
+            ("/t/@s3 = /t/@s70", COUNTED_KEYED, "F", 64),
+            // The pair that holds is the last one; the index compares the one
+            // pair its keys find.
+            ("/t/@s3 = /t/@s70c", COUNTED, "T", 210),
+            ("/t/@s3 = /t/@s70c", COUNTED_KEYED, "T", 65),
+            // 100 pairs, all equal.
+            ("/t/@x10 != /t/@x10", COUNTED, "F", 100),
+            ("/t/@x10 != /t/@x10", COUNTED_KEYED, "F", 64),
+            ("/t/@x10 = /t/@x10", COUNTED, "T", 1),
+        ] {
+            let (got, compared) = compares(expr, uri);
+            assert_eq!(
+                (got.as_str(), compared),
+                (result, calls),
+                "{expr} under {uri}"
+            );
+        }
+    }
+
+    const COUNTED: &str = "http://example.com/collation/counted";
+    const COUNTED_KEYED: &str = "http://example.com/collation/counted-keyed";
+
+    /// Code points, counting each comparison it is asked for; with a sort key
+    /// (the bytes) when `keyed`.
+    #[derive(Debug)]
+    struct Counted {
+        keyed: bool,
+        calls: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl crate::xpath::Collation for Counted {
+        fn compare(&self, a: &str, b: &str) -> std::cmp::Ordering {
+            self.calls.set(self.calls.get() + 1);
+            a.cmp(b)
+        }
+        fn equals(&self, a: &str, b: &str) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            a == b
+        }
+        fn sort_key(&self, s: &str) -> Option<Vec<u8>> {
+            self.keyed.then(|| s.as_bytes().to_vec())
+        }
+    }
+
+    /// The two counted collations, sharing one count.
+    #[derive(Debug)]
+    struct Counting(Rc<std::cell::Cell<usize>>);
+
+    impl crate::xpath::CollationResolver for Counting {
+        fn resolve(&self, uri: &str) -> Option<Rc<dyn crate::xpath::Collation>> {
+            let keyed = match uri {
+                COUNTED => false,
+                COUNTED_KEYED => true,
+                _ => return None,
+            };
+            Some(Rc::new(Counted {
+                keyed,
+                calls: Rc::clone(&self.0),
+            }))
+        }
+    }
+
+    /// The result of `expr` from the document node of the typed document, as
+    /// [`reads`] gives it, under the default collation `uri`, and how many
+    /// comparisons the collation was asked for.
+    fn compares(expr: &str, uri: &str) -> (String, usize) {
+        let mut schema_set = crate::schema::SchemaSet::xsd11();
+        crate::pipeline::load_and_process_schema(SCHEMA.as_bytes(), "t.xsd", &mut schema_set, None)
+            .expect("the fixture schema loads");
+        let arena = bumpalo::Bump::new();
+        let text = typed();
+        let doc = build_typed_document(
+            text.as_bytes(),
+            &arena,
+            &schema_set,
+            BufferDocumentOptions::default(),
+        )
+        .unwrap();
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let resolver = Counting(Rc::clone(&calls));
+        let ctx = XPathContext::new(&schema_set.name_table)
+            .with_schema_set(&schema_set)
+            .with_collation_resolver(&resolver)
+            .with_default_collation(uri);
+        let result = match XPathExpr::compile(expr, &ctx)
+            .unwrap_or_else(|e| panic!("{expr} does not compile: {e}"))
+            .evaluator(&ctx)
+            .run_with_node(doc.create_navigator())
+        {
+            Ok(value) => match value.as_bool() {
+                Some(true) => "T".to_string(),
+                Some(false) => "F".to_string(),
+                None => "?".to_string(),
+            },
+            Err(e) => e.error_code().unwrap_or("-").to_string(),
+        };
+        (result, calls.get())
+    }
+
+    /// The result of `expr` from the document node of the typed document (`T`,
+    /// `F` or an error code), and the local names of the nodes whose typed
+    /// values it read, in order.
+    fn reads(expr: &str) -> (String, Vec<String>) {
+        let mut schema_set = crate::schema::SchemaSet::xsd11();
+        crate::pipeline::load_and_process_schema(SCHEMA.as_bytes(), "t.xsd", &mut schema_set, None)
+            .expect("the fixture schema loads");
+        let arena = bumpalo::Bump::new();
+        let text = typed();
+        let doc = build_typed_document(
+            text.as_bytes(),
+            &arena,
+            &schema_set,
+            BufferDocumentOptions::default(),
+        )
+        .unwrap();
+        let ctx = XPathContext::new(&schema_set.name_table).with_schema_set(&schema_set);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let root = Recording {
+            nav: doc.create_navigator(),
+            log: Rc::clone(&log),
+        };
+        let result = match XPathExpr::compile(expr, &ctx)
+            .unwrap_or_else(|e| panic!("{expr} does not compile: {e}"))
+            .evaluator(&ctx)
+            .run_with_node(root)
+        {
+            Ok(value) => match value.as_bool() {
+                Some(true) => "T".to_string(),
+                Some(false) => "F".to_string(),
+                None => "?".to_string(),
+            },
+            Err(e) => e.error_code().unwrap_or("-").to_string(),
+        };
+        let read = log.take();
+        (result, read)
+    }
+
+    /// A navigator over a typed document that logs the local name of each
+    /// node whose typed value is read.
+    #[derive(Clone)]
+    struct Recording<'a> {
+        nav: BufferDocNavigator<'a>,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl DomNavigator for Recording<'_> {
+        fn is_same_position(&self, other: &Self) -> bool {
+            self.nav.is_same_position(&other.nav)
+        }
+        fn compare_position(&self, other: &Self) -> XmlNodeOrder {
+            self.nav.compare_position(&other.nav)
+        }
+        fn move_to(&mut self, other: &Self) -> bool {
+            self.nav.move_to(&other.nav)
+        }
+        fn move_to_root(&mut self) {
+            self.nav.move_to_root()
+        }
+        fn move_to_parent(&mut self) -> bool {
+            self.nav.move_to_parent()
+        }
+        fn move_to_first_child(&mut self) -> bool {
+            self.nav.move_to_first_child()
+        }
+        fn move_to_next_sibling(&mut self) -> bool {
+            self.nav.move_to_next_sibling()
+        }
+        fn move_to_prev_sibling(&mut self) -> bool {
+            self.nav.move_to_prev_sibling()
+        }
+        fn move_to_first_attribute(&mut self) -> bool {
+            self.nav.move_to_first_attribute()
+        }
+        fn move_to_next_attribute(&mut self) -> bool {
+            self.nav.move_to_next_attribute()
+        }
+        fn move_to_first_namespace(&mut self, scope: NamespaceAxisScope) -> bool {
+            self.nav.move_to_first_namespace(scope)
+        }
+        fn move_to_next_namespace(&mut self, scope: NamespaceAxisScope) -> bool {
+            self.nav.move_to_next_namespace(scope)
+        }
+        fn move_to_following(&mut self, kind: DomNodeType, end: Option<&Self>) -> bool {
+            self.nav.move_to_following(kind, end.map(|e| &e.nav))
+        }
+        fn node_type(&self) -> DomNodeType {
+            self.nav.node_type()
+        }
+        fn local_name(&self) -> &str {
+            self.nav.local_name()
+        }
+        fn name(&self) -> &str {
+            self.nav.name()
+        }
+        fn namespace_uri(&self) -> &str {
+            self.nav.namespace_uri()
+        }
+        fn prefix(&self) -> &str {
+            self.nav.prefix()
+        }
+        fn value(&self) -> String {
+            self.nav.value()
+        }
+        fn base_uri(&self) -> &str {
+            self.nav.base_uri()
+        }
+        fn schema_type(&self) -> Option<SimpleTypeKey> {
+            self.nav.schema_type()
+        }
+        fn type_annotation(&self) -> Option<TypeKey> {
+            self.nav.type_annotation()
+        }
+        fn is_nilled(&self) -> bool {
+            self.nav.is_nilled()
+        }
+        fn typed_value(&self) -> TypedValue {
+            self.log
+                .borrow_mut()
+                .push(self.nav.local_name().to_string());
+            self.nav.typed_value()
+        }
+    }
+}
+
+/// A compiled expression evaluates its path steps and filter expressions, and
+/// the predicates on them, to the same results every time, and so does a
+/// clone of it.
+mod steps_and_predicates_of_a_compiled_expression {
+    use super::*;
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::xpath::api::XPathExpr;
+
+    const DOC: &str =
+        r#"<r xmlns:p="urn:p"><a>1</a><a>2</a><b>3</b><a>4</a><p:a x="5">5</p:a></r>"#;
+
+    /// A value as the string values of its items, or the error's code.
+    fn show(result: Result<XPathValue<RoXmlNavigator<'_>>, XPathError>) -> String {
+        match result {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    XmlItem::Node(node) => node.value(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    #[test]
+    fn positional_and_other_predicates_select_the_same_every_time() {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_namespaces(NamespaceContextSnapshot {
+            default_ns: None,
+            bindings: vec![(names.add("p"), names.add("urn:p"))],
+        });
+        let doc = roxmltree::Document::parse(DOC).expect("parse xml");
+        let cases = [
+            ("/r/a[1]", "1"),
+            ("/r/a[2]", "2"),
+            ("/r/a[last()]", "4"),
+            ("/r/a[position() = 3]", "4"),
+            ("/r/a[3 = position()]", "4"),
+            ("/r/a[position() eq 2]", "2"),
+            ("/r/*[3]", "3"),
+            ("/r/a[(1)]", "1"),
+            ("/r/a[0]", ""),
+            ("/r/a[5]", ""),
+            ("/r/a[18446744073709551616]", ""),
+            ("/r/a[1.0]", "1"),
+            ("/r/a[1][1]", "1"),
+            ("/r/a[2][1]", "2"),
+            ("/r/a[1][2]", ""),
+            ("/r/a[. = 4][1]", "4"),
+            ("/r/a[1][1][1][1][1][1]", "1"),
+            ("/r/a[. > 1][. < 4][1][1][1][last()]", "2"),
+            ("/r/a[true()][2]", "2"),
+            ("/r/a['x']", "1 2 4"),
+            ("/r/a[()]", ""),
+            ("/r/a[1 + 1]", "2"),
+            ("/r/a[last() - 1]", "2"),
+            ("/r/a[1 div 0]", "error FOAR0001"),
+            ("(/r/a)[2]", "2"),
+            ("(/r/a)[last()]", "4"),
+            ("(/r/a)[position() = 1]", "1"),
+            ("(/r/a)[1 div 0]", "error FOAR0001"),
+            ("(1, 2, 3)[2]", "2"),
+            ("(1, 2, 3)[. > 1][2]", "3"),
+            ("for $i in (1, 3) return /r/a[$i]", "1 4"),
+            ("for $s in (/r/a) return ($s/../a)[1]", "1 1 1"),
+            ("/r/*/../a[1]", "1"),
+            ("/r/self::r/a[1]", "1"),
+            ("/r/a[1]/following-sibling::a[1]", "2"),
+            ("/r/a[3]/preceding-sibling::a[1]", "2"),
+            ("/r/a[3]/preceding-sibling::*[last()]", "1"),
+            ("/r/p:a", "5"),
+            ("/r/p:a/@x", "5"),
+            ("/r/p:a/attribute::x", "5"),
+            ("/r/*:a[last()]", "5"),
+            ("/r/attribute::x", ""),
+            ("count(/r/a[1])", "1"),
+            ("/r/element(a)[2]", "2"),
+            ("/r/node()[2]", "2"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let compiled = XPathExpr::compile(expr, &ctx).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            let copy = compiled.clone();
+            for (label, from) in [("first", &compiled), ("again", &compiled), ("clone", &copy)] {
+                let got = show(
+                    from.evaluator(&ctx)
+                        .run_with_node(RoXmlNavigator::new(&doc)),
+                );
+                if got != expected {
+                    wrong.push(format!("{expr} ({label}): {got}, expected {expected}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What a compiled expression keeps is plain data: it and its arena stay
+    /// `Send` and `Sync`.
+    #[test]
+    fn the_arena_and_a_compiled_expression_are_send_and_sync() {
+        fn both<T: Send + Sync>() {}
+        both::<AstArena>();
+        both::<XPathExpr>();
+    }
+}
+
+/// What an arena keeps of its steps once the expression is bound holds only
+/// while the arena is unchanged: a node handed out mutably, anywhere in the
+/// tree, makes every evaluation read the tree again.
+mod steps_kept_by_the_arena {
+    use super::*;
+    use crate::xpath::eval::keep_steps;
+
+    const DOC: &str = "<r><a>1</a><a>2</a><b>3</b><a>4</a></r>";
+
+    /// `text` parsed and bound; its kept steps made; the arena and its root.
+    fn kept(text: &str, names: &NameTable) -> (AstArena, AstNodeId) {
+        let parsed = crate::xpath::parser::parse(text).expect("parse");
+        let mut arena = parsed.arena;
+        let ctx = XPathContext::new(names);
+        bind_node(&mut arena, parsed.root, &ctx, &mut NameBinder::new()).expect("bind");
+        keep_steps(&mut arena);
+        (arena, parsed.root)
+    }
+
+    fn evaluate(arena: &AstArena, root: AstNodeId, names: &NameTable) -> String {
+        let doc = roxmltree::Document::parse(DOC).expect("parse xml");
+        let ctx = XPathContext::new(names);
+        let mut dynamic: DynamicContext<'_, RoXmlNavigator<'_>> = DynamicContext::new(&ctx, 0)
+            .with_context_item(XmlItem::Node(RoXmlNavigator::new(&doc)));
+        match eval_node(arena, root, &mut dynamic) {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    XmlItem::Node(node) => node.value(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    /// The ids of the nodes of `arena` that `pick` selects.
+    fn ids(arena: &AstArena, pick: impl Fn(&AstNode) -> bool) -> Vec<AstNodeId> {
+        (0..arena.len() as AstNodeId)
+            .filter(|&id| pick(arena.get(id)))
+            .collect()
+    }
+
+    #[test]
+    fn a_predicate_changed_after_keeping_selects_by_its_new_text() {
+        let names = NameTable::new();
+        let (mut arena, root) = kept("/r/a[1]", &names);
+        let steps = ids(&arena, |node| matches!(node, AstNode::PathStep(_)));
+        assert!(steps.iter().any(|&id| arena.kept_step(id).is_some()));
+        assert_eq!(evaluate(&arena, root, &names), "1");
+        assert_eq!(evaluate(&arena, root, &names), "1");
+
+        // The literal inside the predicate, not the step, is changed.
+        let literal = ids(
+            &arena,
+            |node| matches!(node, AstNode::Value(ValueNode::Integer(text)) if text == "1"),
+        )[0];
+        *arena.get_mut(literal) = AstNode::Value(ValueNode::Integer("3".to_string()));
+        assert!(steps.iter().all(|&id| arena.kept_step(id).is_none()));
+        assert_eq!(evaluate(&arena, root, &names), "4");
+
+        // A filter expression's predicate, changed; kept again, the new
+        // shape is kept.
+        let (mut arena, root) = kept("(/r/a)[position() = 2]", &names);
+        assert_eq!(evaluate(&arena, root, &names), "2");
+        let literal = ids(
+            &arena,
+            |node| matches!(node, AstNode::Value(ValueNode::Integer(text)) if text == "2"),
+        )[0];
+        *arena.get_mut(literal) = AstNode::Value(ValueNode::Integer("1".to_string()));
+        assert_eq!(evaluate(&arena, root, &names), "1");
+        keep_steps(&mut arena);
+        assert_eq!(evaluate(&arena, root, &names), "1");
+    }
+
+    #[test]
+    fn a_step_whose_name_test_is_changed_after_keeping_selects_by_the_new_name() {
+        let names = NameTable::new();
+        let (mut arena, root) = kept("/r/a", &names);
+        assert_eq!(evaluate(&arena, root, &names), "1 2 4");
+        let step = ids(&arena, |node| {
+            matches!(node, AstNode::PathStep(step) if step.resolved_test.as_ref().is_some_and(
+                |test| matches!(test, crate::types::NameTest::QName(_))
+            ))
+        })[1];
+        if let AstNode::PathStep(step) = arena.get_mut(step) {
+            let b = names.add("b");
+            step.resolved_test = Some(crate::types::NameTest::QName(
+                crate::namespace::QualifiedName::new(None, b, None),
+            ));
+        }
+        assert_eq!(evaluate(&arena, root, &names), "3");
+    }
+
+    /// A clone keeps what its original kept, and changes apart from it;
+    /// `clear` drops it.
+    #[test]
+    fn a_clone_keeps_the_steps_and_clear_drops_them() {
+        let names = NameTable::new();
+        let (mut arena, root) = kept("/r/a[2]", &names);
+        let step = ids(
+            &arena,
+            |node| matches!(node, AstNode::PathStep(step) if !step.predicates.is_empty()),
+        )[0];
+        let copy = arena.clone();
+        assert!(copy.kept_step(step).is_some());
+        assert_eq!(evaluate(&copy, root, &names), "2");
+        let literal = ids(
+            &arena,
+            |node| matches!(node, AstNode::Value(ValueNode::Integer(text)) if text == "2"),
+        )[0];
+        *arena.get_mut(literal) = AstNode::Value(ValueNode::Integer("3".to_string()));
+        assert_eq!(evaluate(&arena, root, &names), "4");
+        assert_eq!(evaluate(&copy, root, &names), "2");
+        assert!(copy.kept_step(step).is_some());
+
+        let mut copy = copy;
+        copy.clear();
+        assert!(copy.kept_step(step).is_none());
+    }
+}
+
+/// A path runs its first axis step over the one node it starts from: the
+/// context node, or the root of its tree. What each axis selects from there,
+/// with and without predicates, and the errors of a context that is not a node.
+mod a_path_from_its_one_starting_node {
+    use super::*;
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::xpath::api::XPathExpr;
+
+    const DOC: &str = concat!(
+        r#"<r xmlns:p="urn:p" id="r0"><a x="1">1</a><a x="2">2<c>c1</c></a>"#,
+        r#"<b>3</b><a>4<c>c2</c><c>c3</c></a><p:a x="5">5</p:a></r>"#,
+    );
+
+    /// A value as its items (a named node as `name=value`), or the error's
+    /// code.
+    fn show(result: Result<XPathValue<RoXmlNavigator<'_>>, XPathError>) -> String {
+        match result {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    XmlItem::Node(node) if node.name().is_empty() => node.value(),
+                    XmlItem::Node(node) => format!("{}={}", node.name(), node.value()),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    #[test]
+    fn every_axis_from_the_context_node_and_from_the_root() {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_namespaces(NamespaceContextSnapshot {
+            default_ns: None,
+            bindings: vec![(names.add("p"), names.add("urn:p"))],
+        });
+        let doc = roxmltree::Document::parse(DOC).expect("parse xml");
+        let cases = [
+            ("r", "r=12c134c2c35"),
+            ("r/a", "a=1 a=2c1 a=4c2c3"),
+            ("r/a[1]", "a=1"),
+            ("r/a[last()]", "a=4c2c3"),
+            ("r/a[2]/c", "c=c1"),
+            ("r/@id", "id=r0"),
+            ("r/@*", "id=r0"),
+            ("r/p:a/@x", "x=5"),
+            ("r/missing", ""),
+            ("r/a/@missing", ""),
+            ("self::node()/r/b", "b=3"),
+            ("child::r/child::b/parent::r/@id", "id=r0"),
+            ("r/b/preceding-sibling::a[1]", "a=2c1"),
+            ("r/b/preceding-sibling::*[last()]", "a=1"),
+            ("r/b/following-sibling::*", "a=4c2c3 p:a=5"),
+            ("r/b/following-sibling::a[1]/c[2]", "c=c3"),
+            ("r/b/following::c", "c=c2 c=c3"),
+            ("r/b/preceding::c", "c=c1"),
+            ("r/b/preceding::*[1]", "c=c1"),
+            ("r/a[2]/c/ancestor::*", "r=12c134c2c35 a=2c1"),
+            ("r/a[2]/c/ancestor::*[1]", "a=2c1"),
+            ("r/a[2]/c/ancestor-or-self::*[last()]", "r=12c134c2c35"),
+            ("r/descendant::c", "c=c1 c=c2 c=c3"),
+            ("r/descendant::c[2]", "c=c2"),
+            ("r/descendant-or-self::*[1]", "r=12c134c2c35"),
+            ("descendant::c[1]", "c=c1"),
+            ("descendant::c[last()]", "c=c3"),
+            ("r/namespace::p", "p=urn:p"),
+            ("count(r/namespace::*)", "2"),
+            ("r/a[c]", "a=2c1 a=4c2c3"),
+            ("r/a[c[2]]", "a=4c2c3"),
+            ("r/*[@x = 2]", "a=2c1"),
+            ("r/a[following-sibling::b]", "a=1 a=2c1"),
+            ("r/a[../@id = 'r0'][2]", "a=2c1"),
+            ("r/a[self::a/c]", "a=2c1 a=4c2c3"),
+            ("r/*[parent::r][last()]", "p:a=5"),
+            ("r/*[preceding::c][1]", "b=3"),
+            ("r/a[descendant::c[2]]", "a=4c2c3"),
+            ("/", "12c134c2c35"),
+            ("/r", "r=12c134c2c35"),
+            ("/r/b", "b=3"),
+            ("//c", "c=c1 c=c2 c=c3"),
+            ("//c[1]", "c=c1 c=c2"),
+            ("/descendant::c[2]", "c=c2"),
+            ("/r/a[2]/c/ancestor::r/@id", "id=r0"),
+            ("/self::node()/r/b", "b=3"),
+            (".", "12c134c2c35"),
+            ("./r/b", "b=3"),
+            ("(.)/r/b", "b=3"),
+            ("(r/a)[3]/c", "c=c2 c=c3"),
+            ("r/a[2]/(c)", "c=c1"),
+            ("r/a[2]/(c, ../b)", "c=c1 b=3"),
+            ("for $n in r/a return $n/c[1]", "c=c1 c=c2"),
+            ("r/a/string(@x)", "1 2 "),
+            ("(1)[a]", "error XPTY0020"),
+            ("(1)[self::node()]", "error XPTY0020"),
+            ("(1)[/r]", "error XPTY0020"),
+            ("(1, 2)/a", "error XPTY0019"),
+            ("r/a/(1)/b", "error XPTY0019"),
+            ("r/@id/..", "r=12c134c2c35"),
+            ("r/@id/self::node()", "id=r0"),
+            ("r/@id/parent::*/b", "b=3"),
+            ("r/@id/child::node()", ""),
+            ("r/@id/ancestor::node()", "12c134c2c35 r=12c134c2c35"),
+            ("r/@id/following-sibling::node()", ""),
+            ("r/b/text()", "3"),
+            ("r/b/text()/..", "b=3"),
+            ("r/b/text()/attribute::node()", ""),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let compiled = XPathExpr::compile(expr, &ctx).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            let got = show(
+                compiled
+                    .evaluator(&ctx)
+                    .run_with_node(RoXmlNavigator::new(&doc)),
+            );
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

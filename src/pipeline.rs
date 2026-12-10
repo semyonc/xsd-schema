@@ -158,6 +158,24 @@ impl From<&ResolutionResult> for DirectiveStats {
 ///
 /// Pipeline statistics including document IDs and processing counts, or an error.
 ///
+/// # Errors
+///
+/// An error once the set's components are being processed (the
+/// redefinitions, assembly, reference resolution, the schema component
+/// constraints) leaves them half processed: a type may be left derived from
+/// itself. Such a set is not a compiled set, and stays one whatever is loaded
+/// into it later ([`SchemaSet::processing_failed`] answers `true` from then
+/// on). It may be read (its documents, its
+/// [`directive_failures`](SchemaSet::directive_failures)) and dropped.
+/// `Plan::build` (feature `plan-build`) refuses it, and every validation
+/// run over it stops at its first element with the error
+/// `validation-preparation-failed`
+/// ([`SchemaValidator::new`](crate::validation::SchemaValidator::new)).
+/// Other uses that walk its components may not end. Compile the schema into
+/// a new set instead. An error in reading or parsing the document, or in
+/// resolving its directives, comes before the components are processed and
+/// does not make the set such a set.
+///
 /// # Example
 ///
 /// ```
@@ -283,10 +301,22 @@ fn run_phases(
         return Err(errors.into_iter().next().unwrap());
     }
 
-    // A partial configuration (parse only, or one of assembly and
-    // resolution). Redefine/override application is skipped in parse-only
-    // mode because not all schemas may be loaded yet; callers use
-    // process_loaded_schemas() to apply later.
+    let result = run_partial_phases(schema_set, config, stats);
+    if result.is_err() {
+        schema_set.mark_processing_failed();
+    }
+    result
+}
+
+/// The phases of a partial configuration (parse only, or one of assembly and
+/// resolution). Redefine/override application is skipped in parse-only mode
+/// because not all schemas may be loaded yet; callers use
+/// process_loaded_schemas() to apply later.
+fn run_partial_phases(
+    schema_set: &mut SchemaSet,
+    config: &PipelineConfig,
+    stats: &mut PipelineStats,
+) -> SchemaResult<()> {
     if config.assemble_inline_types || config.resolve_references {
         crate::schema::apply_redefine_override(schema_set)?;
     }
@@ -321,6 +351,11 @@ fn run_phases(
 ///
 /// This is a simplified version of `load_and_process_schema` that uses
 /// default configuration for full processing.
+///
+/// # Errors
+///
+/// As for [`load_and_process_schema`]: after an error in processing, the set
+/// is not a compiled set.
 pub fn load_schema(
     xml: &[u8],
     base_uri: &str,
@@ -350,6 +385,12 @@ pub fn parse_schema_only(
 ///
 /// **Precondition**: All participating schemas — including redefine/override targets —
 /// must have been parsed and loaded into the schema set before calling this function.
+///
+/// # Errors
+///
+/// As for [`load_and_process_schema`]: after an error in processing, the set
+/// is not a compiled set. Structural errors that parsing collected are
+/// returned before any processing and leave no such mark.
 pub fn process_loaded_schemas(
     schema_set: &mut SchemaSet,
 ) -> SchemaResult<(InlineAssemblyStats, ResolutionStats)> {
@@ -360,7 +401,12 @@ pub fn process_loaded_schemas(
     }
 
     schema_set.refresh_directive_failures();
-    process_loaded_schemas_inner(schema_set).map_err(|e| note_unread_documents(e, schema_set))
+    let result = process_loaded_schemas_inner(schema_set);
+    if result.is_err() {
+        // Half processed: see `SchemaSet::processing_failed`.
+        schema_set.mark_processing_failed();
+    }
+    result.map_err(|e| note_unread_documents(e, schema_set))
 }
 
 /// A reference that fails to resolve may be due to a schema document that

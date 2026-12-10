@@ -111,6 +111,7 @@ use ahash::AHasher;
 
 use crate::types::value::{TimezoneOffset, XmlValue};
 use crate::xpath::arena::{AstArena, AstNodeId};
+use crate::xpath::ast::BinaryOpKind;
 use crate::xpath::collation::CollationRef;
 use crate::xpath::context::{DynamicContext, VarSlotId, XPathContext};
 use crate::xpath::deps::{self, SlotSet};
@@ -341,6 +342,26 @@ fn compare_values<N: DomNavigator>(
     is_eq: bool,
 ) -> Result<bool, XPathError> {
     let context = ctx.static_context;
+    // One item against one item: the one pair, without the loops' iterators.
+    if !context.xpath10_compatibility() {
+        if let (Some(l), Some(r)) = (
+            operators::single_item(&left),
+            operators::single_item(&right),
+        ) {
+            let kind = if is_eq {
+                BinaryOpKind::GeneralEq
+            } else {
+                BinaryOpKind::GeneralNe
+            };
+            let tz = ctx.effective_implicit_timezone();
+            let deferred = ctx.deferred_default_collation();
+            if let Some(result) =
+                operators::general_compare_single_items(kind, context, l, r, deferred.as_ref(), tz)?
+            {
+                return Ok(result);
+            }
+        }
+    }
     let left_iter = VecNodeIterator::new(left.into_vec());
     let right_iter = VecNodeIterator::new(right.into_vec());
     let tz = ctx.effective_implicit_timezone();
@@ -641,6 +662,17 @@ pub(crate) struct GeneralCompareCache {
 }
 
 impl GeneralCompareCache {
+    /// Forget every comparison and index, keeping the memory: what a session
+    /// does after each evaluation, since what the next one is evaluated under
+    /// (its static context, its implicit timezone, its variables) may differ.
+    /// The test-only count of answers is kept.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.arena = 0;
+        self.entries.clear();
+        self.range_vars = None;
+    }
+
     /// Decide what to do with the comparison node `node` of the arena `arena`.
     fn plan(&mut self, arena: u64, node: AstNodeId) -> Plan {
         if self.arena != arena {
@@ -719,8 +751,14 @@ impl GeneralCompareCache {
 
     /// How many evaluations of this run were answered from an index.
     #[cfg(test)]
-    fn answered(&self) -> u32 {
+    pub(crate) fn answered(&self) -> u32 {
         self.answered
+    }
+
+    /// Whether nothing is remembered: no comparison, no index. Test-only.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.arena == 0 && self.entries.is_empty() && self.range_vars.is_none()
     }
 }
 

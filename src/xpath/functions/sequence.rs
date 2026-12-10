@@ -8,6 +8,11 @@
 //! - fn:unordered
 //! - fn:deep-equal
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+use ahash::AHasher;
 use num_bigint::BigInt;
 use rust_decimal::prelude::ToPrimitive;
 
@@ -16,6 +21,7 @@ use crate::types::XmlTypeCode;
 use crate::xpath::collation::{ActiveCollation, CollationRef};
 use crate::xpath::context::DynamicContext;
 use crate::xpath::error::XPathError;
+use crate::xpath::general_compare::{self, Class, KeyHash, PairKind};
 use crate::xpath::iterator::{VecNodeIterator, XmlItem};
 use crate::xpath::tree_comparer::NodeComparer;
 use crate::xpath::DomNavigator;
@@ -212,17 +218,7 @@ fn numeric_values_equal_inner(left: &XmlValue, right: &XmlValue, nan_equal: bool
 
     // If either operand is xs:float, promote the other to float
     if lt == XmlTypeCode::Float || rt == XmlTypeCode::Float {
-        // An xs:decimal carried in lexical form (beyond `rust_decimal`) has
-        // no `Decimal`; it promotes to its nearest float exactly the same way.
-        let as_f32 = |v: &XmlValue| match &v.value {
-            crate::types::value::XmlValueKind::Atomic(XmlAtomicValue::Float(f)) => Some(*f),
-            _ => v.as_decimal().and_then(|d| d.to_f32()).or_else(|| {
-                crate::types::exact_decimal::ExactDecimal::from_value(v).map(|d| d.to_f32())
-            }),
-        };
-        let lf = as_f32(left);
-        let rf = as_f32(right);
-        if let (Some(l), Some(r)) = (lf, rf) {
+        if let (Some(l), Some(r)) = (float_operand(left), float_operand(right)) {
             if nan_equal && l.is_nan() && r.is_nan() {
                 return true;
             }
@@ -245,6 +241,21 @@ fn numeric_values_equal_inner(left: &XmlValue, right: &XmlValue, nan_equal: bool
     }
 
     false
+}
+
+/// The `f32` a numeric value is compared as when it meets an `xs:float` in
+/// [`numeric_values_equal_inner`]: an `xs:float` as it is, an `xs:decimal` or
+/// `xs:integer` promoted to its nearest float. An `xs:decimal` carried in
+/// lexical form (beyond `rust_decimal`) has no `Decimal`; it promotes to its
+/// nearest float exactly the same way. `None` for a value with neither payload,
+/// which then equals nothing compared as a float.
+fn float_operand(value: &XmlValue) -> Option<f32> {
+    match &value.value {
+        crate::types::value::XmlValueKind::Atomic(XmlAtomicValue::Float(f)) => Some(*f),
+        _ => value.as_decimal().and_then(|d| d.to_f32()).or_else(|| {
+            crate::types::exact_decimal::ExactDecimal::from_value(value).map(|d| d.to_f32())
+        }),
+    }
 }
 
 /// Compare two values for equality for fn:distinct-values.
@@ -423,13 +434,44 @@ pub fn distinct_values<N: DomNavigator>(
         return Ok(XPathValue::Empty);
     }
 
-    // Remove duplicates using distinct_values_equal for comparison
-    // (treats NaN as equal to NaN, unlike value comparison)
+    let distinct = if values.len() >= DISTINCT_INDEX_FROM {
+        match distinct_by_index(&values, collation.as_ref(), tz) {
+            Some(keep) => values
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(value, kept)| kept.then_some(value))
+                .collect(),
+            None => distinct_pairwise(values, collation.as_ref(), tz)?,
+        }
+    } else {
+        distinct_pairwise(values, collation.as_ref(), tz)?
+    };
+
+    // Convert back to XPathValue
+    let items: Vec<XmlItem<N>> = distinct.into_iter().map(XmlItem::Atomic).collect();
+
+    Ok(XPathValue::from_sequence(items))
+}
+
+/// From this many values on, `fn:distinct-values` looks a value's duplicates
+/// up in a hash index ([`distinct_by_index`]) instead of comparing it with
+/// every value kept before it. A shorter sequence is compared pairwise, which
+/// costs less there than building the index.
+const DISTINCT_INDEX_FROM: usize = 9;
+
+/// The definition of `fn:distinct-values`: each value is compared with every
+/// value kept before it, by [`distinct_values_equal`] (which treats NaN as
+/// equal to NaN, unlike value comparison), and kept when none is equal to it.
+fn distinct_pairwise(
+    values: Vec<XmlValue>,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<Vec<XmlValue>, XPathError> {
     let mut distinct: Vec<XmlValue> = Vec::new();
     for value in values {
         let mut is_duplicate = false;
         for existing in &distinct {
-            if distinct_values_equal(existing, &value, collation.as_ref(), tz)? {
+            if distinct_values_equal(existing, &value, collation, tz)? {
                 is_duplicate = true;
                 break;
             }
@@ -438,11 +480,244 @@ pub fn distinct_values<N: DomNavigator>(
             distinct.push(value);
         }
     }
+    Ok(distinct)
+}
 
-    // Convert back to XPathValue
-    let items: Vec<XmlItem<N>> = distinct.into_iter().map(XmlItem::Atomic).collect();
+/// Which of `values` [`distinct_pairwise`] keeps, found through a hash index in
+/// linear time; `None` when the index does not model the sequence, and the
+/// caller must run [`distinct_pairwise`].
+///
+/// # Why the answer is the same
+///
+/// [`distinct_pairwise`] keeps a value when no value kept before it is equal to
+/// it under [`distinct_values_equal`]. Here every value gets keys such that
+/// `distinct_values_equal(k, v)` implies that `k` and `v` share a key, and a
+/// value is compared — by [`distinct_values_equal`] itself, with the kept value
+/// on the left as there — only with the kept values that share a key with it.
+/// So the same values are kept; a key collision costs one more comparison and
+/// nothing else. The relation need not be transitive, and for numerics it is
+/// not (a pair is compared at the higher of its two types): nothing here
+/// assumes it is.
+///
+/// The keys of a non-numeric value are those of the general comparison
+/// ([`general_compare::key_hash`]), whose obligation is the same one under the
+/// same `eq`: after [`normalize_for_comparison`] (`xs:untypedAtomic` and
+/// `xs:anyURI` become `xs:string`) a pair this function compares is a pair
+/// that `eq` compares directly. Values of two classes never share a key, and
+/// `eq` answers such a pair with the "not defined" error that
+/// [`eq_or_distinct`] reads as distinct. A numeric value is keyed by the
+/// operand [`numeric_values_equal_inner`] compares it as: see
+/// [`numeric_key`].
+///
+/// # Why the errors are the same
+///
+/// [`distinct_pairwise`] can raise only where `eq` raises something other than
+/// "not defined" for a pair: two strings under a collation nothing supports,
+/// or a date/time value whose payload is not of its type. For each of those
+/// the key cannot be computed ([`KeyHash::Failed`]), and the whole sequence
+/// goes back to [`distinct_pairwise`], which raises what it always raised. So
+/// does a value the general comparison does not classify (a union-typed value,
+/// say). Every other pair answers true or false, so comparing fewer of them
+/// changes nothing but the time.
+fn distinct_by_index(
+    values: &[XmlValue],
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Option<Vec<bool>> {
+    let classes = general_compare::classify_all(values)?;
+    let mut index = KeyChains::with_capacity(values.len());
+    let mut keep = Vec::with_capacity(values.len());
+    // The kept numeric values, and the numeric ranks whose keys are indexed.
+    // A rank is indexed from its first value on: before that no value is
+    // compared at it.
+    let mut kept_numerics: Vec<usize> = Vec::new();
+    let mut indexed = [false; 3];
+    let mut keys: Vec<IndexKey> = Vec::with_capacity(3);
 
-    Ok(XPathValue::from_sequence(items))
+    for (position, value) in values.iter().enumerate() {
+        keys.clear();
+        let numeric = value.type_code.is_numeric();
+        if numeric {
+            // A pair is compared at the higher rank of its two values, so this
+            // value meets a kept value of a lower or equal rank at its own
+            // rank, and one of a higher rank at that one.
+            let rank = numeric_rank(value.type_code);
+            if !indexed[rank] {
+                indexed[rank] = true;
+                for &kept in &kept_numerics {
+                    if numeric_rank(values[kept].type_code) < rank {
+                        if let Some(key) = numeric_key(&values[kept], rank) {
+                            index.insert(key, kept);
+                        }
+                    }
+                }
+            }
+            for (at, &is_indexed) in indexed.iter().enumerate().skip(rank) {
+                if is_indexed {
+                    keys.extend(numeric_key(value, at));
+                }
+            }
+        } else {
+            keys.push(other_key(value, classes[position], collation, tz)?);
+        }
+
+        let mut duplicate = false;
+        'lookup: for key in &keys {
+            for candidate in index.candidates(key) {
+                // `distinct_values_equal` raises nothing for a pair whose keys
+                // were computed; should it, the pairwise loop decides.
+                if distinct_values_equal(&values[candidate], value, collation, tz).ok()? {
+                    duplicate = true;
+                    break 'lookup;
+                }
+            }
+        }
+        if !duplicate {
+            for &key in &keys {
+                index.insert(key, position);
+            }
+            if numeric {
+                kept_numerics.push(position);
+            }
+        }
+        keep.push(!duplicate);
+    }
+    Some(keep)
+}
+
+/// The three types [`numeric_values_equal_inner`] compares a numeric pair at,
+/// in promotion order: a pair is compared at the higher rank of its two
+/// values. `xs:decimal` and the `xs:integer` types are compared by exact
+/// value.
+const RANK_EXACT: usize = 0;
+const RANK_FLOAT: usize = 1;
+const RANK_DOUBLE: usize = 2;
+
+/// The rank of a numeric value, from its type code, as
+/// [`numeric_values_equal_inner`] takes it.
+fn numeric_rank(code: XmlTypeCode) -> usize {
+    match code {
+        XmlTypeCode::Double => RANK_DOUBLE,
+        XmlTypeCode::Float => RANK_FLOAT,
+        _ => RANK_EXACT,
+    }
+}
+
+/// The key of a numeric value compared at `rank`: the operand
+/// [`numeric_values_equal_inner`] compares it as there — its exact value, its
+/// [`float_operand`], or its `as_double` — with every NaN on one key (NaN
+/// equals NaN in `fn:distinct-values`) and `-0` on the key of `0`. Two values
+/// that comparison finds equal at `rank` therefore share the key. `None` when
+/// the comparison has no operand for the value at `rank`, in which case it
+/// finds the value equal to nothing there.
+///
+/// The exact value is an [`ExactDecimal`], which is normalized: it equals
+/// another exactly when the values are equal, which is what both the `Decimal`
+/// comparison and [`decimal_values_equal`] decide.
+///
+/// [`ExactDecimal`]: crate::types::exact_decimal::ExactDecimal
+/// [`decimal_values_equal`]: crate::types::exact_decimal::decimal_values_equal
+fn numeric_key(value: &XmlValue, rank: usize) -> Option<IndexKey> {
+    match rank {
+        RANK_EXACT => crate::types::exact_decimal::ExactDecimal::from_value(value).map(|exact| {
+            let mut hasher = AHasher::default();
+            exact.hash(&mut hasher);
+            IndexKey::Exact(hasher.finish())
+        }),
+        RANK_FLOAT => float_operand(value).map(|f| {
+            IndexKey::Float(if f.is_nan() {
+                f32::NAN.to_bits()
+            } else if f == 0.0 {
+                0
+            } else {
+                f.to_bits()
+            })
+        }),
+        _ => value.as_double().map(|d| {
+            IndexKey::Double(if d.is_nan() {
+                f64::NAN.to_bits()
+            } else if d == 0.0 {
+                0
+            } else {
+                d.to_bits()
+            })
+        }),
+    }
+}
+
+/// The key of a non-numeric value: its class, and the hash of the general
+/// comparison's key for it, taken from the value
+/// [`distinct_values_equal`] compares (an `xs:untypedAtomic` or `xs:anyURI`
+/// value as the `xs:string` it is normalized to). `None` when there is no
+/// sound key.
+fn other_key(
+    value: &XmlValue,
+    class: Class,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Option<IndexKey> {
+    let (compared, class) = match value.type_code {
+        XmlTypeCode::UntypedAtomic | XmlTypeCode::AnyUri => {
+            (Cow::Owned(normalize_for_comparison(value)), Class::Str)
+        }
+        _ => (Cow::Borrowed(value), class),
+    };
+    let PairKind::Comparable(bucket) = general_compare::pair_kind(class, class) else {
+        return None;
+    };
+    match general_compare::key_hash(&compared, class, bucket, collation, tz) {
+        KeyHash::Found(hash) => Some(IndexKey::Other(class, hash)),
+        KeyHash::Never | KeyHash::Failed => None,
+    }
+}
+
+/// A key of [`distinct_by_index`]: numeric values per rank, every other value
+/// per class. Keys of two variants never meet, nor do two classes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum IndexKey {
+    /// The hash of an exact `xs:decimal` value.
+    Exact(u64),
+    /// The bits of an `f32`.
+    Float(u32),
+    /// The bits of an `f64`.
+    Double(u64),
+    Other(Class, u64),
+}
+
+/// A multimap from [`IndexKey`] to value positions: one chain of positions per
+/// key, newest first, in one vector.
+struct KeyChains {
+    /// The newest entry of each key.
+    heads: HashMap<IndexKey, usize, BuildHasherDefault<AHasher>>,
+    /// A position, and the entry before it with the same key ([`NO_ENTRY`]
+    /// for none).
+    entries: Vec<(usize, usize)>,
+}
+
+const NO_ENTRY: usize = usize::MAX;
+
+impl KeyChains {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            heads: HashMap::with_capacity_and_hasher(capacity, Default::default()),
+            entries: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn insert(&mut self, key: IndexKey, position: usize) {
+        let entry = self.entries.len();
+        let previous = self.heads.insert(key, entry).unwrap_or(NO_ENTRY);
+        self.entries.push((position, previous));
+    }
+
+    fn candidates(&self, key: &IndexKey) -> impl Iterator<Item = usize> + '_ {
+        let mut at = self.heads.get(key).copied().unwrap_or(NO_ENTRY);
+        std::iter::from_fn(move || {
+            let (position, previous) = *self.entries.get(at)?;
+            at = previous;
+            Some(position)
+        })
+    }
 }
 
 // ============================================================================
@@ -1270,6 +1545,428 @@ mod tests {
         let result = distinct_values(&mut ctx, args).unwrap();
         // Should have 3 distinct values: a, b, c
         assert_eq!(result.len(), 3);
+    }
+
+    // ---- fn:distinct-values: the result of the pairwise definition ----
+    //
+    // F&O §15.1.6: the values are compared with `eq`, `xs:untypedAtomic` as
+    // `xs:string`, NaN equal to NaN, values `eq` is not defined for distinct;
+    // "the order in which the sequence of values is returned is
+    // implementation dependent", and this implementation returns the first
+    // occurrence of each value, in the order of the argument. Whatever the
+    // evaluation strategy, the result must be the one of comparing each value
+    // with every value kept before it.
+
+    use crate::xpath::collation::{resolve_collation_cached, Collation, CollationResolver};
+    use std::cmp::Ordering;
+    use std::rc::Rc;
+
+    const CASELESS: &str = "http://example.com/collation/ascii-caseless";
+    const ORDER_ONLY: &str = "http://example.com/collation/order-only";
+    const UNKNOWN: &str = "http://example.com/collation/nobody-knows-this";
+
+    fn lowered(s: &str) -> Vec<u8> {
+        s.bytes().map(|b| b.to_ascii_lowercase()).collect()
+    }
+
+    /// ASCII case-insensitive, with a sort key.
+    struct AsciiCaseless;
+
+    impl Collation for AsciiCaseless {
+        fn compare(&self, a: &str, b: &str) -> Ordering {
+            lowered(a).cmp(&lowered(b))
+        }
+        fn sort_key(&self, s: &str) -> Option<Vec<u8>> {
+            Some(lowered(s))
+        }
+    }
+
+    /// The same order without a sort key.
+    struct OrderOnly;
+
+    impl Collation for OrderOnly {
+        fn compare(&self, a: &str, b: &str) -> Ordering {
+            lowered(a).cmp(&lowered(b))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Collations;
+
+    impl CollationResolver for Collations {
+        fn resolve(&self, uri: &str) -> Option<Rc<dyn Collation>> {
+            match uri {
+                CASELESS => Some(Rc::new(AsciiCaseless) as Rc<dyn Collation>),
+                ORDER_ONLY => Some(Rc::new(OrderOnly) as Rc<dyn Collation>),
+                _ => None,
+            }
+        }
+    }
+
+    /// A static context with `xs` bound, the resolver above and, if given, a
+    /// default collation. Leaked, as `make_context` does.
+    fn static_context(default_collation: Option<&str>) -> &'static XPathContext<'static> {
+        let names: &'static NameTable = Box::leak(Box::new(NameTable::new()));
+        let mut namespaces = crate::namespace::context::NamespaceContextSnapshot::default();
+        namespaces
+            .bindings
+            .push((names.add("xs"), names.add(crate::namespace::XS_NAMESPACE)));
+        let mut ctx = XPathContext::new(names)
+            .with_namespaces(namespaces)
+            .with_collation_resolver(Box::leak(Box::new(Collations)));
+        if let Some(uri) = default_collation {
+            ctx = ctx.with_default_collation(uri);
+        }
+        Box::leak(Box::new(ctx))
+    }
+
+    /// The atomic values of an expression, in order.
+    fn atoms(ctx: &XPathContext<'_>, src: &str) -> Result<Vec<XmlValue>, XPathError> {
+        let value = crate::xpath::api::XPathExpr::compile(src, ctx)?
+            .evaluator(ctx)
+            .run::<RoXmlNavigator<'static>>()?;
+        Ok(value
+            .into_vec()
+            .into_iter()
+            .map(|item| match item {
+                XmlItem::Atomic(v) => v,
+                XmlItem::Node(_) => panic!("`{src}` gave a node"),
+            })
+            .collect())
+    }
+
+    /// `Type:value`, enough to tell which occurrence of a value was kept.
+    fn describe(values: &[XmlValue]) -> Vec<String> {
+        values
+            .iter()
+            .map(|v| format!("{:?}:{}", v.type_code, v.to_string_value()))
+            .collect()
+    }
+
+    /// Sequences of values equal across types and of values `eq` does not
+    /// compare (numeric types, NaN, zero, values beyond `rust_decimal`,
+    /// `xs:untypedAtomic`, dates, times and durations, QNames), each through
+    /// the evaluator alone and again with twenty distinct strings after it,
+    /// which makes the sequence long enough to be indexed.
+    #[test]
+    fn distinct_values_keeps_the_first_of_each_eq_class() {
+        let pads: Vec<String> = (1..=20).map(|i| format!("String:pad{i}")).collect();
+        let check = |ctx: &XPathContext<'_>, case: &str, want: &[&str]| {
+            let got = describe(
+                &atoms(ctx, &format!("distinct-values({case})"))
+                    .unwrap_or_else(|e| panic!("{case}: {e}")),
+            );
+            assert_eq!(got, want, "distinct-values({case})");
+            let padded = format!("({case}, for $i in 1 to 20 return concat('pad', $i))");
+            let got = describe(
+                &atoms(ctx, &format!("distinct-values({padded})"))
+                    .unwrap_or_else(|e| panic!("{padded}: {e}")),
+            );
+            let mut want_padded: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+            want_padded.extend(pads.iter().cloned());
+            assert_eq!(got, want_padded, "distinct-values({padded})");
+        };
+        let codepoint = static_context(None);
+        // Equal values of four numeric types: one, the first.
+        check(codepoint, "(1, 1.0, 1e0, xs:float(1))", &["Integer:1"]);
+        check(codepoint, "(xs:float(1), 1e0, 1.0, 1)", &["Float:1"]);
+        // NaN equals NaN here, across float and double.
+        check(
+            codepoint,
+            "(xs:double('NaN'), xs:float('NaN'), xs:double('NaN'), 1)",
+            &["Double:NaN", "Integer:1"],
+        );
+        // Zero and negative zero.
+        check(
+            codepoint,
+            "(0, -0.0e0, xs:float('-0'), 0.0)",
+            &["Integer:0"],
+        );
+        // `eq` is not transitive across float and double: 0.1 as a float
+        // equals the decimal 0.1 but not the double 0.1.
+        check(
+            codepoint,
+            "(xs:float(0.1), 0.1, xs:double(0.1))",
+            &["Float:0.1", "Double:0.1"],
+        );
+        check(
+            codepoint,
+            "(0.1, xs:float(0.1), xs:double(0.1))",
+            &["Decimal:0.1"],
+        );
+        // Beyond `rust_decimal`: exact values, and their double.
+        check(
+            codepoint,
+            "(100000000000000000000000000000, 1e29, \
+             100000000000000000000000000001)",
+            &[
+                "Integer:100000000000000000000000000000",
+                "Integer:100000000000000000000000000001",
+            ],
+        );
+        // `xs:untypedAtomic` is compared as a string, never cast to a number.
+        check(
+            codepoint,
+            "(xs:untypedAtomic('1'), 1, '1')",
+            &["UntypedAtomic:1", "Integer:1"],
+        );
+        check(
+            codepoint,
+            "(1, '1', xs:untypedAtomic('1'), xs:anyURI('1'))",
+            &["Integer:1", "String:1"],
+        );
+        // Dates and times in the implicit timezone (UTC here).
+        check(
+            codepoint,
+            "(xs:dateTime('2000-01-01T12:00:00Z'), xs:dateTime('2000-01-01T13:00:00+01:00'), \
+             xs:date('2000-01-01Z'), xs:date('2000-01-01'), xs:date('2000-01-01+01:00'), \
+             xs:time('12:00:00+01:00'), xs:time('11:00:00'))",
+            &[
+                "DateTime:2000-01-01T12:00:00Z",
+                "Date:2000-01-01Z",
+                "Date:2000-01-01+01:00",
+                "Time:12:00:00+01:00",
+            ],
+        );
+        // Durations compare across their subtypes.
+        check(
+            codepoint,
+            "(xs:yearMonthDuration('P12M'), xs:duration('P1Y'), xs:dayTimeDuration('PT0S'), \
+             xs:yearMonthDuration('P0M'), xs:duration('P0D'), xs:dayTimeDuration('PT24H'), \
+             xs:duration('P1D'))",
+            &[
+                "YearMonthDuration:P1Y",
+                "DayTimeDuration:PT0S",
+                "DayTimeDuration:P1D",
+            ],
+        );
+        // Values `eq` is not defined for are distinct; QNames by expanded name.
+        check(
+            codepoint,
+            "(1, 'a', true(), xs:date('2000-01-01Z'), QName('urn:x', 'p:l'), \
+             QName('urn:x', 'q:l'), 1, 'a', true(), xs:gYear('2000'), xs:gYear('2000Z'))",
+            &[
+                "Integer:1",
+                "String:a",
+                "Boolean:true",
+                "Date:2000-01-01Z",
+                "QName:p:l",
+                "GYear:2000",
+            ],
+        );
+        // The order of first occurrences.
+        check(
+            codepoint,
+            "(3, 1, 2, 1, 3, 4)",
+            &["Integer:3", "Integer:1", "Integer:2", "Integer:4"],
+        );
+        check(codepoint, "('a', 'A', 'a')", &["String:a", "String:A"]);
+        // A host collation, as the default or as the argument, with and
+        // without a sort key.
+        for ctx in [
+            static_context(Some(CASELESS)),
+            static_context(Some(ORDER_ONLY)),
+        ] {
+            check(
+                ctx,
+                "('a', 'A', 'b', 'B', 1)",
+                &["String:a", "String:b", "Integer:1"],
+            );
+        }
+        for uri in [CASELESS, ORDER_ONLY] {
+            let got = describe(
+                &atoms(
+                    codepoint,
+                    &format!("distinct-values((('a', 'A', 'b'), for $i in 1 to 20 return string($i)), '{uri}')"),
+                )
+                .unwrap(),
+            );
+            assert_eq!(got.len(), 22, "explicit {uri}: {got:?}");
+            assert_eq!(&got[..2], ["String:a", "String:b"]);
+        }
+    }
+
+    /// An unsupported collation is an error only where two strings meet.
+    #[test]
+    fn distinct_values_under_an_unsupported_default_collation() {
+        let unknown = static_context(Some(UNKNOWN));
+        for src in [
+            "distinct-values(('a', 'b'))",
+            "distinct-values(('a', (1 to 20), xs:untypedAtomic('b')))",
+            "distinct-values(((1 to 20), 'a', 'b'))",
+        ] {
+            match atoms(unknown, src) {
+                Err(err) if err.error_code() == Some("FOCH0002") => {}
+                Err(err) => panic!("{src}: expected FOCH0002, got {err}"),
+                Ok(values) => panic!("{src}: expected FOCH0002, got {:?}", describe(&values)),
+            }
+        }
+        for (src, count) in [
+            ("distinct-values((1, 1, 2))", 2),
+            ("distinct-values(((1 to 20), (1 to 20), 'a'))", 21),
+            ("distinct-values(('a', (1 to 20), 1e0))", 21),
+            // One string meets no other string.
+            ("distinct-values(('a', (1 to 20)))", 21),
+        ] {
+            let values = atoms(unknown, src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert_eq!(values.len(), count, "{src}");
+        }
+    }
+
+    /// The values the differential below draws from: every comparison class,
+    /// equal values of different types and representations, NaN, zeros,
+    /// values beyond `rust_decimal`, strings equal only under the host
+    /// collations.
+    const POOL: &str = "(1, 1.0, 1.00, 0.1, xs:float(0.1), xs:double(0.1), 1e0, xs:float(1), \
+        -0.0e0, 0, xs:float('-0'), xs:double('NaN'), xs:float('NaN'), xs:float('INF'), \
+        1e308 * 10, 100000000000000000000000000000, 1e29, \
+        2, xs:short(2), 2.0, xs:float(2), xs:unsignedByte(255), 255.000, \
+        'a', 'A', '1', 'b', xs:untypedAtomic('1'), xs:untypedAtomic('a'), xs:anyURI('a'), \
+        xs:token('b'), xs:NCName('B'), true(), false(), \
+        xs:date('2000-01-01Z'), xs:date('2000-01-01'), xs:date('2000-01-01+01:00'), \
+        xs:dateTime('2000-01-01T12:00:00Z'), xs:dateTime('2000-01-01T13:00:00+01:00'), \
+        xs:time('12:00:00'), xs:time('13:00:00+01:00'), \
+        xs:yearMonthDuration('P12M'), xs:duration('P1Y'), xs:dayTimeDuration('PT0S'), \
+        xs:yearMonthDuration('P0M'), xs:duration('PT60S'), xs:dayTimeDuration('PT1M'), \
+        QName('urn:x', 'p:l'), QName('urn:x', 'q:l'), QName('', 'l'), \
+        xs:gYear('2000'), xs:gYear('2000Z'), xs:gMonth('--01'), \
+        xs:hexBinary('0A'), xs:hexBinary('0a'), xs:base64Binary('Cg=='))";
+
+    /// The pairwise loop: each value against every value kept before it.
+    fn pairwise(
+        values: &[XmlValue],
+        collation: CollationRef<'_>,
+        tz: TimezoneOffset,
+    ) -> Result<Vec<XmlValue>, XPathError> {
+        let mut kept: Vec<XmlValue> = Vec::new();
+        for value in values {
+            let mut duplicate = false;
+            for existing in &kept {
+                if distinct_values_equal(existing, value, collation, tz)? {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if !duplicate {
+                kept.push(value.clone());
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Random sequences drawn from [`POOL`] (repeats, every length from 0 to
+    /// 60, so below and above any indexing threshold), under the codepoint
+    /// collation, a host collation with and one without a sort key, and an
+    /// unsupported one: `fn:distinct-values` against the pairwise loop,
+    /// errors included.
+    #[test]
+    fn distinct_values_equals_the_pairwise_loop_on_random_sequences() {
+        let mut pool = atoms(static_context(None), POOL).unwrap();
+        // `xs:decimal` values beyond `rust_decimal`, which a typed document
+        // can give and the XPath cast refuses: carried in lexical form.
+        for lexical in [
+            "100000000000000000000000000000.0",
+            "100000000000000000000000000000",
+            "0.10000000000000000000000000000001",
+            "0.1000000000000000000000000000000",
+        ] {
+            pool.push(crate::types::exact_decimal::decimal_typed_value(lexical));
+        }
+        assert!(pool.len() > 50);
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for default_collation in [None, Some(CASELESS), Some(ORDER_ONLY), Some(UNKNOWN)] {
+            let static_ctx = static_context(default_collation);
+            for round in 0..300 {
+                let len = below(61);
+                let values: Vec<XmlValue> =
+                    (0..len).map(|_| pool[below(pool.len())].clone()).collect();
+
+                let mut ctx = DynamicContext::<RoXmlNavigator<'static>>::new(static_ctx, 0);
+                let collation = resolve_collation_cached(&mut ctx, None);
+                let tz = ctx.effective_implicit_timezone();
+                let want = pairwise(&values, collation.as_ref(), tz);
+
+                let what = format!(
+                    "{default_collation:?}, round {round}, {:?}",
+                    describe(&values)
+                );
+
+                // The index itself, at every length, also below the length
+                // from which `fn:distinct-values` uses it. It models every
+                // value of the pool under the codepoint collation and under a
+                // host collation with a sort key.
+                match distinct_by_index(&values, collation.as_ref(), tz) {
+                    Some(keep) => {
+                        let kept: Vec<XmlValue> = values
+                            .iter()
+                            .zip(&keep)
+                            .filter(|(_, kept)| **kept)
+                            .map(|(value, _)| value.clone())
+                            .collect();
+                        match &want {
+                            Ok(want) => {
+                                assert_eq!(describe(&kept), describe(want), "{what}: index")
+                            }
+                            Err(want) => panic!("{what}: indexed, the loop raises {want}"),
+                        }
+                    }
+                    None => assert!(
+                        !matches!(default_collation, None | Some(CASELESS)),
+                        "{what}: not indexed"
+                    ),
+                }
+
+                let items = values.iter().cloned().map(XmlItem::Atomic).collect();
+                let got = distinct_values(&mut ctx, vec![XPathValue::from_sequence(items)]);
+                match (got, want) {
+                    (Ok(got), Ok(want)) => {
+                        let got: Vec<XmlValue> = got
+                            .into_vec()
+                            .into_iter()
+                            .map(|item| match item {
+                                XmlItem::Atomic(v) => v,
+                                XmlItem::Node(_) => unreachable!(),
+                            })
+                            .collect();
+                        assert_eq!(describe(&got), describe(&want), "{what}");
+                    }
+                    (Err(got), Err(want)) => {
+                        assert_eq!(got.error_code(), want.error_code(), "{what}");
+                        assert_eq!(got.to_string(), want.to_string(), "{what}");
+                    }
+                    (Ok(_), Err(want)) => panic!("{what}: a result, the loop raises {want}"),
+                    (Err(got), Ok(_)) => panic!("{what}: raises {got}, the loop does not"),
+                }
+            }
+        }
+    }
+
+    /// Long sequences, which the pairwise loop takes minutes over in a debug
+    /// build: integers, strings, and numbers of four types.
+    #[test]
+    fn distinct_values_over_100000_values() {
+        let ctx = static_context(None);
+        for (src, count) in [
+            ("count(distinct-values((1 to 50000, 1 to 50000)))", 50000),
+            (
+                "count(distinct-values(for $i in 1 to 100000 return string($i mod 30000)))",
+                30000,
+            ),
+            (
+                "count(distinct-values(for $i in 1 to 25000 return \
+                 ($i, xs:decimal($i), xs:float($i), xs:double($i))))",
+                25000,
+            ),
+        ] {
+            let values = atoms(ctx, src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert_eq!(describe(&values), [format!("Integer:{count}")], "{src}");
+        }
     }
 
     // ========== deep-equal tests ==========

@@ -44,6 +44,29 @@ pub enum BufferDocumentError {
     /// [`ParseLimits`](crate::xml::ParseLimits).
     #[error("{0}")]
     LimitExceeded(crate::xml::LimitExceeded),
+
+    /// [`BufferDocumentBuilder::attribute`](super::BufferDocumentBuilder::attribute)
+    /// was called after content: the open element already has a child
+    /// element, text, a comment or a processing instruction (or, with no
+    /// element open, the document has). An element's attributes come before
+    /// its content, as
+    /// [`CopyError::AttributeAfterContent`](super::CopyError::AttributeAfterContent)
+    /// also requires of a copy. The builder is left as it was.
+    #[error("attribute {name:?} cannot be added after the element already has content")]
+    AttributeAfterContent {
+        /// The attribute's qualified name, as given (`prefix:local`, or
+        /// `local` with no prefix).
+        name: String,
+    },
+
+    /// [`BufferDocumentBuilder::start_element_interned`](super::BufferDocumentBuilder::start_element_interned)
+    /// or [`attribute_interned`](super::BufferDocumentBuilder::attribute_interned)
+    /// was given name ids of another name table than the builder's
+    /// ([`BufferDocumentBuilder::names`](super::BufferDocumentBuilder::names),
+    /// compared by address), or an id that table does not hold: an id names a
+    /// string only in the table that gave it. The builder is left as it was.
+    #[error("the name ids are not ids of the builder's name table")]
+    ForeignNameIds,
 }
 
 #[cfg(test)]

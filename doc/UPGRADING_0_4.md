@@ -14,7 +14,8 @@ in that order:
 3. [Behaviour changes](#3-behaviour-changes): what the new dependencies change
    in matching and what they do not, and the implicit timezone;
 4. [Verdict changes](#4-verdict-changes): the schemas and documents that
-   0.3.x accepted and 0.4 refuses, and the reverse, by area.
+   0.3.x accepted and 0.4 refuses, and the reverse, by area, and what 0.4.1
+   changes against 0.4.0.
 
 0.4 also adds validation generated at build time (features `plan` and
 `codegen`), which changes nothing for code that does not use it:
@@ -526,3 +527,239 @@ where a type says to.
   `xs:all` by a reference to a named `xs:all` group requires the group's
   elements as the group declares them; `<doc/>` was valid for required
   elements.
+
+### Changes in 0.4.1
+
+0.4.1 changes the verdicts below against 0.4.0. Three of them refuse schemas
+that 0.4.0 compiled in the cases a schema is likely to have (below, with the
+smallest schema of each); two narrower ones, listed with the newly accepted
+cases, refuse a redefinition and an XSD 1.0 value; one, under XSD 1.1, makes
+documents invalid that 0.4.0 accepted (below, with the smallest case). None
+of the schemas of the GAEB DA XML 3.3 and WSDL corpora, NF-e 4.00,
+FatturaPA 1.2 and the UBL 2.1 document schemas is refused by them, and the
+W3C suites give the same results. Each holds under XSD 1.0 and 1.1 and in
+both builds unless it says otherwise; the [CHANGELOG](../CHANGELOG.md) has
+the clause of each.
+
+- **An enumeration on a boolean type is refused.** Datatypes §4.1.5 gives
+  `xs:boolean` the facets `pattern`, `whiteSpace` and (XSD 1.1) `assertions`
+  only. The smallest schema now refused:
+
+  ```xml
+  <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    <xs:simpleType name="t">
+      <xs:restriction base="xs:boolean"><xs:enumeration value="true"/></xs:restriction>
+    </xs:simpleType>
+  </xs:schema>
+  ```
+
+  It fails with `cos-applicable-facets`: "Atomic type 't' has inapplicable
+  facet(s) for primitive 'boolean': enumeration". The same holds for a type
+  derived from `xs:boolean` through other types, an element's anonymous type, and a
+  `<simpleContent>` restriction whose content type is boolean ("Complex type
+  'T': facet(s) enumeration are not applicable to its simple content type").
+  A list of `xs:boolean` and a union with a boolean member keep their
+  `enumeration`. What to change: an enumeration compares values, so
+  `value="true"` admits the lexical forms `true` and `1`; write them as a
+  pattern, `<xs:pattern value="true|1"/>`, which `xs:boolean` takes and which
+  accepts the same documents.
+- **Two uses of one global attribute declaration are refused.** Two
+  `<xs:attribute ref>` to one declaration that end up in one complex type's
+  attribute uses, or in one attribute group's, are two attribute uses with one
+  name (Structures §3.4.6.1 clause 4, §3.6.6 clause 2); 0.4.0 kept the first
+  and dropped the other, with its `use` and `fixed`. The smallest schema now
+  refused:
+
+  ```xml
+  <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+             xmlns:t="urn:t" targetNamespace="urn:t">
+    <xs:attribute name="g"/>
+    <xs:complexType name="T">
+      <xs:attribute ref="t:g"/>
+      <xs:attribute ref="t:g"/>
+    </xs:complexType>
+  </xs:schema>
+  ```
+
+  It fails with `ct-props-correct`: "Complex type '{urn:t}T': two attribute uses
+  with
+  the same expanded name 'g' (ct-props-correct clause 4 / ag-props-correct
+  clause 2)"; for two uses in an attribute group that no complex type uses,
+  `ag-props-correct`. The
+  same holds for a reference in a type and in an attribute group the type
+  references (`<xs:attribute ref="xml:lang"/>` beside a group that has it
+  too), in two such groups, in a base type and its extension, and under XSD
+  1.1 in a type and the schema's `defaultAttributes` group, also when the two
+  uses are identical. What to change: keep one of the two references, the one
+  whose `use`, `fixed` or `default` the schema means; an extension inherits
+  its base's uses and does not write them again; a type that must not take
+  the `defaultAttributes` group sets `defaultAttributesApply="false"`. One
+  attribute group reached along several paths, and a use of the base restated
+  in a restriction, are not refused.
+- **An extension that declares an attribute its base inherited through a
+  restriction is refused.** A restriction that does not state an attribute of
+  its base inherits it (Structures §3.4.2.4 clause 3.2), so an extension of
+  that restriction that declares the name again has two attribute uses with
+  one name (§3.4.6.1 clause 4); 0.4.0 compared an extension's uses only with
+  those of the bases reached through extensions, and let the extension's use
+  replace the inherited one. The smallest schema now refused:
+
+  ```xml
+  <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+             xmlns:t="urn:t" targetNamespace="urn:t">
+    <xs:attribute name="g"/>
+    <xs:complexType name="A"><xs:attribute ref="t:g"/></xs:complexType>
+    <xs:complexType name="B"><xs:complexContent>
+      <xs:restriction base="t:A"/>
+    </xs:complexContent></xs:complexType>
+    <xs:complexType name="D"><xs:complexContent>
+      <xs:extension base="t:B"><xs:attribute ref="t:g" use="required"/></xs:extension>
+    </xs:complexContent></xs:complexType>
+  </xs:schema>
+  ```
+
+  It fails with `ct-props-correct`: "Complex type '{urn:t}D': two attribute
+  uses with the same expanded name 'g' (ct-props-correct clause 4 /
+  ag-props-correct clause 2)". The same holds with two local declarations of
+  one name, through several restrictions, with the use in an attribute group
+  of the base's base, and with simple content. Under XSD 1.0, an `xs:ID`
+  attribute inherited that way counts toward the one `xs:ID` attribute a type
+  may have ("Complex type '{urn:t}D': attributes 'j' and 'i' both have
+  xs:ID-derived types"). What to change: state the attribute in the
+  restriction, with the `use`, `fixed` or `default` meant (a restriction may
+  make an optional attribute required), and let the extension inherit it.
+- **XSD 1.1 (`xsd11`): a `##definedSibling` wildcard refuses every name of
+  its content model.** Structures 1.1 §3.10.4.1 clause 3 excludes the names
+  of the element declarations "·contained· in the content model of T", the
+  whole model of the wildcard's type; 0.4.0 excluded those of the wildcard's
+  own group and the groups it references. The smallest case now refused:
+
+  ```xml
+  <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    <xs:element name="a" type="xs:string"/>
+    <xs:element name="r"><xs:complexType><xs:sequence>
+      <xs:sequence><xs:element ref="a"/></xs:sequence>
+      <xs:any notQName="##definedSibling" processContents="lax" minOccurs="0"/>
+    </xs:sequence></xs:complexType></xs:element>
+  </xs:schema>
+  ```
+
+  `<r><a/><a/></r>` is invalid with `cvc-complex-type.2.4`: "Element 'a' is
+  not allowed at this position in the content model" (0.4.0 let the wildcard
+  take the second `a`). The same holds for a name declared beside the
+  wildcard's group, in another branch of a choice, in the group that
+  references it, in the original of a redefined group, and between an
+  extension and its base type, in both directions. The schema compiles as
+  before. What to change: if the wildcard is meant to take such a name, name
+  the excluded elements with `notQName="…"` in place of `##definedSibling`.
+- **Newly accepted, and two narrower refusals:**
+  - an `xsi:` attribute other than the four built-in ones, taken by a
+    `lax` or `skip` attribute wildcard, is one node to an identity-constraint field (`@*`,
+    `@xsi:bogus`); it was refused as "more than one node";
+  - XSD 1.1 (`xsd11`): an abstract member of a substitution group whose head
+    the content model declares, taken by the type's open content, is governed
+    by its own type (it was refused with `cvc-elt.2`);
+  - XSD 1.1 (`xsd11`): `notQName="##definedSibling"` takes the name of a
+    substitution group member that a `block` keeps out of the head's group;
+  - `xs:redefine` of an attribute group compares `fixed` values as values:
+    `fixed="01"` for an `xs:int` `1`, or a QName written with another prefix
+    bound to the same namespace, compiles; the same QName text under a prefix
+    bound to another namespace is now refused (`src-redefine.7.2.2`);
+  - XSD 1.0: a `<simpleContent>` restriction compares dates in the XSD 1.0
+    year count, so an enumeration or a restated fixed bound written across 1
+    BCE / 1 CE (`-0001-12-31T23:00:00-01:00` for `0001-01-01T00:00:00Z`)
+    compiles, and a value equal to an enumeration value or an inclusive bound
+    there is valid; a value equal to an exclusive bound is now invalid.
+
+One call of the document push API (`xsd11`) is refused too:
+
+- **`BufferDocumentBuilder::attribute` refuses an attribute after content.**
+  An element's attributes come before its content in a buffer document, and
+  its navigation relies on it; 0.4.0 accepted an attribute added after a child
+  element, text, a comment or a processing instruction, and the document then
+  answered wrong or panicked when navigated. The smallest call now refused:
+
+  ```rust
+  # #[cfg(feature = "xsd11")] {
+  use bumpalo::Bump;
+  use xsd_schema::document::{BufferDocumentBuilder, BufferDocumentError, BufferDocumentOptions};
+  use xsd_schema::namespace::NameTable;
+
+  let arena = Bump::new();
+  let names = NameTable::new();
+  let mut builder =
+      BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())?;
+  builder.start_element("r", "", "", &[])?;
+  builder.end_of_attributes();
+  builder.text("t");
+  // accepted by 0.4.0
+  let refused = builder.attribute("k", "", "", "v").unwrap_err();
+  assert!(matches!(refused, BufferDocumentError::AttributeAfterContent { .. }));
+  assert_eq!(
+      refused.to_string(),
+      r#"attribute "k" cannot be added after the element already has content"#,
+  );
+  # }
+  # Ok::<(), Box<dyn std::error::Error>>(())
+  ```
+
+  It fails with `BufferDocumentError::AttributeAfterContent`: "attribute "k"
+  cannot be added after the element already has content". The same holds at
+  document level after the root element. The builder is left as it was. A
+  document read from text, a typed document and `copy_attribute` (which
+  already refused it) are not affected. What to change: add an element's
+  attributes before its content.
+
+So is validation with a schema set whose processing failed:
+
+- **A set kept after a processing error validates no document.** When
+  `load_and_process_schema` or `process_loaded_schemas` answers `Err` once
+  the set's components are being processed, they are left half processed;
+  0.4.0 validated over them, and aborted the process with a stack overflow
+  when a type was left derived from itself (`ct-props-correct.3`). The
+  smallest use now refused:
+
+  ```rust
+  use xsd_schema::pipeline::load_and_process_schema;
+  use xsd_schema::validation::{
+      drive_quick_xml_bytes, CollectingValidationSink, DriveError, SchemaValidator,
+      ValidationFlags,
+  };
+  use xsd_schema::SchemaSet;
+
+  let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    <xs:element name="b"><xs:complexType>
+      <xs:attribute name="a" type="xs:int" default="x"/>
+    </xs:complexType></xs:element>
+  </xs:schema>"#;
+  let mut set = SchemaSet::new();
+  assert!(load_and_process_schema(xsd.as_bytes(), "b.xsd", &mut set, None).is_err());
+  let validator = SchemaValidator::new(&set, ValidationFlags::default());
+  let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+  let mut runtime = validator.start_run(CollectingValidationSink {
+      errors: &mut errors,
+      warnings: &mut warnings,
+  });
+  // validated by 0.4.0
+  let refused = drive_quick_xml_bytes(b"<b/>", &mut runtime, &set).unwrap_err();
+  assert!(matches!(
+      &refused,
+      DriveError::Validation(e) if e.constraint == "validation-preparation-failed"
+  ));
+  assert_eq!(
+      refused.to_string(),
+      "end_validation failed: [validation-preparation-failed] The processing of the \
+       schema set returned an error: it is not a compiled set; assessment aborted",
+  );
+  ```
+
+  Every run over such a set stops at its first element with the operational
+  failure `validation-preparation-failed`: "The processing of the schema set
+  returned an error: it is not a compiled set; assessment aborted", which
+  `end_validation` returns and the drivers return as `DriveError::Validation`.
+  An error in reading or parsing a schema document, or in resolving its
+  directives, comes before processing and does not refuse the set; a set that
+  compiled is not affected. `SchemaSet::processing_failed` tells such a set
+  without a run: it answers `true` from the error on, whatever is loaded into
+  the set later. What to change: correct the schema and compile it into a new
+  set.

@@ -26,7 +26,7 @@ XPath functions stay DOM-agnostic.
 ```rust,ignore
 // Not compiled: an outline of `document::DocumentKind` (src/document/mod.rs).
 pub enum DocumentKind {
-    Full,        // Whole document; element index, IDs, source spans active
+    Full,        // Whole document (the default): one tree under the document node
     Fragment,    // Synthetic root wrapping a single asserted element subtree
 }
 ```
@@ -41,8 +41,21 @@ a single document element: the builder accepts several top-level elements
 under the root, which is what a constructed node sequence or a temporary
 tree needs. `Fragment` is what `ValidationRuntime` builds on the fly during streaming validation so that
 XSD 1.1 assertions can run XPath against the asserted element's subtree
-without preloading the instance into a DOM. Side tables (element index,
-source spans, ID map) are skipped in `Fragment` mode.
+without preloading the instance into a DOM.
+
+The kind decides what one tree is. A `Full` document is one tree: every
+top-level node sits under the document node. In a `Fragment` buffer the
+document node only holds the nodes the navigator hands out without a parent,
+and each of its children is the root of a tree of its own. The side tables
+below are kept in both modes, and `fn:id` and `fn:idref` look only in the tree
+of the node they start from, so one tree of a fragment never reaches into
+another. A repeated `xml:id` that the text reader or `build_typed_document`
+meets is `BufferDocumentError::DuplicateId` in a `Full` document only; a
+fragment keeps both elements, and the first in document order answers
+(`register_xml_id` refuses a second element of the same tree in both modes).
+Source spans follow `BufferDocumentOptions::track_source_locations`, not the
+kind: `BufferDocumentOptions::full()` turns it on, `fragment()` and the
+default leave it off, and a fragment built with it on records spans as well.
 
 ---
 
@@ -97,6 +110,18 @@ A node reference is a plain `u32` index into a flat array of fixed-size pages:
 - First child of `parent` is always `parent + 1` (when `HAS_CHILDREN`).
 - Subtree end is found by walking `next_sibling`/`parent` chains until a
   sibling exists or the document ends.
+- A node has no link to its previous sibling; the layout gives it. The array
+  is in document order: the builder allocates every node as it is reached, an
+  element's attributes directly after the element and before its content. So
+  the node just before a node is its previous sibling, one of that sibling's
+  attributes, or the last node inside that sibling, and its `parent` links
+  lead up to the sibling. `BufferDocNavigator::move_to_prev_sibling` takes
+  the node reached that way when its `next_sibling` is the current node, in
+  as many steps as the sibling's last descendant is deep. Where the layout
+  does not answer, it walks the sibling chain from the parent's first content
+  child, which costs the node's position among its siblings and is what every
+  call cost before 0.4.1. The `preceding-sibling::` axis is this move
+  repeated.
 
 Capacity (~4 billion nodes, ~64 GB) is well past any practical document.
 
@@ -183,13 +208,17 @@ Kept off the main node array because their access patterns differ:
 | --- | --- | --- |
 | `NamespacePageFactory` | always | In-scope namespace chains (namespace axis has different semantics) |
 | `NamespaceScopes` | always | Which chain is in scope at each node, and how to walk it (below) |
-| `ElementIndex` | `Full` only | Fast `//name` lookup |
-| `NodeSourceSpans` | `Full` + tracking enabled | Line/column for error reporting |
-| id index (`id_elements`) | `Full` only | `xs:ID` → element node, for `fn:id` and `find_element_by_id`: an element whose typed value is a single `xs:ID` (simple type or simple content), the owner of an ID-typed attribute, or a node a host registered (`register_xml_id`) |
-| idrefs index | `Full` only | each IDREF token → the element and attribute nodes with the is-idrefs property, for `fn:idref` and `find_nodes_by_idref` |
+| `NodeSourceSpans` | tracking enabled (`track_source_locations`) | Line/column for error reporting |
+| id index (`id_elements`) | always | `xs:ID` → element node, for `fn:id` and `find_element_by_id`: an element whose typed value is a single `xs:ID` (simple type or simple content), the owner of an ID-typed attribute, or a node a host registered (`register_xml_id`) |
+| idrefs index | always | each IDREF token → the element and attribute nodes with the is-idrefs property, for `fn:idref` and `find_nodes_by_idref` |
 
 The shared `NameTable` (from `src/namespace/`) and a per-document
 `QNameTable` / `StringStore` carry the actual string data.
+
+`document::ElementIndex`, an index of elements by a hash of their local name,
+is not one of them: up to 0.4.0 the builder filed every element of a `Full`
+document in one that nothing read. The type stays public; no document holds
+one, and the navigator and XPath find elements by walking the tree.
 
 **Namespace scope.** An element that declares namespaces owns a chain: its own
 declarations, last first, followed by the chain in scope at its parent, so one
@@ -255,9 +284,42 @@ let limited = BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOpt
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+The push API keeps the layout in document order (*Addressing*): an
+element's attributes come before its content. `BufferDocumentBuilder::attribute`
+is accepted until the element's first content node, also after
+`end_of_attributes`, and from 0.4.1 it is refused once the element has a
+child element, text, a comment or a processing instruction
+(`BufferDocumentError::AttributeAfterContent`); before 0.4.1 such a call
+built a document that navigation misread.
+
 Schema binding assignment is performed by an external driver
 (`SchemaValidator` / `ValidationRuntime`), not by the builder itself —
 the document module stays free of validation logic.
+
+### Names as ids
+
+A document keeps every element and attribute name as ids of the name table
+it was built over: `BufferDocument::names`, the schema set's table for a
+document built with one, the `names` given to the builder otherwise.
+`DomNavigator::name_ids` takes a table and gives a node's name as ids of it
+(a `namespace::QNameIds`) when the navigator keeps its names in that very
+table, compared by address, and `None` otherwise: a caller gets no ids of a
+table it does not hold. `BufferDocNavigator` answers for elements, attributes
+and namespace nodes, whose name is their prefix, when it is asked with its
+document's table; asked with another table it answers `None` before it reads
+anything of the node. A host that compiles its expressions over the same
+table has the name tests of their path steps compare the ids instead of the
+strings; over another table they compare the strings, with the same result.
+
+The builder takes names as ids too. `BufferDocumentBuilder::names` is the
+table it interns into (the schema set's when it was given one, not the
+`names` given to `new`); `start_element_interned` and `attribute_interned`
+take a `QNameIds` of that table, and the declarations as pairs of its ids,
+where `start_element` and `attribute` take strings: for a host that copies
+from a navigator over a document of the same table, or interns the names it
+builds with once. The document is the one the text entries build. Ids of
+another table, or ids it does not hold, are refused with
+`BufferDocumentError::ForeignNameIds`, the builder left as it was.
 
 ---
 
@@ -473,7 +535,7 @@ path described in [`OVERVIEW.md`](OVERVIEW.md) under *XSD 1.1 Assertion Bufferin
 | QName / string interning | `src/document/qname.rs`, `strings.rs` |
 | `NodeSchemaBinding`, remap | `src/document/type_remap.rs` |
 | Namespaces | `src/document/namespace.rs` |
-| Element index / source spans | `src/document/element_index.rs`, `source_spans.rs` |
+| Source spans; `ElementIndex` (held by no document) | `src/document/source_spans.rs`, `element_index.rs` |
 | Document, navigator, builder | `src/document/buffer.rs`, `navigator.rs`, `builder.rs` |
 | Typed build (validation + build in one pass) | `src/document/typed_builder.rs` |
 | XML output | `src/document/serialize.rs` |
