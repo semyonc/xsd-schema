@@ -70,6 +70,30 @@ impl NodeTest {
             NodeTest::Type(seq) => matches_sequence_type(seq, nav, ctx),
         }
     }
+
+    /// Whether [`matches`](Self::matches) reads nothing of its static context
+    /// but the name table: a name test, and a kind test without a type or a
+    /// schema declaration (`node()`, `text()`, `comment()`,
+    /// `processing-instruction()`, `document-node()`, `element(N)`,
+    /// `attribute(N)`). `element(N, T)`, `attribute(N, T)`,
+    /// `schema-element(N)`, `schema-attribute(N)` and `document-node(…)` with a
+    /// test inside read the schema set.
+    pub(crate) fn reads_only_names(&self) -> bool {
+        match self {
+            NodeTest::Name(_) => true,
+            NodeTest::Type(sequence) => match &sequence.item_type {
+                ItemType::AnyNode
+                | ItemType::Text
+                | ItemType::Comment
+                | ItemType::ProcessingInstruction(_)
+                | ItemType::Document(None) => true,
+                ItemType::Element { type_test, .. } | ItemType::Attribute { type_test, .. } => {
+                    type_test.is_none()
+                }
+                _ => false,
+            },
+        }
+    }
 }
 
 pub fn matches_name_test<N: DomNavigator>(

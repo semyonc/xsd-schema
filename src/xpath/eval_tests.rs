@@ -6271,7 +6271,7 @@ mod release_review_tests {
 
     /// Check `(expression, expected)` pairs over `instance`, validated against
     /// `schema`, with the schema set in the static context.
-    fn check_typed(schema: &str, instance: &str, cases: &[(&str, &str)]) {
+    pub(super) fn check_typed(schema: &str, instance: &str, cases: &[(&str, &str)]) {
         use crate::document::typed_builder::build_typed_document;
         use crate::document::BufferDocumentOptions;
         let mut schema_set = crate::schema::SchemaSet::xsd11();
@@ -7738,5 +7738,188 @@ mod a_path_of_one_primary_expression {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
+/// A path step gives its axis iterator the static context only to test each
+/// node. A name test, and a kind test without a type or a schema declaration,
+/// selects the same nodes whatever else the context holds; a test that names
+/// a type or a schema declaration reads the schema set.
+mod the_node_test_of_a_step {
+    use super::*;
+    use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::xpath::api::XPathExpr;
+
+    const DOC: &str = concat!(
+        r#"<d:r xmlns:d="urn:d" xmlns:p="urn:p" xmlns="urn:d" a="1" p:a="2">"#,
+        r#"<n/><p:n/><n xmlns=""/><m/><!--c--><?t x?>text</d:r>"#
+    );
+
+    /// A node as its kind and expanded name.
+    fn node_text(node: &BufferDocNavigator<'_>) -> String {
+        let name = |node: &BufferDocNavigator<'_>| match node.namespace_uri() {
+            "" => node.local_name().to_string(),
+            uri => format!("{{{uri}}}{}", node.local_name()),
+        };
+        match node.node_type() {
+            DomNodeType::Root => "/".to_string(),
+            DomNodeType::Element => name(node),
+            DomNodeType::Attribute => format!("@{}", name(node)),
+            DomNodeType::Namespace => format!("ns:{}={}", node.local_name(), node.value()),
+            DomNodeType::Comment => "comment".to_string(),
+            DomNodeType::ProcessingInstruction => format!("pi:{}", node.local_name()),
+            kind if kind.is_text_like() => format!("text:{}", node.value()),
+            kind => format!("{kind:?}"),
+        }
+    }
+
+    /// Each case over [`DOC`], from its document node, with `d` and `p` in
+    /// scope and `urn:d` the default element namespace.
+    fn check(cases: &[(&str, &str)]) {
+        let names = NameTable::new();
+        let arena = bumpalo::Bump::new();
+        let doc =
+            BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+                .unwrap()
+                .build_bytes(DOC.as_bytes())
+                .unwrap();
+        let mut namespaces = NamespaceContextSnapshot::default();
+        for (prefix, uri) in [("d", "urn:d"), ("p", "urn:p")] {
+            namespaces
+                .bindings
+                .push((names.add(prefix), names.add(uri)));
+        }
+        let ctx = XPathContext::new(&names)
+            .with_namespaces(namespaces)
+            .with_default_element_ns(names.add("urn:d"));
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = match XPathExpr::compile(expr, &ctx).and_then(|compiled| {
+                compiled
+                    .evaluator(&ctx)
+                    .run_with_node(doc.create_navigator())
+            }) {
+                Ok(value) => value
+                    .into_vec()
+                    .iter()
+                    .map(|item| match item {
+                        XmlItem::Node(node) => node_text(node),
+                        XmlItem::Atomic(atomic) => atomic.to_string_value(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+            };
+            if got != *expected {
+                wrong.push(format!("{expr}: {got:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn name_tests_on_the_child_attribute_and_namespace_axes() {
+        check(&[
+            // The child axis: an unprefixed name is in the default element
+            // namespace.
+            ("/d:r/n", "{urn:d}n"),
+            ("/d:r/d:n", "{urn:d}n"),
+            ("/d:r/p:n", "{urn:p}n"),
+            ("/d:r/*", "{urn:d}n {urn:p}n n {urn:d}m"),
+            ("/d:r/p:*", "{urn:p}n"),
+            ("/d:r/d:*", "{urn:d}n {urn:d}m"),
+            ("/d:r/*:n", "{urn:d}n {urn:p}n n"),
+            ("/d:r/*:x", ""),
+            ("/d:r/child::n", "{urn:d}n"),
+            // The attribute axis: an unprefixed name is in no namespace.
+            ("/d:r/@a", "@a"),
+            ("/d:r/@p:a", "@{urn:p}a"),
+            ("/d:r/@*", "@a @{urn:p}a"),
+            ("/d:r/@p:*", "@{urn:p}a"),
+            ("/d:r/@d:*", ""),
+            ("/d:r/@*:a", "@a @{urn:p}a"),
+            ("/d:r/attribute::a", "@a"),
+            // The namespace axis: a namespace node's name is its prefix.
+            ("/d:r/namespace::p", "ns:p=urn:p"),
+            ("count(/d:r/namespace::*)", "4"),
+            ("/d:r/namespace::p:*", ""),
+            ("/d:r/namespace::*:p", "ns:p=urn:p"),
+            ("/d:r/namespace::d:p", ""),
+            // Other axes.
+            ("/d:r/n/self::n", "{urn:d}n"),
+            ("/d:r/p:n/parent::d:r", "{urn:d}r"),
+            ("/d:r/p:n/following-sibling::*:n", "n"),
+            ("/d:r/m/preceding-sibling::p:*", "{urn:p}n"),
+            ("//p:n/ancestor::*", "{urn:d}r"),
+            ("/descendant::n", "{urn:d}n"),
+        ]);
+    }
+
+    #[test]
+    fn kind_tests_without_a_type() {
+        check(&[
+            (
+                "/d:r/node()",
+                "{urn:d}n {urn:p}n n {urn:d}m comment pi:t text:text",
+            ),
+            ("/d:r/text()", "text:text"),
+            ("/d:r/comment()", "comment"),
+            ("/d:r/processing-instruction()", "pi:t"),
+            ("/d:r/processing-instruction('t')", "pi:t"),
+            ("/d:r/processing-instruction(u)", ""),
+            ("/d:r/element()", "{urn:d}n {urn:p}n n {urn:d}m"),
+            ("/d:r/element(n)", "{urn:d}n"),
+            ("/d:r/element(p:n)", "{urn:p}n"),
+            ("/d:r/element(*)", "{urn:d}n {urn:p}n n {urn:d}m"),
+            ("/d:r/attribute()", "@a @{urn:p}a"),
+            ("/d:r/attribute(a)", "@a"),
+            ("/d:r/attribute(p:*)", "error XPST0003"),
+            ("/d:r/attribute::attribute(p:a)", "@{urn:p}a"),
+            ("/d:r/n/..", "{urn:d}r"),
+            ("/d:r/../self::document-node()", "/"),
+            ("/d:r/self::document-node()", ""),
+            ("/d:r/n/ancestor-or-self::node()", "/ {urn:d}r {urn:d}n"),
+        ]);
+    }
+
+    /// `element(N, T)`, `attribute(N, T)`, `schema-element(N)` and
+    /// `schema-attribute(N)` read the schema set of the static context: a
+    /// substitution group member is a `schema-element` of its head, and an
+    /// element of a type derived from `T` an `element(*, T)`.
+    #[test]
+    fn type_and_schema_tests_read_the_schema_set() {
+        const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="head" type="xs:decimal"/>
+          <xs:element name="member" type="xs:integer" substitutionGroup="head"/>
+          <xs:attribute name="ga" type="xs:integer"/>
+          <xs:element name="doc">
+            <xs:complexType>
+              <xs:sequence>
+                <xs:element ref="head" maxOccurs="unbounded"/>
+                <xs:element name="s" type="xs:string"/>
+              </xs:sequence>
+              <xs:attribute ref="ga"/>
+            </xs:complexType>
+          </xs:element>
+        </xs:schema>"#;
+        const INSTANCE: &str = r#"<doc ga="3"><head>1.5</head><member>2</member><s>x</s></doc>"#;
+        super::release_review_tests::check_typed(
+            SCHEMA,
+            INSTANCE,
+            &[
+                ("/doc/schema-element(head)", "head|member"),
+                ("/doc/schema-element(member)", "member"),
+                ("/doc/element(*, xs:decimal)", "head|member"),
+                ("/doc/element(*, xs:integer)", "member"),
+                ("/doc/element(member, xs:integer)", "member"),
+                ("/doc/element(s, xs:integer)", "()"),
+                ("/doc/attribute::schema-attribute(ga)", "ga"),
+                ("/doc/attribute::attribute(ga, xs:integer)", "ga"),
+                ("/doc/attribute::attribute(*, xs:string)", "()"),
+                ("/doc/*", "head|member|s"),
+                ("/doc/element(s)", "s"),
+            ],
+        );
     }
 }

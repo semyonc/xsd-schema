@@ -1567,8 +1567,15 @@ fn eval_axis_step<N: DomNavigator>(
     // Create the base iterator from input nodes
     let base_iter = VecNodeIterator::new(nodes.into_iter().map(XmlItem::Node).collect());
 
-    // Apply axis iterator
-    let xpath_ctx = ctx.static_context.clone();
+    // Apply axis iterator. It reads the static context only to test a node:
+    // a test that reads nothing of it but the name table gets a context of the
+    // name table alone, which allocates nothing, and one that reads the schema
+    // set a copy of the whole.
+    let xpath_ctx = if node_test.as_ref().is_none_or(NodeTest::reads_only_names) {
+        XPathContext::new(ctx.static_context.names)
+    } else {
+        ctx.static_context.clone()
+    };
     let want_runs = !step.predicates.is_empty();
     // The runtime node test carries the whole kind test — for `element(N, T)`
     // and `attribute(N, T)` the TypeName and the nilled clause too (XPath 2.0
