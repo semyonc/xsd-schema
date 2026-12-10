@@ -26,7 +26,7 @@ XPath functions stay DOM-agnostic.
 ```rust,ignore
 // Not compiled: an outline of `document::DocumentKind` (src/document/mod.rs).
 pub enum DocumentKind {
-    Full,        // Whole document; IDs, source spans active
+    Full,        // Whole document (the default): one tree under the document node
     Fragment,    // Synthetic root wrapping a single asserted element subtree
 }
 ```
@@ -41,8 +41,21 @@ a single document element: the builder accepts several top-level elements
 under the root, which is what a constructed node sequence or a temporary
 tree needs. `Fragment` is what `ValidationRuntime` builds on the fly during streaming validation so that
 XSD 1.1 assertions can run XPath against the asserted element's subtree
-without preloading the instance into a DOM. Side tables (source spans, ID
-map) are skipped in `Fragment` mode.
+without preloading the instance into a DOM.
+
+The kind decides what one tree is. A `Full` document is one tree: every
+top-level node sits under the document node. In a `Fragment` buffer the
+document node only holds the nodes the navigator hands out without a parent,
+and each of its children is the root of a tree of its own. The side tables
+below are kept in both modes, and `fn:id` and `fn:idref` look only in the tree
+of the node they start from, so one tree of a fragment never reaches into
+another. A repeated `xml:id` that the text reader or `build_typed_document`
+meets is `BufferDocumentError::DuplicateId` in a `Full` document only; a
+fragment keeps both elements, and the first in document order answers
+(`register_xml_id` refuses a second element of the same tree in both modes).
+Source spans follow `BufferDocumentOptions::track_source_locations`, not the
+kind: `BufferDocumentOptions::full()` turns it on, `fragment()` and the
+default leave it off, and a fragment built with it on records spans as well.
 
 ---
 
@@ -195,9 +208,9 @@ Kept off the main node array because their access patterns differ:
 | --- | --- | --- |
 | `NamespacePageFactory` | always | In-scope namespace chains (namespace axis has different semantics) |
 | `NamespaceScopes` | always | Which chain is in scope at each node, and how to walk it (below) |
-| `NodeSourceSpans` | `Full` + tracking enabled | Line/column for error reporting |
-| id index (`id_elements`) | `Full` only | `xs:ID` → element node, for `fn:id` and `find_element_by_id`: an element whose typed value is a single `xs:ID` (simple type or simple content), the owner of an ID-typed attribute, or a node a host registered (`register_xml_id`) |
-| idrefs index | `Full` only | each IDREF token → the element and attribute nodes with the is-idrefs property, for `fn:idref` and `find_nodes_by_idref` |
+| `NodeSourceSpans` | tracking enabled (`track_source_locations`) | Line/column for error reporting |
+| id index (`id_elements`) | always | `xs:ID` → element node, for `fn:id` and `find_element_by_id`: an element whose typed value is a single `xs:ID` (simple type or simple content), the owner of an ID-typed attribute, or a node a host registered (`register_xml_id`) |
+| idrefs index | always | each IDREF token → the element and attribute nodes with the is-idrefs property, for `fn:idref` and `find_nodes_by_idref` |
 
 The shared `NameTable` (from `src/namespace/`) and a per-document
 `QNameTable` / `StringStore` carry the actual string data.
