@@ -122,6 +122,246 @@ pub struct BufferDocumentBuilder<'a> {
     parse_limits: crate::xml::ParseLimits,
 }
 
+/// The rest of an element start once its name is interned, from the lookup
+/// of its qualified name on: [`BufferDocumentBuilder::start_element`] and
+/// [`BufferDocumentBuilder::start_element_interned`] both expand it.
+///
+/// A macro, not a function: going on in a function, even one inlined, made
+/// the parse from text dearer (about 0.5 % of its instructions), the code
+/// around it compiling otherwise. Its parameters are the caller's own
+/// variables, as identifiers, so that the text entry expands to the code it
+/// had when the code was its own; with expressions bound to variables of the
+/// macro, the text entry compiled to other code (40 bytes more).
+macro_rules! element_tail {
+    (
+        $self:ident,
+        $local_name:ident,
+        $prefix:ident,
+        $local_id:ident,
+        $uri_id:ident,
+        $prefix_id:ident,
+        $prev_namespace:ident,
+        $first_declaration:ident,
+        $own_prefixes:ident $(,)?
+    ) => {{
+        // Dedup the qname BEFORE materializing its qualified-name string. The
+        // qualified name is fully determined by prefix+local_name, so a table hit
+        // reuses the first occurrence's stored string. Storing unconditionally
+        // (as before) left one orphaned `StringStore` entry per element
+        // occurrence — the atom dedups, but the string does not.
+        let probe = QNameAtom {
+            local_name: $local_id,
+            namespace_uri: $uri_id,
+            prefix: $prefix_id,
+            local_name_hash: 0,
+            qualified_name_idx: 0,
+        };
+        let qname_idx = match $self.doc.qname_table.lookup(&probe) {
+            Some(idx) => idx,
+            None => {
+                let qualified_name_idx = if $prefix.is_empty() {
+                    $self.doc.strings.store($local_name)
+                } else {
+                    $self.doc.strings.store(&format!(
+                        "{prefix}:{local_name}",
+                        prefix = $prefix,
+                        local_name = $local_name
+                    ))
+                };
+                $self.doc.qname_table.atomize(QNameAtom {
+                    qualified_name_idx,
+                    ..probe
+                })
+            }
+        };
+
+        // Allocate element node
+        let elem_ref = $self.doc.nodes.alloc()?;
+        let mut elem_node = Node::default();
+        elem_node.set_node_type(NodeType::Element);
+        elem_node.parent = $self.parent;
+        elem_node.next_sibling = NULL;
+        elem_node.value = qname_idx;
+        $self.doc.nodes.set(elem_ref, elem_node);
+
+        // Link from last sibling
+        if $self.last_sibling != NULL {
+            $self.doc.nodes.update($self.last_sibling, |n| {
+                n.next_sibling = elem_ref;
+            });
+        }
+
+        // Set HAS_CHILDREN on parent
+        $self
+            .doc
+            .nodes
+            .update($self.parent, |n| n.set_flag(Node::HAS_CHILDREN));
+
+        // Namespace scope changed?
+        if $self.current_namespace != $prev_namespace {
+            $self.namespace_stack.push((elem_ref, $prev_namespace));
+            $self.doc.nodes.update(elem_ref, |n| {
+                n.set_flag(Node::HAS_NMSP_DECLS);
+            });
+            $self
+                .doc
+                .element_namespaces
+                .insert(elem_ref, $self.current_namespace);
+            $self.doc.ns_scopes.declared(
+                &$self.doc.namespace_pages,
+                elem_ref,
+                $prev_namespace,
+                $self.current_namespace,
+                Some(($first_declaration, $own_prefixes)),
+            );
+        }
+
+        // Push element state, descend
+        $self.element_stack.push(ElementBuildState {
+            node_ref: elem_ref,
+            has_attrs: false,
+        });
+        $self.content_states.push(ContentState::default());
+        $self.content_started = false;
+        $self.parent = elem_ref;
+        $self.last_sibling = NULL;
+        $self.last_attr = NULL;
+
+        Ok(elem_ref)
+    }};
+}
+
+/// The rest of an attribute once its name is interned, from its `xml:id` test
+/// on: [`BufferDocumentBuilder::attribute`] and
+/// [`BufferDocumentBuilder::attribute_interned`] both expand it, for the
+/// reasons `element_tail` gives.
+macro_rules! attribute_tail {
+    (
+        $self:ident,
+        $local_name:ident,
+        $prefix:ident,
+        $local_id:ident,
+        $uri_id:ident,
+        $prefix_id:ident,
+        $value:ident $(,)?
+    ) => {{
+        // The namespace is tested first: almost every attribute is in no
+        // namespace, so this fails on the first comparison.
+        let is_xml_id = $uri_id == $self.xml_id_name.1 && $local_id == $self.xml_id_name.0;
+
+        // Same dedup-before-store as element starts: avoid an orphaned
+        // `StringStore` entry per attribute occurrence (only the first sighting
+        // of a unique qname materializes its qualified-name string).
+        let probe = QNameAtom {
+            local_name: $local_id,
+            namespace_uri: $uri_id,
+            prefix: $prefix_id,
+            local_name_hash: 0,
+            qualified_name_idx: 0,
+        };
+        let qname_idx = match $self.doc.qname_table.lookup(&probe) {
+            Some(idx) => idx,
+            None => {
+                let qualified_name_idx = if $prefix.is_empty() {
+                    $self.doc.strings.store($local_name)
+                } else {
+                    $self.doc.strings.store(&format!(
+                        "{prefix}:{local_name}",
+                        prefix = $prefix,
+                        local_name = $local_name
+                    ))
+                };
+                $self.doc.qname_table.atomize(QNameAtom {
+                    qualified_name_idx,
+                    ..probe
+                })
+            }
+        };
+
+        // Attribute node
+        let attr_ref = $self.doc.nodes.alloc()?;
+        let mut attr_node = Node::default();
+        attr_node.set_node_type(NodeType::Attribute);
+        attr_node.parent = $self.parent;
+        attr_node.next_sibling = NULL;
+        attr_node.$value = qname_idx;
+        $self.doc.nodes.set(attr_ref, attr_node);
+
+        // ChildValue node
+        let val_idx = $self.doc.strings.store($value);
+        let cv_ref = $self.doc.nodes.alloc()?;
+        let mut cv_node = Node::default();
+        cv_node.set_node_type(NodeType::ChildValue);
+        cv_node.parent = attr_ref; // parent is the Attribute node
+        cv_node.next_sibling = NULL;
+        cv_node.$value = val_idx;
+        $self.doc.nodes.set(cv_ref, cv_node);
+
+        // Chain attributes
+        if $self.last_attr != NULL {
+            $self.doc.nodes.update($self.last_attr, |n| {
+                n.next_sibling = attr_ref;
+            });
+        }
+        $self.last_attr = attr_ref;
+
+        // Set HAS_ATTRIBUTE on parent
+        $self
+            .doc
+            .nodes
+            .update($self.parent, |n| n.set_flag(Node::HAS_ATTRIBUTE));
+
+        // Mark element as having attrs
+        if let Some(state) = $self.element_stack.last_mut() {
+            state.has_attrs = true;
+        }
+
+        if is_xml_id {
+            if let (Some(owner), Some(key)) = ($self.id_owner(attr_ref), id_index_key($value)) {
+                let claim = IdClaim {
+                    tree: $self.tree_of(owner),
+                    elem: owner,
+                    attr: attr_ref,
+                };
+                if file_id_claim(&mut $self.doc.id_elements, &key, claim) {
+                    $self.dropped_duplicate_id = Some(key.into());
+                }
+            }
+        }
+
+        Ok(attr_ref)
+    }};
+}
+
+/// A namespace node for a declaration whose prefix and URI are interned,
+/// chained to the builder's `current_namespace`; gives the prefix's id. The
+/// declaration helpers of the text entry and of the id entry both expand it,
+/// for the reasons `element_tail` gives.
+macro_rules! namespace_node {
+    (
+        $self:ident,
+        $prefix_id:ident,
+        $uri_id:ident $(,)?
+    ) => {{
+        let ns_ref = $self
+            .doc
+            .namespace_pages
+            .alloc()
+            .ok_or(BufferDocumentError::Overflow)?;
+        $self.doc.namespace_pages.set(
+            ns_ref,
+            NamespaceNode::new($prefix_id, $uri_id, $self.current_namespace),
+        );
+        $self
+            .doc
+            .ns_scopes
+            .allocated(ns_ref, $self.current_namespace);
+        $self.current_namespace = ns_ref;
+
+        Ok($prefix_id)
+    }};
+}
+
 impl<'a> BufferDocumentBuilder<'a> {
     // ── Constructor ───────────────────────────────────────────────────
 
@@ -258,84 +498,17 @@ impl<'a> BufferDocumentBuilder<'a> {
         let uri_id = self.doc.names.add(ns_uri);
         let prefix_id = self.doc.names.add(prefix);
 
-        // Dedup the qname BEFORE materializing its qualified-name string. The
-        // qualified name is fully determined by prefix+local_name, so a table hit
-        // reuses the first occurrence's stored string. Storing unconditionally
-        // (as before) left one orphaned `StringStore` entry per element
-        // occurrence — the atom dedups, but the string does not.
-        let probe = QNameAtom {
-            local_name: local_id,
-            namespace_uri: uri_id,
-            prefix: prefix_id,
-            local_name_hash: 0,
-            qualified_name_idx: 0,
-        };
-        let qname_idx = match self.doc.qname_table.lookup(&probe) {
-            Some(idx) => idx,
-            None => {
-                let qualified_name_idx = if prefix.is_empty() {
-                    self.doc.strings.store(local_name)
-                } else {
-                    self.doc.strings.store(&format!("{prefix}:{local_name}"))
-                };
-                self.doc.qname_table.atomize(QNameAtom {
-                    qualified_name_idx,
-                    ..probe
-                })
-            }
-        };
-
-        // Allocate element node
-        let elem_ref = self.doc.nodes.alloc()?;
-        let mut elem_node = Node::default();
-        elem_node.set_node_type(NodeType::Element);
-        elem_node.parent = self.parent;
-        elem_node.next_sibling = NULL;
-        elem_node.value = qname_idx;
-        self.doc.nodes.set(elem_ref, elem_node);
-
-        // Link from last sibling
-        if self.last_sibling != NULL {
-            self.doc.nodes.update(self.last_sibling, |n| {
-                n.next_sibling = elem_ref;
-            });
-        }
-
-        // Set HAS_CHILDREN on parent
-        self.doc
-            .nodes
-            .update(self.parent, |n| n.set_flag(Node::HAS_CHILDREN));
-
-        // Namespace scope changed?
-        if self.current_namespace != prev_namespace {
-            self.namespace_stack.push((elem_ref, prev_namespace));
-            self.doc.nodes.update(elem_ref, |n| {
-                n.set_flag(Node::HAS_NMSP_DECLS);
-            });
-            self.doc
-                .element_namespaces
-                .insert(elem_ref, self.current_namespace);
-            self.doc.ns_scopes.declared(
-                &self.doc.namespace_pages,
-                elem_ref,
-                prev_namespace,
-                self.current_namespace,
-                Some((first_declaration, own_prefixes)),
-            );
-        }
-
-        // Push element state, descend
-        self.element_stack.push(ElementBuildState {
-            node_ref: elem_ref,
-            has_attrs: false,
-        });
-        self.content_states.push(ContentState::default());
-        self.content_started = false;
-        self.parent = elem_ref;
-        self.last_sibling = NULL;
-        self.last_attr = NULL;
-
-        Ok(elem_ref)
+        element_tail!(
+            self,
+            local_name,
+            prefix,
+            local_id,
+            uri_id,
+            prefix_id,
+            prev_namespace,
+            first_declaration,
+            own_prefixes,
+        )
     }
 
     /// The name table this builder interns names into, which the document it
@@ -437,12 +610,17 @@ impl<'a> BufferDocumentBuilder<'a> {
             let prefix = self.declare_namespace(ns_prefix, ns_uri_decl)?;
             own_prefixes |= prefix_bit(prefix);
         }
-        self.open_element(
+        let (local_id, uri_id, prefix_id) = (name.local_name, name.namespace_uri, name.prefix);
+        element_tail!(
+            self,
             local_name,
             prefix,
-            (name.local_name, name.namespace_uri, name.prefix),
+            local_id,
+            uri_id,
+            prefix_id,
             prev_namespace,
-            (first_declaration, own_prefixes),
+            first_declaration,
+            own_prefixes,
         )
     }
 
@@ -464,113 +642,11 @@ impl<'a> BufferDocumentBuilder<'a> {
         }
     }
 
-    /// [`start_element_interned`](Self::start_element_interned) after its
-    /// checks and its declarations: `ids` are the name's local name,
-    /// namespace URI and prefix; `declared` the first namespace node of the
-    /// element's own declarations and the filter of their prefixes.
-    ///
-    /// The body is a copy of the rest of [`start_element`](Self::start_element)
-    /// from its qualified name's lookup on, and changes with it. `start_element` keeps its
-    /// own: going on in this function, even inlined, made the parse from text
-    /// dearer (about 0.5 % of its instructions), the code around it compiling
-    /// otherwise. The tests in `tests/builder_name_ids.rs` build one document
-    /// through both entries.
-    fn open_element(
-        &mut self,
-        local_name: &str,
-        prefix: &str,
-        ids: (NameId, NameId, NameId),
-        prev_namespace: NsRef,
-        declared: (NsRef, u64),
-    ) -> Result<u32, BufferDocumentError> {
-        let (local_id, uri_id, prefix_id) = ids;
-        let (first_declaration, own_prefixes) = declared;
-
-        // Dedup the qname BEFORE materializing its qualified-name string. The
-        // qualified name is fully determined by prefix+local_name, so a table hit
-        // reuses the first occurrence's stored string. Storing unconditionally
-        // (as before) left one orphaned `StringStore` entry per element
-        // occurrence — the atom dedups, but the string does not.
-        let probe = QNameAtom {
-            local_name: local_id,
-            namespace_uri: uri_id,
-            prefix: prefix_id,
-            local_name_hash: 0,
-            qualified_name_idx: 0,
-        };
-        let qname_idx = match self.doc.qname_table.lookup(&probe) {
-            Some(idx) => idx,
-            None => {
-                let qualified_name_idx = if prefix.is_empty() {
-                    self.doc.strings.store(local_name)
-                } else {
-                    self.doc.strings.store(&format!("{prefix}:{local_name}"))
-                };
-                self.doc.qname_table.atomize(QNameAtom {
-                    qualified_name_idx,
-                    ..probe
-                })
-            }
-        };
-
-        // Allocate element node
-        let elem_ref = self.doc.nodes.alloc()?;
-        let mut elem_node = Node::default();
-        elem_node.set_node_type(NodeType::Element);
-        elem_node.parent = self.parent;
-        elem_node.next_sibling = NULL;
-        elem_node.value = qname_idx;
-        self.doc.nodes.set(elem_ref, elem_node);
-
-        // Link from last sibling
-        if self.last_sibling != NULL {
-            self.doc.nodes.update(self.last_sibling, |n| {
-                n.next_sibling = elem_ref;
-            });
-        }
-
-        // Set HAS_CHILDREN on parent
-        self.doc
-            .nodes
-            .update(self.parent, |n| n.set_flag(Node::HAS_CHILDREN));
-
-        // Namespace scope changed?
-        if self.current_namespace != prev_namespace {
-            self.namespace_stack.push((elem_ref, prev_namespace));
-            self.doc.nodes.update(elem_ref, |n| {
-                n.set_flag(Node::HAS_NMSP_DECLS);
-            });
-            self.doc
-                .element_namespaces
-                .insert(elem_ref, self.current_namespace);
-            self.doc.ns_scopes.declared(
-                &self.doc.namespace_pages,
-                elem_ref,
-                prev_namespace,
-                self.current_namespace,
-                Some((first_declaration, own_prefixes)),
-            );
-        }
-
-        // Push element state, descend
-        self.element_stack.push(ElementBuildState {
-            node_ref: elem_ref,
-            has_attrs: false,
-        });
-        self.content_states.push(ContentState::default());
-        self.content_started = false;
-        self.parent = elem_ref;
-        self.last_sibling = NULL;
-        self.last_attr = NULL;
-
-        Ok(elem_ref)
-    }
-
     /// Adds an attribute to the current element (two-node pair).
     ///
     /// This is the one place an attribute node is created (with
-    /// [`attribute_interned`](Self::attribute_interned), which repeats its
-    /// code), so it is also where an `xml:id` is filed in the document's id
+    /// [`attribute_interned`](Self::attribute_interned), which expands the
+    /// same code), so it is also where an `xml:id` is filed in the document's id
     /// index — for a document parsed
     /// from text, for a typed one, for a copy and for a tree a host builds
     /// through this API alike. The cost is two integer comparisons per
@@ -609,86 +685,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         let uri_id = self.doc.names.add(ns_uri);
         let prefix_id = self.doc.names.add(prefix);
 
-        // The namespace is tested first: almost every attribute is in no
-        // namespace, so this fails on the first comparison.
-        let is_xml_id = uri_id == self.xml_id_name.1 && local_id == self.xml_id_name.0;
-
-        // Same dedup-before-store as element starts: avoid an orphaned
-        // `StringStore` entry per attribute occurrence (only the first sighting
-        // of a unique qname materializes its qualified-name string).
-        let probe = QNameAtom {
-            local_name: local_id,
-            namespace_uri: uri_id,
-            prefix: prefix_id,
-            local_name_hash: 0,
-            qualified_name_idx: 0,
-        };
-        let qname_idx = match self.doc.qname_table.lookup(&probe) {
-            Some(idx) => idx,
-            None => {
-                let qualified_name_idx = if prefix.is_empty() {
-                    self.doc.strings.store(local_name)
-                } else {
-                    self.doc.strings.store(&format!("{prefix}:{local_name}"))
-                };
-                self.doc.qname_table.atomize(QNameAtom {
-                    qualified_name_idx,
-                    ..probe
-                })
-            }
-        };
-
-        // Attribute node
-        let attr_ref = self.doc.nodes.alloc()?;
-        let mut attr_node = Node::default();
-        attr_node.set_node_type(NodeType::Attribute);
-        attr_node.parent = self.parent;
-        attr_node.next_sibling = NULL;
-        attr_node.value = qname_idx;
-        self.doc.nodes.set(attr_ref, attr_node);
-
-        // ChildValue node
-        let val_idx = self.doc.strings.store(value);
-        let cv_ref = self.doc.nodes.alloc()?;
-        let mut cv_node = Node::default();
-        cv_node.set_node_type(NodeType::ChildValue);
-        cv_node.parent = attr_ref; // parent is the Attribute node
-        cv_node.next_sibling = NULL;
-        cv_node.value = val_idx;
-        self.doc.nodes.set(cv_ref, cv_node);
-
-        // Chain attributes
-        if self.last_attr != NULL {
-            self.doc.nodes.update(self.last_attr, |n| {
-                n.next_sibling = attr_ref;
-            });
-        }
-        self.last_attr = attr_ref;
-
-        // Set HAS_ATTRIBUTE on parent
-        self.doc
-            .nodes
-            .update(self.parent, |n| n.set_flag(Node::HAS_ATTRIBUTE));
-
-        // Mark element as having attrs
-        if let Some(state) = self.element_stack.last_mut() {
-            state.has_attrs = true;
-        }
-
-        if is_xml_id {
-            if let (Some(owner), Some(key)) = (self.id_owner(attr_ref), id_index_key(value)) {
-                let claim = IdClaim {
-                    tree: self.tree_of(owner),
-                    elem: owner,
-                    attr: attr_ref,
-                };
-                if file_id_claim(&mut self.doc.id_elements, &key, claim) {
-                    self.dropped_duplicate_id = Some(key.into());
-                }
-            }
-        }
-
-        Ok(attr_ref)
+        attribute_tail!(self, local_name, prefix, local_id, uri_id, prefix_id, value)
     }
 
     /// Adds an attribute whose name is already interned: what
@@ -712,109 +709,8 @@ impl<'a> BufferDocumentBuilder<'a> {
         if self.has_content() {
             return Err(attribute_after_content(local_name, prefix));
         }
-        self.add_attribute(
-            local_name,
-            prefix,
-            (name.local_name, name.namespace_uri, name.prefix),
-            value,
-        )
-    }
-
-    /// [`attribute_interned`](Self::attribute_interned) after its checks:
-    /// `ids` are the name's local name, namespace URI and prefix.
-    ///
-    /// The body is a copy of the rest of [`attribute`](Self::attribute) from
-    /// its `xml:id` test on, and changes with it, for the reason
-    /// [`open_element`](Self::open_element) gives.
-    fn add_attribute(
-        &mut self,
-        local_name: &str,
-        prefix: &str,
-        ids: (NameId, NameId, NameId),
-        value: &str,
-    ) -> Result<u32, BufferDocumentError> {
-        let (local_id, uri_id, prefix_id) = ids;
-
-        // The namespace is tested first: almost every attribute is in no
-        // namespace, so this fails on the first comparison.
-        let is_xml_id = uri_id == self.xml_id_name.1 && local_id == self.xml_id_name.0;
-
-        // Same dedup-before-store as element starts: avoid an orphaned
-        // `StringStore` entry per attribute occurrence (only the first sighting
-        // of a unique qname materializes its qualified-name string).
-        let probe = QNameAtom {
-            local_name: local_id,
-            namespace_uri: uri_id,
-            prefix: prefix_id,
-            local_name_hash: 0,
-            qualified_name_idx: 0,
-        };
-        let qname_idx = match self.doc.qname_table.lookup(&probe) {
-            Some(idx) => idx,
-            None => {
-                let qualified_name_idx = if prefix.is_empty() {
-                    self.doc.strings.store(local_name)
-                } else {
-                    self.doc.strings.store(&format!("{prefix}:{local_name}"))
-                };
-                self.doc.qname_table.atomize(QNameAtom {
-                    qualified_name_idx,
-                    ..probe
-                })
-            }
-        };
-
-        // Attribute node
-        let attr_ref = self.doc.nodes.alloc()?;
-        let mut attr_node = Node::default();
-        attr_node.set_node_type(NodeType::Attribute);
-        attr_node.parent = self.parent;
-        attr_node.next_sibling = NULL;
-        attr_node.value = qname_idx;
-        self.doc.nodes.set(attr_ref, attr_node);
-
-        // ChildValue node
-        let val_idx = self.doc.strings.store(value);
-        let cv_ref = self.doc.nodes.alloc()?;
-        let mut cv_node = Node::default();
-        cv_node.set_node_type(NodeType::ChildValue);
-        cv_node.parent = attr_ref; // parent is the Attribute node
-        cv_node.next_sibling = NULL;
-        cv_node.value = val_idx;
-        self.doc.nodes.set(cv_ref, cv_node);
-
-        // Chain attributes
-        if self.last_attr != NULL {
-            self.doc.nodes.update(self.last_attr, |n| {
-                n.next_sibling = attr_ref;
-            });
-        }
-        self.last_attr = attr_ref;
-
-        // Set HAS_ATTRIBUTE on parent
-        self.doc
-            .nodes
-            .update(self.parent, |n| n.set_flag(Node::HAS_ATTRIBUTE));
-
-        // Mark element as having attrs
-        if let Some(state) = self.element_stack.last_mut() {
-            state.has_attrs = true;
-        }
-
-        if is_xml_id {
-            if let (Some(owner), Some(key)) = (self.id_owner(attr_ref), id_index_key(value)) {
-                let claim = IdClaim {
-                    tree: self.tree_of(owner),
-                    elem: owner,
-                    attr: attr_ref,
-                };
-                if file_id_claim(&mut self.doc.id_elements, &key, claim) {
-                    self.dropped_duplicate_id = Some(key.into());
-                }
-            }
-        }
-
-        Ok(attr_ref)
+        let (local_id, uri_id, prefix_id) = (name.local_name, name.namespace_uri, name.prefix);
+        attribute_tail!(self, local_name, prefix, local_id, uri_id, prefix_id, value)
     }
 
     /// Marks the end of attributes; subsequent content nodes are children.
@@ -1996,43 +1892,17 @@ impl<'a> BufferDocumentBuilder<'a> {
         let prefix_id = self.doc.names.add(prefix);
         let uri_id = self.doc.names.add(uri);
 
-        let ns_ref = self
-            .doc
-            .namespace_pages
-            .alloc()
-            .ok_or(BufferDocumentError::Overflow)?;
-        self.doc.namespace_pages.set(
-            ns_ref,
-            NamespaceNode::new(prefix_id, uri_id, self.current_namespace),
-        );
-        self.doc.ns_scopes.allocated(ns_ref, self.current_namespace);
-        self.current_namespace = ns_ref;
-
-        Ok(prefix_id)
+        namespace_node!(self, prefix_id, uri_id)
     }
 
     /// [`handle_namespace_decl`](Self::handle_namespace_decl) with the prefix
-    /// and the URI as ids of the builder's table: a copy of the rest of its
-    /// body, which changes with it, for the reason
-    /// [`open_element`](Self::open_element) gives.
+    /// and the URI as ids of the builder's table.
     fn declare_namespace(
         &mut self,
         prefix_id: NameId,
         uri_id: NameId,
     ) -> Result<NameId, BufferDocumentError> {
-        let ns_ref = self
-            .doc
-            .namespace_pages
-            .alloc()
-            .ok_or(BufferDocumentError::Overflow)?;
-        self.doc.namespace_pages.set(
-            ns_ref,
-            NamespaceNode::new(prefix_id, uri_id, self.current_namespace),
-        );
-        self.doc.ns_scopes.allocated(ns_ref, self.current_namespace);
-        self.current_namespace = ns_ref;
-
-        Ok(prefix_id)
+        namespace_node!(self, prefix_id, uri_id)
     }
 
     // ── quick-xml adapter ─────────────────────────────────────────────
