@@ -468,6 +468,27 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   billion instructions instead of 7.01 billion, `count(//schema-element(v))`
   3.99 billion instead of 5.13 billion and `count(//*[nilled(.)])` 7.96
   billion instead of 10.76 billion.
+- XPath: evaluating a small expression once per node, as a host that evaluates
+  many small expressions over one document does, costs less. An expression
+  that is a literal, a variable, a function call or `.` gives its value
+  without copying it into a sequence and back; a path step whose node test
+  reads only names (a name test, `node()`, `text()` and the other kind tests
+  without a type or a schema declaration) no longer copies the static context;
+  an integer literal is parsed once, when the expression is compiled; a
+  general comparison of one item with one item (`@qty > 0`, `$v = 'x'`),
+  outside XPath 1.0 compatibility mode, compares that pair without the
+  iterators and buffers of a sequence comparison; and a general comparison no
+  longer copies the values it compares, and compares two strings where they
+  are stored. Every result and every error, in its order, is the same. The
+  figures of this entry are taken through one `XPathSession` (see *Added*),
+  which 0.4.0 does not have, and compare this release with the same code
+  without these changes: per evaluation, once for each of the 29,975 elements
+  of a document, with three namespace prefixes in scope (medians of five
+  runs). `@qty > 0` executes 5,762 instructions and 3 allocations instead of
+  12,420 and 15, `@sku = 'P0001'` 6,712 and 6 instead of 15,061 and 21,
+  `position() = 1` 2,517 and none instead of 8,495 and 10, `.` 762 and none
+  instead of 1,345 and one, `@sku` 3,555 and 2 instead of 4,067 and 3, and
+  `sum(../item/@qty)` 20,418 instead of 22,592.
 
 ## [0.4.0] - 2026-12-05
 
