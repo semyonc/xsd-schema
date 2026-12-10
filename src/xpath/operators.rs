@@ -27,6 +27,7 @@ use crate::xpath::cast::cast_to;
 use crate::xpath::collation::{self, CollationRef};
 use crate::xpath::context::XPathContext;
 use crate::xpath::error::{XPathError, XPathWarning};
+use crate::xpath::functions::XPathValue;
 use crate::xpath::general_compare;
 use crate::xpath::iterator::{BufferedNodeIterator, XmlItemRef, XmlNodeIterator};
 use crate::xpath::type_info::type_code_to_name;
@@ -2971,6 +2972,87 @@ pub fn general_le(left: &XmlValue, right: &XmlValue) -> Result<bool, XPathError>
 // ============================================================================
 // Iterator-based general comparisons (Cartesian product semantics)
 // ============================================================================
+
+/// The one item of `value`, if it holds exactly one.
+#[inline]
+pub(crate) fn single_item<N: DomNavigator>(value: &XPathValue<N>) -> Option<XmlItemRef<'_, N>> {
+    match value {
+        XPathValue::Item(item) => Some(XmlItemRef::from_item(item)),
+        XPathValue::Sequence(items) if items.len() == 1 => Some(XmlItemRef::from_item(&items[0])),
+        _ => None,
+    }
+}
+
+/// The general comparison `left OP right` of one item with one item, as the
+/// pairwise loops below answer it for their one pair, without their
+/// iterators and buffers.
+///
+/// The left item is atomized first, then the right one; a nilled element
+/// gives false and leaves the other item unatomized. The pair is then
+/// promoted ([`magnitude_relationship_ctx`]) and compared as the loops
+/// compare it: `<=` and `>=` as "equal, or less / greater", an equality that
+/// is not defined falling through to the ordering. For `=` and `!=` an
+/// "operator not defined" error of the pair is the result, as the loops
+/// return it when no pair compared true.
+///
+/// `Ok(None)`, with nothing decided, for an operator that is not a general
+/// comparison or an item that atomizes to a list: the caller then takes the
+/// loops. XPath 1.0 compatibility mode is the caller's to exclude.
+pub(crate) fn general_compare_single_items<N: DomNavigator>(
+    kind: BinaryOpKind,
+    context: &XPathContext,
+    left: XmlItemRef<'_, N>,
+    right: XmlItemRef<'_, N>,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<Option<bool>, XPathError> {
+    if !matches!(
+        kind,
+        BinaryOpKind::GeneralEq
+            | BinaryOpKind::GeneralNe
+            | BinaryOpKind::GeneralLt
+            | BinaryOpKind::GeneralLe
+            | BinaryOpKind::GeneralGt
+            | BinaryOpKind::GeneralGe
+    ) {
+        return Ok(None);
+    }
+    let Some(left_value) = atomize_item(left)? else {
+        return Ok(Some(false));
+    };
+    if atomize::is_packed_list(&left_value) {
+        return Ok(None);
+    }
+    let Some(right_value) = atomize_item(right)? else {
+        return Ok(Some(false));
+    };
+    if atomize::is_packed_list(&right_value) {
+        return Ok(None);
+    }
+    let (l, r) = magnitude_relationship_ctx(context, &left_value, &right_value)?;
+    let equal_or = |ordered: fn(
+        &XmlValue,
+        &XmlValue,
+        CollationRef<'_>,
+        TimezoneOffset,
+    ) -> Result<bool, XPathError>| {
+        match value_eq_collated(&l, &r, collation, tz) {
+            Ok(true) => Ok(true),
+            Ok(false) => ordered(&l, &r, collation, tz),
+            Err(err) if is_operator_not_defined(&err) => ordered(&l, &r, collation, tz),
+            Err(err) => Err(err),
+        }
+    };
+    let result = match kind {
+        BinaryOpKind::GeneralEq => value_eq_collated(&l, &r, collation, tz)?,
+        BinaryOpKind::GeneralNe => !value_eq_collated(&l, &r, collation, tz)?,
+        BinaryOpKind::GeneralLt => value_lt_collated(&l, &r, collation, tz)?,
+        BinaryOpKind::GeneralGt => value_gt_collated(&l, &r, collation, tz)?,
+        BinaryOpKind::GeneralLe => equal_or(value_lt_collated)?,
+        _ => equal_or(value_gt_collated)?,
+    };
+    Ok(Some(result))
+}
 
 pub fn general_eq_iter<I1, I2>(
     context: &XPathContext,

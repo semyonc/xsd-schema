@@ -8104,3 +8104,385 @@ mod integer_literals {
         assert_eq!(evaluate(&arena, id), "error FORG0001");
     }
 }
+
+/// A general comparison of one item with one item, through the six
+/// operators: what each gives, which error it raises, and in which order
+/// the operands are atomized.
+mod a_general_comparison_of_two_single_items {
+    use super::*;
+    use crate::document::typed_builder::build_typed_document;
+    use crate::document::{BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::context::NamespaceContextSnapshot;
+    use crate::types::value::TimezoneOffset;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::collation::{Collation, CollationResolver};
+    use std::cell::Cell;
+    use std::cmp::Ordering;
+    use std::rc::Rc;
+
+    const OPERATORS: [&str; 6] = ["=", "!=", "<", "<=", ">", ">="];
+
+    const UNTYPED: &str = concat!(
+        r#"<r n="5" s="abc" d="2000-01-01" du="P1D" ym="P1Y" name="x" "#,
+        r#"t="2000-01-01T00:00:00"><e>3</e></r>"#
+    );
+
+    const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="ints"><xs:list itemType="xs:integer"/></xs:simpleType>
+      <xs:element name="t">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="nil" type="xs:integer" nillable="true"/>
+            <xs:element name="int" type="xs:integer"/>
+            <xs:element name="eo">
+              <xs:complexType><xs:sequence><xs:element name="x"/></xs:sequence></xs:complexType>
+            </xs:element>
+          </xs:sequence>
+          <xs:attribute name="list" type="ints"/>
+          <xs:attribute name="one" type="ints"/>
+          <xs:attribute name="none" type="ints"/>
+          <xs:attribute name="i" type="xs:integer"/>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>"#;
+
+    const TYPED: &str = concat!(
+        r#"<t xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+        r#"list="1 2 3" one="4" none="" i="7">"#,
+        r#"<nil xsi:nil="true"/><int>2</int><eo><x/></eo></t>"#
+    );
+
+    const CASELESS: &str = "http://example.com/collation/caseless";
+    const UNKNOWN: &str = "http://example.com/collation/unknown";
+
+    /// ASCII case-insensitive.
+    struct Caseless;
+
+    impl Collation for Caseless {
+        fn compare(&self, a: &str, b: &str) -> Ordering {
+            a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+        }
+    }
+
+    /// Knows [`CASELESS`], and counts how often it is asked.
+    #[derive(Default)]
+    struct Counting {
+        asked: Cell<usize>,
+    }
+
+    impl std::fmt::Debug for Counting {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Counting")
+        }
+    }
+
+    impl CollationResolver for Counting {
+        fn resolve(&self, uri: &str) -> Option<Rc<dyn Collation>> {
+            self.asked.set(self.asked.get() + 1);
+            (uri == CASELESS).then(|| Rc::new(Caseless) as Rc<dyn Collation>)
+        }
+    }
+
+    /// What the static context holds besides the name table and `xs`.
+    #[derive(Default)]
+    struct Setup<'a> {
+        schema: Option<&'a str>,
+        resolver: Option<&'a Counting>,
+        default_collation: Option<&'a str>,
+        timezone: Option<TimezoneOffset>,
+        compatibility: bool,
+    }
+
+    /// For each `(left, right, expected)`, `left OP right` for the six
+    /// operators from the document node of `document`; `expected` holds the
+    /// six results (`T`, `F` or an error code), apart by spaces.
+    fn check(setup: Setup<'_>, document: &str, cases: &[(&str, &str, &str)]) {
+        let mut schema_set = crate::schema::SchemaSet::xsd11();
+        if let Some(schema) = setup.schema {
+            crate::pipeline::load_and_process_schema(
+                schema.as_bytes(),
+                "t.xsd",
+                &mut schema_set,
+                None,
+            )
+            .expect("the fixture schema loads");
+        }
+        let names = &schema_set.name_table;
+        let arena = bumpalo::Bump::new();
+        let doc = if setup.schema.is_some() {
+            build_typed_document(
+                document.as_bytes(),
+                &arena,
+                &schema_set,
+                BufferDocumentOptions::default(),
+            )
+            .unwrap()
+        } else {
+            BufferDocumentBuilder::new(&arena, names, None, BufferDocumentOptions::default())
+                .unwrap()
+                .build_bytes(document.as_bytes())
+                .unwrap()
+        };
+        let mut namespaces = NamespaceContextSnapshot::default();
+        namespaces.bindings.push((
+            names.add("xs"),
+            names.add("http://www.w3.org/2001/XMLSchema"),
+        ));
+        let mut ctx = XPathContext::new(names)
+            .with_namespaces(namespaces)
+            .with_xpath10_compatibility(setup.compatibility);
+        if setup.schema.is_some() {
+            ctx = ctx.with_schema_set(&schema_set);
+        }
+        if let Some(resolver) = setup.resolver {
+            ctx = ctx.with_collation_resolver(resolver);
+        }
+        if let Some(uri) = setup.default_collation {
+            ctx = ctx.with_default_collation(uri);
+        }
+        if let Some(tz) = setup.timezone {
+            ctx = ctx.with_implicit_timezone(tz);
+        }
+        let mut wrong = Vec::new();
+        for (left, right, expected) in cases {
+            let got = OPERATORS
+                .iter()
+                .map(|op| {
+                    let expr = format!("{left} {op} {right}");
+                    let compiled = XPathExpr::compile(&expr, &ctx)
+                        .unwrap_or_else(|e| panic!("{expr} does not compile: {e}"));
+                    match compiled
+                        .evaluator(&ctx)
+                        .run_with_node(doc.create_navigator())
+                    {
+                        Ok(value) => match value.as_bool() {
+                            Some(true) => "T".to_string(),
+                            Some(false) => "F".to_string(),
+                            None => "?".to_string(),
+                        },
+                        Err(e) => e.error_code().unwrap_or("-").to_string(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if got != *expected {
+                wrong.push(format!("{left} OP {right}: {got:?}, expected {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn numbers_untyped_values_and_typed_values() {
+        check(
+            Setup::default(),
+            UNTYPED,
+            &[
+                // Two numerics of different types.
+                ("1", "1.5e0", "F T T T F F"),
+                ("2.5", "2", "F T F F T T"),
+                ("xs:float(1)", "1", "T F F T F T"),
+                // An untyped attribute against a number: compared as doubles,
+                // not as strings ("5" > "10" as strings).
+                ("/r/@n", "5", "T F F T F T"),
+                ("/r/@n", "10", "F T T T F F"),
+                ("10", "/r/@n", "F T F F T T"),
+                // … against a string, a date and durations.
+                ("/r/@s", "'abd'", "F T T T F F"),
+                ("/r/@d", "xs:date('2000-01-02')", "F T T T F F"),
+                ("/r/@du", "xs:dayTimeDuration('PT24H')", "T F F T F T"),
+                ("/r/@ym", "xs:yearMonthDuration('P12M')", "T F F T F T"),
+                // xs:duration has equality and no order: `<=` and `>=` are
+                // "equal, or less / greater".
+                ("/r/@du", "xs:duration('P1D')", "T F XPTY0004 T XPTY0004 T"),
+                (
+                    "xs:duration('P2D')",
+                    "/r/@du",
+                    "F T XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                // Two untyped values are compared as strings.
+                ("/r/@n", "/r/@s", "F T T T F F"),
+                ("/r/@n", "/r/@n", "T F F T F T"),
+                ("/r/e", "3", "T F F T F T"),
+                // Pairs that are not comparable.
+                (
+                    "xs:date('2000-01-01')",
+                    "1",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                (
+                    "'a'",
+                    "1",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                // An untyped value that does not cast to the other's type.
+                (
+                    "/r/@name",
+                    "1",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                (
+                    "1",
+                    "/r/@name",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                ("/r/@d", "xs:date('2000-01-02')", "F T T T F F"),
+                (
+                    "/r/@name",
+                    "xs:date('2000-01-02')",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                // Other values.
+                ("'abc'", "'abd'", "F T T T F F"),
+                ("true()", "false()", "F T F F T T"),
+                ("()", "1", "F F F F F F"),
+                ("(1, 2)", "2", "T T T T F T"),
+            ],
+        );
+    }
+
+    /// A nilled element atomizes to nothing; a list-typed node to one value
+    /// per member; an element of element-only content to an error.
+    #[test]
+    fn nilled_elements_lists_and_atomization_errors() {
+        let setup = || Setup {
+            schema: Some(SCHEMA),
+            ..Setup::default()
+        };
+        check(
+            setup(),
+            TYPED,
+            &[
+                ("/t/nil", "1", "F F F F F F"),
+                ("1", "/t/nil", "F F F F F F"),
+                ("/t/int", "/t/nil", "F F F F F F"),
+                // The left operand is atomized first: a nilled left operand
+                // gives false without atomizing the right one.
+                ("/t/nil", "/t/eo", "F F F F F F"),
+                (
+                    "/t/eo",
+                    "/t/nil",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+                (
+                    "/t/eo",
+                    "1",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+                // Both operands are atomized before either is cast.
+                (
+                    "xs:untypedAtomic('x')",
+                    "/t/eo",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+                // A list-typed attribute on either side.
+                ("/t/@list", "2", "T T T T T T"),
+                ("/t/@list", "5", "F T T T F F"),
+                ("2", "/t/@list", "T T T T T T"),
+                ("0", "/t/@list", "F T T T F F"),
+                ("/t/@list", "/t/@list", "T T T T T T"),
+                ("/t/@one", "4", "T F F T F T"),
+                ("/t/@none", "1", "F F F F F F"),
+                ("1", "/t/@none", "F F F F F F"),
+                // Typed values.
+                ("/t/@i", "7.0", "T F F T F T"),
+                ("/t/int", "/t/@i", "F T T T F F"),
+                (
+                    "/t/@i",
+                    "'7'",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+            ],
+        );
+    }
+
+    /// Two strings are compared under the default collation, which is
+    /// resolved only when two strings meet.
+    #[test]
+    fn two_strings_under_a_host_collation() {
+        let resolver = Counting::default();
+        check(
+            Setup {
+                resolver: Some(&resolver),
+                default_collation: Some(CASELESS),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[("1", "2", "F T T T F F"), ("/r/@n", "5", "T F F T F T")],
+        );
+        assert_eq!(resolver.asked.get(), 0, "no two strings met");
+        check(
+            Setup {
+                resolver: Some(&resolver),
+                default_collation: Some(CASELESS),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[
+                ("'a'", "'B'", "F T T T F F"),
+                ("'A'", "'a'", "T F F T F T"),
+                ("/r/@s", "'ABC'", "T F F T F T"),
+                ("'ABC'", "/r/@s", "T F F T F T"),
+            ],
+        );
+        assert!(resolver.asked.get() > 0);
+        check(
+            Setup {
+                resolver: Some(&resolver),
+                default_collation: Some(UNKNOWN),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[
+                ("1", "2", "F T T T F F"),
+                (
+                    "'a'",
+                    "'b'",
+                    "FOCH0002 FOCH0002 FOCH0002 FOCH0002 FOCH0002 FOCH0002",
+                ),
+            ],
+        );
+    }
+
+    /// A date/time value without a timezone is read in the implicit
+    /// timezone.
+    #[test]
+    fn the_implicit_timezone() {
+        let cases = |equal: &'static str| {
+            [
+                (
+                    "xs:dateTime('2000-01-01T00:00:00')",
+                    "xs:dateTime('2000-01-01T05:00:00Z')",
+                    equal,
+                ),
+                ("/r/@t", "xs:dateTime('2000-01-01T05:00:00Z')", equal),
+            ]
+        };
+        check(
+            Setup {
+                timezone: Some(TimezoneOffset(-300)),
+                ..Setup::default()
+            },
+            UNTYPED,
+            &cases("T F F T F T"),
+        );
+        check(Setup::default(), UNTYPED, &cases("F T T T F F"));
+    }
+
+    /// In XPath 1.0 compatibility mode the operands are converted first.
+    #[test]
+    fn compatibility_mode() {
+        check(
+            Setup {
+                compatibility: true,
+                ..Setup::default()
+            },
+            UNTYPED,
+            &[
+                ("'1'", "1", "T F F T F T"),
+                ("/r/@n", "true()", "T F F T F T"),
+                ("/r/@n", "5", "T F F T F T"),
+            ],
+        );
+    }
+}

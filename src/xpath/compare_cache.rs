@@ -111,6 +111,7 @@ use ahash::AHasher;
 
 use crate::types::value::{TimezoneOffset, XmlValue};
 use crate::xpath::arena::{AstArena, AstNodeId};
+use crate::xpath::ast::BinaryOpKind;
 use crate::xpath::collation::CollationRef;
 use crate::xpath::context::{DynamicContext, VarSlotId, XPathContext};
 use crate::xpath::deps::{self, SlotSet};
@@ -341,6 +342,26 @@ fn compare_values<N: DomNavigator>(
     is_eq: bool,
 ) -> Result<bool, XPathError> {
     let context = ctx.static_context;
+    // One item against one item: the one pair, without the loops' iterators.
+    if !context.xpath10_compatibility() {
+        if let (Some(l), Some(r)) = (
+            operators::single_item(&left),
+            operators::single_item(&right),
+        ) {
+            let kind = if is_eq {
+                BinaryOpKind::GeneralEq
+            } else {
+                BinaryOpKind::GeneralNe
+            };
+            let tz = ctx.effective_implicit_timezone();
+            let deferred = ctx.deferred_default_collation();
+            if let Some(result) =
+                operators::general_compare_single_items(kind, context, l, r, deferred.as_ref(), tz)?
+            {
+                return Ok(result);
+            }
+        }
+    }
     let left_iter = VecNodeIterator::new(left.into_vec());
     let right_iter = VecNodeIterator::new(right.into_vec());
     let tz = ctx.effective_implicit_timezone();

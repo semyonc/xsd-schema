@@ -504,6 +504,31 @@ pub fn eval_node<N: DomNavigator>(
                         }
                     }
 
+                    // One item against one item: the one pair, without the
+                    // loops' iterators.
+                    if !ctx.static_context.xpath10_compatibility() {
+                        if let (Some(l), Some(r)) = (
+                            crate::xpath::operators::single_item(&left_val),
+                            crate::xpath::operators::single_item(&right_val),
+                        ) {
+                            let static_context = ctx.static_context;
+                            let tz = ctx.effective_implicit_timezone();
+                            let deferred = ctx.deferred_default_collation();
+                            if let Some(result) =
+                                crate::xpath::operators::general_compare_single_items(
+                                    bin_op.kind,
+                                    static_context,
+                                    l,
+                                    r,
+                                    deferred.as_ref(),
+                                    tz,
+                                )?
+                            {
+                                return Ok(XPathValue::boolean(result));
+                            }
+                        }
+                    }
+
                     let left_iter = VecNodeIterator::new(left_val.into_vec());
                     let right_iter = VecNodeIterator::new(right_val.into_vec());
 
