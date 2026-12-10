@@ -8651,3 +8651,423 @@ mod promoting_a_pair_for_comparison {
         );
     }
 }
+
+/// A general comparison with an operand of one item whose type is a list
+/// type: the list against an item, an item against the list, two lists, a
+/// union with a list member, empty and one-member lists, and a list whose
+/// members are of different types. The results are those of the pairwise
+/// loops: their order of pairs, their errors, and their order of
+/// atomization.
+mod a_general_comparison_with_a_list_operand {
+    use super::a_general_comparison_of_two_single_items::{check, Setup};
+    use crate::document::typed_builder::build_typed_document;
+    use crate::document::{BufferDocNavigator, BufferDocumentOptions};
+    use crate::ids::{SimpleTypeKey, TypeKey};
+    use crate::navigator::{
+        DomNavigator, DomNodeType, NamespaceAxisScope, TypedValue, XmlNodeOrder,
+    };
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::context::XPathContext;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const OPERATORS: [&str; 6] = ["=", "!=", "<", "<=", ">", ">="];
+
+    const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="ints"><xs:list itemType="xs:integer"/></xs:simpleType>
+      <xs:simpleType name="intOrDate"><xs:union memberTypes="xs:integer xs:date"/></xs:simpleType>
+      <xs:simpleType name="mixed"><xs:list itemType="intOrDate"/></xs:simpleType>
+      <xs:simpleType name="intsOrDate"><xs:union memberTypes="ints xs:date"/></xs:simpleType>
+      <xs:element name="t">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="l" type="ints"/>
+            <xs:element name="le" type="ints"/>
+            <xs:element name="l1" type="ints"/>
+            <xs:element name="u" type="intsOrDate"/>
+            <xs:element name="ud" type="intsOrDate"/>
+            <xs:element name="i" type="xs:integer"/>
+            <xs:element name="nil" type="xs:integer" nillable="true"/>
+            <xs:element name="eo">
+              <xs:complexType><xs:sequence><xs:element name="x"/></xs:sequence></xs:complexType>
+            </xs:element>
+          </xs:sequence>
+          <xs:attribute name="li" type="ints"/>
+          <xs:attribute name="one" type="ints"/>
+          <xs:attribute name="none" type="ints"/>
+          <xs:attribute name="lo" type="ints"/>
+          <xs:attribute name="far" type="ints"/>
+          <xs:attribute name="m" type="mixed"/>
+          <xs:attribute name="md" type="mixed"/>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>"#;
+
+    /// `lo` and `far` hold 80 members each, so that a comparison of the two
+    /// is a product of 6,400 pairs (the loops consider their index after 64).
+    fn typed() -> String {
+        let run = |from: u32| {
+            (from..from + 80)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        format!(
+            concat!(
+                r#"<t xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+                r#"li="1 2 3" one="4" none="" lo="{}" far="{}" "#,
+                r#"m="1 2020-01-01" md="2020-01-01 1">"#,
+                "<l>1 2 3</l><le/><l1>2</l1><u>1 2</u><ud>2020-01-01</ud><i>2</i>",
+                r#"<nil xsi:nil="true"/><eo><x/></eo></t>"#
+            ),
+            run(1),
+            run(101)
+        )
+    }
+
+    fn setup() -> Setup<'static> {
+        Setup {
+            schema: Some(SCHEMA),
+            ..Setup::default()
+        }
+    }
+
+    #[test]
+    fn a_list_against_an_item() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/@li", "2", "T T T T T T"),
+                ("/t/@li", "0", "F T F F T T"),
+                ("/t/@li", "3", "T T T T F T"),
+                ("/t/@li", "2.5", "F T T T T T"),
+                ("/t/@li", "xs:untypedAtomic('2')", "T T T T T T"),
+                ("/t/l", "/t/i", "T T T T T T"),
+                ("/t/@lo", "80", "T T T T F T"),
+                ("/t/@lo", "0", "F T F F T T"),
+                (
+                    "/t/@li",
+                    "'2'",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                (
+                    "/t/@li",
+                    "xs:untypedAtomic('x')",
+                    "FORG0001 FORG0001 FORG0001 FORG0001 FORG0001 FORG0001",
+                ),
+                // A nilled right operand has no value; one of element-only
+                // content cannot be atomized.
+                ("/t/@li", "/t/nil", "F F F F F F"),
+                (
+                    "/t/@li",
+                    "/t/eo",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_item_against_a_list() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("2", "/t/@li", "T T T T T T"),
+                ("0", "/t/@li", "F T T T F F"),
+                ("/t/i", "/t/l", "T T T T T T"),
+                ("81", "/t/@lo", "F T F F T T"),
+                (
+                    "'2'",
+                    "/t/@li",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+                ("/t/nil", "/t/@li", "F F F F F F"),
+                (
+                    "/t/eo",
+                    "/t/@li",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn two_lists() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/@li", "/t/l", "T T T T T T"),
+                ("/t/@li", "/t/@one", "F T T T F F"),
+                ("/t/@one", "/t/@li", "F T F F T T"),
+                ("/t/@lo", "/t/@lo", "T T T T T T"),
+                // Products of 6,400 pairs that the first pairs do not all
+                // decide.
+                ("/t/@lo", "/t/@far", "F T T T F F"),
+                ("/t/@far", "/t/@lo", "F T F F T T"),
+                ("/t/@none", "/t/@li", "F F F F F F"),
+                ("/t/@li", "/t/@none", "F F F F F F"),
+                ("/t/u", "/t/@li", "T T T T T T"),
+                ("/t/@m", "/t/@li", "T T T T XPTY0004 T"),
+            ],
+        );
+    }
+
+    /// `u` and `ud` are of a union whose member types are a list type and
+    /// `xs:date`.
+    #[test]
+    fn a_union_with_a_list_member() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/u", "2", "T T T T F T"),
+                ("2", "/t/u", "T T F T T T"),
+                ("/t/ud", "xs:date('2020-01-01')", "T F F T F T"),
+                (
+                    "/t/u",
+                    "xs:date('2020-01-01')",
+                    "XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn empty_and_one_member_lists() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/le", "1", "F F F F F F"),
+                ("1", "/t/le", "F F F F F F"),
+                ("/t/@none", "/t/nil", "F F F F F F"),
+                ("/t/@one", "4", "T F F T F T"),
+                ("4", "/t/@one", "T F F T F T"),
+                ("/t/l1", "/t/@one", "F T T T F F"),
+                ("/t/l1", "/t/i", "T F F T F T"),
+            ],
+        );
+    }
+
+    /// `m` is "1 2020-01-01" and `md` "2020-01-01 1": members of two types.
+    /// For `=` and `!=` a pair whose operator is not defined is held back
+    /// and raised only if no pair holds; the other operators raise it when
+    /// they meet it.
+    #[test]
+    fn a_list_whose_members_are_of_two_types() {
+        let mixed = |eq: &str| format!("{eq} XPTY0004 XPTY0004 XPTY0004 XPTY0004 XPTY0004");
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/@m", "1", "T XPTY0004 XPTY0004 T XPTY0004 T"),
+                ("/t/@m", "5", "XPTY0004 T T T XPTY0004 XPTY0004"),
+                ("/t/@md", "1", &mixed("T")),
+                ("1", "/t/@md", &mixed("T")),
+                ("xs:date('2020-01-01')", "/t/@m", &mixed("T")),
+            ],
+        );
+    }
+
+    /// When the left list has no member, the right operand is not atomized:
+    /// an operand of element-only content raises nothing.
+    #[test]
+    fn an_empty_left_list_leaves_the_right_operand_unatomized() {
+        check(
+            setup(),
+            &typed(),
+            &[
+                ("/t/le", "/t/eo", "F F F F F F"),
+                ("/t/@none", "/t/eo", "F F F F F F"),
+                (
+                    "/t/l1",
+                    "/t/eo",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+                (
+                    "/t/eo",
+                    "/t/le",
+                    "FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012 FOTY0012",
+                ),
+            ],
+        );
+        for op in OPERATORS {
+            let expr = format!("/t/@none {op} /t/i");
+            let (_, read) = reads(&expr);
+            assert!(read.iter().any(|name| name == "none"), "{expr}: {read:?}");
+            assert!(!read.iter().any(|name| name == "i"), "{expr}: {read:?}");
+        }
+    }
+
+    /// The right operand is first atomized after the left one, whose typed
+    /// value is read whole: every member of a list at once.
+    #[test]
+    fn the_right_operand_is_atomized_after_the_whole_left_one() {
+        for op in OPERATORS {
+            for (left, right) in [
+                ("@li", "i"),
+                ("i", "@li"),
+                ("@li", "l"),
+                ("@m", "i"),
+                ("u", "@one"),
+            ] {
+                let expr = format!("/t/{left} {op} /t/{right}");
+                let (_, read) = reads(&expr);
+                let (left, right) = (left.trim_start_matches('@'), right.trim_start_matches('@'));
+                let first_left = read.iter().position(|name| name == left);
+                let first_right = read.iter().position(|name| name == right);
+                assert!(first_left.is_some(), "{expr}: {read:?}");
+                if first_right.is_some() {
+                    assert!(first_left < first_right, "{expr}: {read:?}");
+                }
+            }
+        }
+    }
+
+    /// Each operand is atomized once, a list-typed one too.
+    #[test]
+    fn each_operand_is_atomized_once() {
+        for op in OPERATORS {
+            for (left, right) in [
+                ("@li", "i"),
+                ("i", "@li"),
+                ("@li", "l"),
+                ("@lo", "@far"),
+                ("u", "@one"),
+                ("@md", "i"),
+            ] {
+                let expr = format!("/t/{left} {op} /t/{right}");
+                let (_, read) = reads(&expr);
+                let (left, right) = (left.trim_start_matches('@'), right.trim_start_matches('@'));
+                assert_eq!(read, [left, right], "{expr}");
+            }
+        }
+    }
+
+    /// The result of `expr` from the document node of the typed document (`T`,
+    /// `F` or an error code), and the local names of the nodes whose typed
+    /// values it read, in order.
+    fn reads(expr: &str) -> (String, Vec<String>) {
+        let mut schema_set = crate::schema::SchemaSet::xsd11();
+        crate::pipeline::load_and_process_schema(SCHEMA.as_bytes(), "t.xsd", &mut schema_set, None)
+            .expect("the fixture schema loads");
+        let arena = bumpalo::Bump::new();
+        let text = typed();
+        let doc = build_typed_document(
+            text.as_bytes(),
+            &arena,
+            &schema_set,
+            BufferDocumentOptions::default(),
+        )
+        .unwrap();
+        let ctx = XPathContext::new(&schema_set.name_table).with_schema_set(&schema_set);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let root = Recording {
+            nav: doc.create_navigator(),
+            log: Rc::clone(&log),
+        };
+        let result = match XPathExpr::compile(expr, &ctx)
+            .unwrap_or_else(|e| panic!("{expr} does not compile: {e}"))
+            .evaluator(&ctx)
+            .run_with_node(root)
+        {
+            Ok(value) => match value.as_bool() {
+                Some(true) => "T".to_string(),
+                Some(false) => "F".to_string(),
+                None => "?".to_string(),
+            },
+            Err(e) => e.error_code().unwrap_or("-").to_string(),
+        };
+        let read = log.take();
+        (result, read)
+    }
+
+    /// A navigator over a typed document that logs the local name of each
+    /// node whose typed value is read.
+    #[derive(Clone)]
+    struct Recording<'a> {
+        nav: BufferDocNavigator<'a>,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl DomNavigator for Recording<'_> {
+        fn is_same_position(&self, other: &Self) -> bool {
+            self.nav.is_same_position(&other.nav)
+        }
+        fn compare_position(&self, other: &Self) -> XmlNodeOrder {
+            self.nav.compare_position(&other.nav)
+        }
+        fn move_to(&mut self, other: &Self) -> bool {
+            self.nav.move_to(&other.nav)
+        }
+        fn move_to_root(&mut self) {
+            self.nav.move_to_root()
+        }
+        fn move_to_parent(&mut self) -> bool {
+            self.nav.move_to_parent()
+        }
+        fn move_to_first_child(&mut self) -> bool {
+            self.nav.move_to_first_child()
+        }
+        fn move_to_next_sibling(&mut self) -> bool {
+            self.nav.move_to_next_sibling()
+        }
+        fn move_to_prev_sibling(&mut self) -> bool {
+            self.nav.move_to_prev_sibling()
+        }
+        fn move_to_first_attribute(&mut self) -> bool {
+            self.nav.move_to_first_attribute()
+        }
+        fn move_to_next_attribute(&mut self) -> bool {
+            self.nav.move_to_next_attribute()
+        }
+        fn move_to_first_namespace(&mut self, scope: NamespaceAxisScope) -> bool {
+            self.nav.move_to_first_namespace(scope)
+        }
+        fn move_to_next_namespace(&mut self, scope: NamespaceAxisScope) -> bool {
+            self.nav.move_to_next_namespace(scope)
+        }
+        fn move_to_following(&mut self, kind: DomNodeType, end: Option<&Self>) -> bool {
+            self.nav.move_to_following(kind, end.map(|e| &e.nav))
+        }
+        fn node_type(&self) -> DomNodeType {
+            self.nav.node_type()
+        }
+        fn local_name(&self) -> &str {
+            self.nav.local_name()
+        }
+        fn name(&self) -> &str {
+            self.nav.name()
+        }
+        fn namespace_uri(&self) -> &str {
+            self.nav.namespace_uri()
+        }
+        fn prefix(&self) -> &str {
+            self.nav.prefix()
+        }
+        fn value(&self) -> String {
+            self.nav.value()
+        }
+        fn base_uri(&self) -> &str {
+            self.nav.base_uri()
+        }
+        fn schema_type(&self) -> Option<SimpleTypeKey> {
+            self.nav.schema_type()
+        }
+        fn type_annotation(&self) -> Option<TypeKey> {
+            self.nav.type_annotation()
+        }
+        fn is_nilled(&self) -> bool {
+            self.nav.is_nilled()
+        }
+        fn typed_value(&self) -> TypedValue {
+            self.log
+                .borrow_mut()
+                .push(self.nav.local_name().to_string());
+            self.nav.typed_value()
+        }
+    }
+}

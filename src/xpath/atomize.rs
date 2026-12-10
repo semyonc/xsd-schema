@@ -108,6 +108,11 @@ impl Iterator for ListMembers {
 impl ExactSizeIterator for ListMembers {}
 
 impl ListMembers {
+    /// The members not taken yet, in order.
+    pub(crate) fn into_vec(self) -> Vec<XmlValue> {
+        self.items.collect()
+    }
+
     /// At most one member: `None` for an empty list, the member for one, and
     /// the type error `XPTY0004` for more — the rule of every operand and
     /// parameter that takes an optional single atomic value (XPath 2.0 §3.1.5,

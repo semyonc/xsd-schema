@@ -30,7 +30,9 @@ use crate::xpath::context::XPathContext;
 use crate::xpath::error::{XPathError, XPathWarning};
 use crate::xpath::functions::XPathValue;
 use crate::xpath::general_compare;
-use crate::xpath::iterator::{BufferedNodeIterator, XmlItemRef, XmlNodeIterator};
+use crate::xpath::iterator::{
+    BufferedNodeIterator, VecNodeIterator, XmlItem, XmlItemRef, XmlNodeIterator,
+};
 use crate::xpath::type_info::type_code_to_name;
 use crate::xpath::DomNavigator;
 
@@ -3004,20 +3006,25 @@ pub(crate) fn single_item<N: DomNavigator>(value: &XPathValue<N>) -> Option<XmlI
 }
 
 /// The general comparison `left OP right` of one item with one item, as the
-/// pairwise loops below answer it for their one pair, without their
-/// iterators and buffers.
+/// pairwise loops below answer it, without their iterators and buffers.
 ///
 /// The left item is atomized first, then the right one; a nilled element
 /// gives false and leaves the other item unatomized. The pair is then
 /// promoted ([`magnitude_relationship_ctx`]) and compared as the loops
-/// compare it: `<=` and `>=` as "equal, or less / greater", an equality that
-/// is not defined falling through to the ordering. For `=` and `!=` an
-/// "operator not defined" error of the pair is the result, as the loops
-/// return it when no pair compared true.
+/// compare it ([`pair_holds`]). For `=` and `!=` an "operator not defined"
+/// error of the pair is the result, as the loops return it when no pair
+/// compared true.
+///
+/// An item of a list type stands for its members, and is atomized once: the
+/// members are compared with the other operand's values pair by pair, in the
+/// loops' order and by their rules ([`compare_pairs`]). After a left list
+/// with no member the right item is not atomized, as the loops reach it only
+/// with a member. Only a product of two lists that is too long for the first
+/// pairs to decide goes to the loops, already atomized, for their index.
 ///
 /// `Ok(None)`, with nothing decided, for an operator that is not a general
-/// comparison or an item that atomizes to a list: the caller then takes the
-/// loops. XPath 1.0 compatibility mode is the caller's to exclude.
+/// comparison: the caller then takes the loops. XPath 1.0 compatibility mode
+/// is the caller's to exclude.
 pub(crate) fn general_compare_single_items<N: DomNavigator>(
     kind: BinaryOpKind,
     context: &XPathContext,
@@ -3041,37 +3048,150 @@ pub(crate) fn general_compare_single_items<N: DomNavigator>(
         return Ok(Some(false));
     };
     if atomize::is_packed_list(&left_value) {
-        return Ok(None);
+        return general_compare_list(kind, context, left_value, right, collation, tz);
     }
     let Some(right_value) = atomize_item(right)? else {
         return Ok(Some(false));
     };
     if atomize::is_packed_list(&right_value) {
-        return Ok(None);
+        let left = std::slice::from_ref(&left_value);
+        let right = atoms(right_value);
+        return compare_pairs(kind, context, left, &right, usize::MAX, collation, tz);
     }
     let (l, r) = promote_for_comparison(context, &left_value, &right_value)?;
+    pair_holds(kind, &l, &r, collation, tz).map(Some)
+}
+
+/// Whether the promoted pair `l`, `r` stands in the relation of the general
+/// comparison `kind`, as the loops below decide it for one pair: `<=` and
+/// `>=` as "equal, or less / greater", an equality that is not defined
+/// falling through to the ordering; `!=` as "not `eq`".
+#[inline]
+fn pair_holds(
+    kind: BinaryOpKind,
+    l: &XmlValue,
+    r: &XmlValue,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<bool, XPathError> {
     let equal_or = |ordered: fn(
         &XmlValue,
         &XmlValue,
         CollationRef<'_>,
         TimezoneOffset,
     ) -> Result<bool, XPathError>| {
-        match value_eq_collated(&l, &r, collation, tz) {
+        match value_eq_collated(l, r, collation, tz) {
             Ok(true) => Ok(true),
-            Ok(false) => ordered(&l, &r, collation, tz),
-            Err(err) if is_operator_not_defined(&err) => ordered(&l, &r, collation, tz),
+            Ok(false) => ordered(l, r, collation, tz),
+            Err(err) if is_operator_not_defined(&err) => ordered(l, r, collation, tz),
             Err(err) => Err(err),
         }
     };
-    let result = match kind {
-        BinaryOpKind::GeneralEq => value_eq_collated(&l, &r, collation, tz)?,
-        BinaryOpKind::GeneralNe => !value_eq_collated(&l, &r, collation, tz)?,
-        BinaryOpKind::GeneralLt => value_lt_collated(&l, &r, collation, tz)?,
-        BinaryOpKind::GeneralGt => value_gt_collated(&l, &r, collation, tz)?,
-        BinaryOpKind::GeneralLe => equal_or(value_lt_collated)?,
-        _ => equal_or(value_gt_collated)?,
+    match kind {
+        BinaryOpKind::GeneralEq => value_eq_collated(l, r, collation, tz),
+        BinaryOpKind::GeneralNe => value_eq_collated(l, r, collation, tz).map(|eq| !eq),
+        BinaryOpKind::GeneralLt => value_lt_collated(l, r, collation, tz),
+        BinaryOpKind::GeneralGt => value_gt_collated(l, r, collation, tz),
+        BinaryOpKind::GeneralLe => equal_or(value_lt_collated),
+        _ => equal_or(value_gt_collated),
+    }
+}
+
+/// [`general_compare_single_items`] for a left item that atomized to the
+/// packed list `left_value`.
+#[inline(never)]
+fn general_compare_list<N: DomNavigator>(
+    kind: BinaryOpKind,
+    context: &XPathContext,
+    left_value: XmlValue,
+    right: XmlItemRef<'_, N>,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<Option<bool>, XPathError> {
+    let left = atoms(left_value);
+    if left.is_empty() {
+        return Ok(Some(false));
+    }
+    let Some(right_value) = atomize_item(right)? else {
+        return Ok(Some(false));
     };
-    Ok(Some(result))
+    if !atomize::is_packed_list(&right_value) {
+        let right = std::slice::from_ref(&right_value);
+        return compare_pairs(kind, context, &left, right, usize::MAX, collation, tz);
+    }
+    // Two lists. A long product of `=` or `!=` that the first pairs do not
+    // decide goes to the loops, which start again and may answer it with
+    // their index.
+    let right = atoms(right_value);
+    let budget = match kind {
+        BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe => INDEX_AFTER_PAIRS,
+        _ => usize::MAX,
+    };
+    if let Some(result) = compare_pairs(kind, context, &left, &right, budget, collation, tz)? {
+        return Ok(Some(result));
+    }
+    let left = VecNodeIterator::<N>::new(left.into_iter().map(XmlItem::Atomic).collect());
+    let right = VecNodeIterator::<N>::new(right.into_iter().map(XmlItem::Atomic).collect());
+    let (l, r) = (&left, &right);
+    match kind {
+        BinaryOpKind::GeneralEq => general_eq_iter_collated(context, l, r, collation, tz),
+        // The only other operator with a budget.
+        _ => general_ne_iter_collated(context, l, r, collation, tz),
+    }
+    .map(Some)
+}
+
+/// The atomic values `value` stands for: the members of a packed list, or
+/// the value itself.
+fn atoms(value: XmlValue) -> Vec<XmlValue> {
+    match atomize::unpack_list(value) {
+        Ok(members) => members.into_vec(),
+        Err(value) => vec![value],
+    }
+}
+
+/// The general comparison of two atomized operands, pair by pair in the
+/// row-major order of the loops below and with their rules: the first pair
+/// that holds decides; for `=` and `!=` a pair whose operator is not defined
+/// is held back and raised only if no pair holds (see [`general_eq_scan`]),
+/// for the other operators any error of a pair is raised at once.
+///
+/// `Ok(None)` when `budget` pairs were compared and none decided the
+/// comparison, as [`general_eq_scan`] answers it; never with a budget of
+/// `usize::MAX`.
+fn compare_pairs(
+    kind: BinaryOpKind,
+    context: &XPathContext,
+    left: &[XmlValue],
+    right: &[XmlValue],
+    budget: usize,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<Option<bool>, XPathError> {
+    let holds_back = matches!(kind, BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe);
+    let mut deferred: Option<XPathError> = None;
+    let mut remaining = budget;
+    for left_value in left {
+        for right_value in right {
+            if remaining == 0 {
+                return Ok(None);
+            }
+            remaining -= 1;
+            let (l, r) = promote_for_comparison(context, left_value, right_value)?;
+            match pair_holds(kind, &l, &r, collation, tz) {
+                Ok(true) => return Ok(Some(true)),
+                Ok(false) => {}
+                Err(err) if holds_back && is_operator_not_defined(&err) => {
+                    deferred.get_or_insert(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    match deferred {
+        Some(err) => Err(err),
+        None => Ok(Some(false)),
+    }
 }
 
 pub fn general_eq_iter<I1, I2>(
