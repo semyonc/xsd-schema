@@ -120,7 +120,7 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   instead of 7.33 million; a navigator that gives no ids, such as
   `RoXmlNavigator`, and any `*` step run the comparison they ran before; and a
   buffer document over another table than its expressions pays the comparison
-  of the tables, eight instructions per named node tested: `count(order)`
+  of the tables for each named node tested: `count(order)`
   910,926 instead of 888,616 (+2.5 %), `count(order/item)` 3.95 million
   instead of 3.90 million (+1.5 %) and `count(descendant::name)` 7.45 million
   instead of 7.31 million (+1.9 %).
