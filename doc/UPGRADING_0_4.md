@@ -709,3 +709,57 @@ One call of the document push API (`xsd11`) is refused too:
   document read from text, a typed document and `copy_attribute` (which
   already refused it) are not affected. What to change: add an element's
   attributes before its content.
+
+So is validation with a schema set whose processing failed:
+
+- **A set kept after a processing error validates no document.** When
+  `load_and_process_schema` or `process_loaded_schemas` answers `Err` once
+  the set's components are being processed, they are left half processed;
+  0.4.0 validated over them, and aborted the process with a stack overflow
+  when a type was left derived from itself (`ct-props-correct.3`). The
+  smallest use now refused:
+
+  ```rust
+  use xsd_schema::pipeline::load_and_process_schema;
+  use xsd_schema::validation::{
+      drive_quick_xml_bytes, CollectingValidationSink, DriveError, SchemaValidator,
+      ValidationFlags,
+  };
+  use xsd_schema::SchemaSet;
+
+  let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    <xs:element name="b"><xs:complexType>
+      <xs:attribute name="a" type="xs:int" default="x"/>
+    </xs:complexType></xs:element>
+  </xs:schema>"#;
+  let mut set = SchemaSet::new();
+  assert!(load_and_process_schema(xsd.as_bytes(), "b.xsd", &mut set, None).is_err());
+  let validator = SchemaValidator::new(&set, ValidationFlags::default());
+  let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+  let mut runtime = validator.start_run(CollectingValidationSink {
+      errors: &mut errors,
+      warnings: &mut warnings,
+  });
+  // validated by 0.4.0
+  let refused = drive_quick_xml_bytes(b"<b/>", &mut runtime, &set).unwrap_err();
+  assert!(matches!(
+      &refused,
+      DriveError::Validation(e) if e.constraint == "validation-preparation-failed"
+  ));
+  assert_eq!(
+      refused.to_string(),
+      "end_validation failed: [validation-preparation-failed] The processing of the \
+       schema set returned an error: it is not a compiled set; assessment aborted",
+  );
+  ```
+
+  Every run over such a set stops at its first element with the operational
+  failure `validation-preparation-failed`: "The processing of the schema set
+  returned an error: it is not a compiled set; assessment aborted", which
+  `end_validation` returns and the drivers return as `DriveError::Validation`.
+  An error in reading or parsing a schema document, or in resolving its
+  directives, comes before processing and does not refuse the set; a set that
+  compiled is not affected. `SchemaSet::processing_failed` tells such a set
+  without a run: it answers `true` from the error on, whatever is loaded into
+  the set later. What to change: correct the schema and compile it into a new
+  set.

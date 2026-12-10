@@ -45,15 +45,16 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   default flags and parse limits, `Unknown` for every other, which means "ask
   the dynamic validator". `PlanError` says why no plan was built: no root
   given (`NoRoots`), roots that are no global element declaration, named in
-  the order given (`RootNotFound`), or an XSD 1.1 set in a build without
-  `xsd11` (`NeedsXsd11`). A plan holds the tables the generator builds for the
-  same set, so it changes no verdict; it is `Send` and `Sync`, and its `Debug`
-  shows no tables. In 0.4.0 `plan-build` was the generator's plan builder for
-  this crate's tests and not a public API; it still brings the dependency
-  `regex-automata`. In a release build without `xsd11`, building the plan took
-  2.5 ms for FatturaPA 1.2, 15 ms for UBL 2.1 Invoice and 153 ms for NF-e
-  4.00, and the plan had paid for itself after 79 to 624 documents the size of
-  an invoice, or 2 to 9 large ones ([Generated
+  the order given (`RootNotFound`), an XSD 1.1 set in a build without
+  `xsd11` (`NeedsXsd11`), or a set whose processing returned an error
+  (`ProcessingFailed`, see *Fixed*). A plan holds the tables the generator
+  builds for the same set, so it changes no verdict; it is `Send` and `Sync`,
+  and its `Debug` shows no tables. In 0.4.0 `plan-build` was the generator's
+  plan builder for this crate's tests and not a public API; it still brings
+  the dependency `regex-automata`. In a release build without `xsd11`,
+  building the plan took 2.5 ms for FatturaPA 1.2, 15 ms for UBL 2.1 Invoice
+  and 153 ms for NF-e 4.00, and the plan had paid for itself after 79 to 624
+  documents the size of an invoice, or 2 to 9 large ones ([Generated
   Validation](doc/GENERATED_VALIDATION.md#a-plan-built-at-start-up), "What a
   plan costs", has the figures and how they were taken).
 - `DomNavigator::is_nilled`, a provided method: the XDM nilled property of the
@@ -356,6 +357,29 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   documents. Every target builds with Rust 1.88 in the default configuration
   and with `--features xsd11`, `plan-build`, `xsd11,codegen` and
   `--all-features`.
+- A `SchemaSet` kept after `load_and_process_schema` (or
+  `process_loaded_schemas`) answered `Err` on a circular derivation
+  (`ct-props-correct.3`; Structures §3.4.6.1 clause 3: "There are no
+  circular definitions, except for that of ·xs:anyType·") still held the
+  type derived from itself, and `SchemaValidator::new` over it followed the
+  derivation without end: the process aborted with a stack overflow. An
+  error once the components of a set are being processed (the
+  redefinitions, assembly, reference resolution, the schema component
+  constraints) now marks the set as not compiled, for good, and the new
+  `SchemaSet::processing_failed` answers `true` for it from then on. For
+  such a set `SchemaValidator::new` prepares nothing
+  (`content_model_failures` names every complex type,
+  `describe_content_model` answers `None`), and every validation run stops
+  at its first element with the operational failure
+  `validation-preparation-failed`, which `end_validation` returns and the
+  drivers return as `DriveError::Validation`; `Plan::build` refuses the set
+  (`PlanError::ProcessingFailed`). **A program that validated with a set
+  kept after such an error now gets that error instead of a verdict**
+  ([Upgrading to 0.4](doc/UPGRADING_0_4.md#changes-in-041)). Other uses that
+  walk the components of such a set may still not end: compile the schema
+  into a new set. An error in reading or parsing a schema document, or in
+  resolving its directives, comes before processing and leaves no mark; a
+  set that compiled is not affected.
 
 ### Performance
 

@@ -80,8 +80,12 @@ impl Plan {
     ///
     /// # Errors
     ///
-    /// [`PlanError::NeedsXsd11`]: `set` is an XSD 1.1 set and this build has
-    /// no `xsd11` feature.
+    /// - [`PlanError::ProcessingFailed`]: the processing of `set` returned an
+    ///   error (a set kept after a failed
+    ///   [`load_and_process_schema`](crate::pipeline::load_and_process_schema)):
+    ///   it is not a compiled set;
+    /// - [`PlanError::NeedsXsd11`]: `set` is an XSD 1.1 set and this build has
+    ///   no `xsd11` feature.
     pub fn build(set: &SchemaSet) -> Result<(Plan, PlanReport), PlanError> {
         supported(set)?;
         Ok(Plan::wrap(build(set)))
@@ -97,7 +101,8 @@ impl Plan {
     /// # Errors
     ///
     /// - [`PlanError::NoRoots`]: `roots` is empty;
-    /// - [`PlanError::NeedsXsd11`]: as for [`build`](Self::build);
+    /// - [`PlanError::ProcessingFailed`] and [`PlanError::NeedsXsd11`]: as
+    ///   for [`build`](Self::build);
     /// - [`PlanError::RootNotFound`]: a root is no global element
     ///   declaration of `set`; the error names each such root.
     pub fn build_for_roots(
@@ -162,11 +167,15 @@ impl fmt::Debug for Plan {
     }
 }
 
-/// A plan for an XSD 1.1 set needs the `xsd11` feature, as a generated
-/// module does: without it the dynamic validator is not the XSD 1.1 one
-/// (`doc/IMPLEMENTATION_LIMITS.md`, "Without the `xsd11` feature").
+/// A set whose processing returned an error is not walked: its types may be
+/// derived from themselves. A plan for an XSD 1.1 set needs the `xsd11`
+/// feature, as a generated module does: without it the dynamic validator is
+/// not the XSD 1.1 one (`doc/IMPLEMENTATION_LIMITS.md`, "Without the `xsd11`
+/// feature").
 fn supported(set: &SchemaSet) -> Result<(), PlanError> {
-    if cfg!(feature = "xsd11") || set.xsd_version != XsdVersion::V1_1 {
+    if set.processing_failed() {
+        Err(PlanError::ProcessingFailed)
+    } else if cfg!(feature = "xsd11") || set.xsd_version != XsdVersion::V1_1 {
         Ok(())
     } else {
         Err(PlanError::NeedsXsd11)
@@ -246,6 +255,14 @@ pub enum PlanError {
     /// ([`SchemaSet::xsd11`](crate::SchemaSet::xsd11)), and this build has
     /// no `xsd11` feature.
     NeedsXsd11,
+    /// The processing of the set returned an error
+    /// ([`load_and_process_schema`](crate::pipeline::load_and_process_schema)
+    /// or [`process_loaded_schemas`](crate::pipeline::process_loaded_schemas)
+    /// answered `Err` for it, and the set was kept;
+    /// [`SchemaSet::processing_failed`](crate::SchemaSet::processing_failed)):
+    /// it is not a compiled set, and its components may be left half
+    /// processed.
+    ProcessingFailed,
 }
 
 impl fmt::Display for PlanError {
@@ -268,6 +285,10 @@ impl fmt::Display for PlanError {
             PlanError::NeedsXsd11 => write!(
                 f,
                 "the schema set is XSD 1.1, and this build of xsd-schema has no `xsd11` feature"
+            ),
+            PlanError::ProcessingFailed => write!(
+                f,
+                "the processing of the schema set returned an error: it is not a compiled set"
             ),
         }
     }

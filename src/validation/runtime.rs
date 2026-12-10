@@ -608,6 +608,15 @@ pub(crate) struct PreparedSchemaFacts {
 #[cfg(feature = "xsd11")]
 impl PreparedSchemaFacts {
     pub(crate) fn of(schema_set: &SchemaSet) -> Self {
+        if schema_set.processing_failed() {
+            // Not scanned, and nothing skipped: no run gets past its first
+            // element.
+            return PreparedSchemaFacts {
+                has_inheritable_attributes: true,
+                has_xpath_expressions: true,
+                has_clock_reading_facets: true,
+            };
+        }
         PreparedSchemaFacts {
             has_inheritable_attributes: schema_has_inheritable_attributes(schema_set),
             has_xpath_expressions: schema_has_xpath_expressions(schema_set),
@@ -1000,6 +1009,19 @@ pub(crate) fn build_content_models(schema_set: &SchemaSet) -> PreparedContentMod
     let mut models = ContentModelMap::default();
     let mut failures: HashMap<ComplexTypeKey, String, BuildHasherDefault<AHasher>> =
         HashMap::default();
+    if schema_set.processing_failed() {
+        // Not walked: its types may be derived from themselves. No run gets
+        // past its first element (`check_element_start_preconditions`).
+        for ct_key in schema_set.arenas.complex_types.keys() {
+            failures.insert(ct_key, PROCESSING_FAILED.to_string());
+        }
+        return PreparedContentModels {
+            models,
+            failures,
+            #[cfg(feature = "xsd11")]
+            binding_subst_groups: std::cell::OnceCell::new(),
+        };
+    }
     for (ct_key, ct_data) in schema_set.arenas.complex_types.iter() {
         if matches!(
             determine_content_type(schema_set, ct_data),
@@ -1027,6 +1049,11 @@ pub(crate) fn build_content_models(schema_set: &SchemaSet) -> PreparedContentMod
         binding_subst_groups: std::cell::OnceCell::new(),
     }
 }
+
+/// Why nothing is prepared for a set whose processing returned an error
+/// (`SchemaSet::processing_failed`).
+const PROCESSING_FAILED: &str =
+    "the processing of the schema set returned an error: it is not a compiled set";
 
 /// Determine the [`ContentType`] of a complex type from its `ComplexTypeDefData`.
 ///
@@ -2272,12 +2299,22 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     }
 
     /// Element-start step 1: entry preconditions — a terminal operational
-    /// failure short-circuits the run, the state machine must allow an element
+    /// failure short-circuits the run, a set whose processing returned an
+    /// error raises one, the state machine must allow an element
     /// start, and (XSD 1.1) the root element asserts the `PROCESS_ASSERTIONS` ↔
     /// [`AssertionSource`] invariant. Returns `false` when the caller must
     /// abandon the start with [`ElementStartOutcome::Invalid`].
     fn check_element_start_preconditions(&mut self) -> bool {
         if self.operational_failure.is_some() {
+            return false;
+        }
+        if self.schema_set.processing_failed() {
+            self.fail_operational(
+                "validation-preparation-failed",
+                "The processing of the schema set returned an error: it is not a compiled \
+                 set; assessment aborted"
+                    .to_string(),
+            );
             return false;
         }
         // The parent's attributes are behind; none of them is this element's.
