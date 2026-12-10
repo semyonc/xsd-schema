@@ -97,6 +97,23 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   its code), when every expression is also evaluated twice through a session
   at the same instant: 7,955 tests in 23 sessions, 7,368 values and 587
   errors.
+- `DomNavigator::name_ids`, a provided method that gives the current node's
+  name as ids of a name table (`namespace::QNameIds`: the table, the local
+  name, the namespace URI and the prefix; `QNameIds::intern` makes one from
+  strings), or `None`, the default, which leaves a navigator as it was.
+  `BufferDocNavigator` answers for elements, attributes and namespace nodes,
+  with the table its document was built over. When a node's table is the very
+  table of the expression's static context, compared by address, the name
+  test of a path step compares the ids instead of the strings, with the same
+  result; over another table, or through a navigator that does not answer,
+  it compares the strings. This is for a host that keeps one name table for
+  its documents and its expressions, and the gain is on a step that tests
+  many nodes only: in a release build with `xsd11`, `count(order/item)` from
+  the root of a document of 10,000 `order` and 29,975 `item` elements
+  executes 25.4 million instructions instead of 29.6 million, and
+  `count(order/item/@sku)` 54.1 million instead of 62.7 million (medians of
+  five runs); a step from one node to its few children or attributes
+  (`@sku`, `self::item`, `count(../item)`) gains 3 % or less.
 
 ### Changed
 

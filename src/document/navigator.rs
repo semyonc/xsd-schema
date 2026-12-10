@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::ids::{NameId, SimpleTypeKey, TypeKey};
+use crate::namespace::{well_known, QNameIds};
 use crate::navigator::{
     DomNavigator, DomNodeType, NamespaceAxisScope, NavigatorError, TypedValue, XmlNodeOrder,
 };
@@ -1133,6 +1134,33 @@ impl<'a> DomNavigator for BufferDocNavigator<'a> {
             }
             NodeType::ProcessingInstruction => self.doc.strings.get(node.value),
             _ => "",
+        }
+    }
+
+    /// The ids of an element's or attribute's name as the document keeps them,
+    /// and a namespace node's prefix, in no namespace and with no prefix; in
+    /// the table the document was built over. `None` for other nodes.
+    fn name_ids(&self) -> Option<QNameIds<'_>> {
+        if self.is_on_namespace() {
+            return Some(QNameIds {
+                names: self.doc.names,
+                local_name: self.ns_node().prefix,
+                namespace_uri: well_known::EMPTY,
+                prefix: well_known::EMPTY,
+            });
+        }
+        let node = self.node();
+        match node.node_type() {
+            NodeType::Element | NodeType::Attribute => {
+                let qname = self.doc.qname_table.get(node.value);
+                Some(QNameIds {
+                    names: self.doc.names,
+                    local_name: qname.local_name,
+                    namespace_uri: qname.namespace_uri,
+                    prefix: qname.prefix,
+                })
+            }
+            _ => None,
         }
     }
 

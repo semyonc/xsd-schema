@@ -2567,3 +2567,587 @@ fn name_test_steps_select_what_name_predicates_select() {
     }
     assert!(selected > 30, "{selected}");
 }
+
+// ── Name tests over names a navigator may give as ids ───────────────────────
+
+/// A navigator that wraps another and keeps every provided method of
+/// `DomNavigator` at its default, as a host navigator written against an
+/// earlier version of the trait does.
+#[derive(Clone)]
+struct DefaultsOnly<N>(N);
+
+impl<N: DomNavigator> DomNavigator for DefaultsOnly<N> {
+    fn is_same_position(&self, other: &Self) -> bool {
+        self.0.is_same_position(&other.0)
+    }
+    fn compare_position(&self, other: &Self) -> crate::navigator::XmlNodeOrder {
+        self.0.compare_position(&other.0)
+    }
+    fn move_to(&mut self, other: &Self) -> bool {
+        self.0.move_to(&other.0)
+    }
+    fn move_to_root(&mut self) {
+        self.0.move_to_root()
+    }
+    fn move_to_parent(&mut self) -> bool {
+        self.0.move_to_parent()
+    }
+    fn move_to_first_child(&mut self) -> bool {
+        self.0.move_to_first_child()
+    }
+    fn move_to_next_sibling(&mut self) -> bool {
+        self.0.move_to_next_sibling()
+    }
+    fn move_to_prev_sibling(&mut self) -> bool {
+        self.0.move_to_prev_sibling()
+    }
+    fn move_to_first_attribute(&mut self) -> bool {
+        self.0.move_to_first_attribute()
+    }
+    fn move_to_next_attribute(&mut self) -> bool {
+        self.0.move_to_next_attribute()
+    }
+    fn move_to_first_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+        self.0.move_to_first_namespace(scope)
+    }
+    fn move_to_next_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+        self.0.move_to_next_namespace(scope)
+    }
+    fn move_to_following(&mut self, kind: DomNodeType, end: Option<&Self>) -> bool {
+        self.0.move_to_following(kind, end.map(|end| &end.0))
+    }
+    fn node_type(&self) -> DomNodeType {
+        self.0.node_type()
+    }
+    fn local_name(&self) -> &str {
+        self.0.local_name()
+    }
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn namespace_uri(&self) -> &str {
+        self.0.namespace_uri()
+    }
+    fn prefix(&self) -> &str {
+        self.0.prefix()
+    }
+    fn value(&self) -> String {
+        self.0.value()
+    }
+    fn base_uri(&self) -> &str {
+        self.0.base_uri()
+    }
+    fn schema_type(&self) -> Option<crate::ids::SimpleTypeKey> {
+        self.0.schema_type()
+    }
+    fn typed_value(&self) -> crate::navigator::TypedValue {
+        self.0.typed_value()
+    }
+}
+
+/// Path steps by name over `NAME_TEST_DOC`, with `d`, `p`, `q` and `z` bound
+/// as in the document: every axis, every kind of name test, and the
+/// namespace axis, whose principal node kind is namespace.
+const NAME_STEPS: [&str; 34] = [
+    "//item",
+    "//d:item",
+    "//p:item",
+    "//*:item",
+    "//p:*",
+    "//d:name",
+    "//@id",
+    "//@p:id",
+    "//@*:a",
+    "//@q:*",
+    "//z:a/@z:a",
+    "//d:name/ancestor-or-self::d:*",
+    "//d:name/ancestor::d:item",
+    "//node()/self::d:item",
+    "//d:item/following::p:item",
+    "//p:item/preceding::d:name",
+    "//d:item/following-sibling::p:item",
+    "//p:item/preceding-sibling::d:item",
+    "//d:item/parent::d:r",
+    "/descendant-or-self::d:r/d:item/d:name",
+    "//element(d:item)",
+    "//attribute(p:id)",
+    "//namespace::p",
+    "//*/namespace::*:z",
+    "//namespace::xml",
+    "//d:r/namespace::p",
+    "//d:r/namespace::*:p",
+    "//d:r/namespace::xml",
+    "//d:r/namespace::*",
+    "//d:r/namespace::q:*",
+    "//d:r/namespace::q:p",
+    "//d:r/namespace::p/self::p",
+    "//d:r/namespace::p/self::node()",
+    "//d:item/name",
+];
+
+/// A context over `names` with the prefixes of `NAME_STEPS` bound.
+fn name_steps_context(names: &NameTable) -> XPathContext<'_> {
+    use crate::namespace::context::NamespaceContextSnapshot;
+    XPathContext::new(names).with_namespaces(NamespaceContextSnapshot {
+        default_ns: None,
+        bindings: vec![
+            (names.add("d"), names.add("urn:d")),
+            (names.add("p"), names.add("urn:p")),
+            (names.add("q"), names.add("urn:p")),
+            (names.add("z"), names.add("urn:z")),
+            (names.add("a"), names.add("urn:a")),
+        ],
+    })
+}
+
+/// What `step` selects from `nav`, in order: each node's kind, name and string
+/// value.
+fn selected_by<N: DomNavigator>(ctx: &XPathContext<'_>, nav: N, step: &str) -> String {
+    use crate::xpath::api::XPathExpr;
+    let compiled = XPathExpr::compile(step, ctx).unwrap_or_else(|e| panic!("{step}: {e}"));
+    let value = compiled
+        .evaluator(ctx)
+        .run_with_node(nav)
+        .unwrap_or_else(|e| panic!("{step}: {e}"));
+    value
+        .into_vec()
+        .iter()
+        .map(|item| match item {
+            XmlItem::Node(node) => format!(
+                "{:?} {{{}}}{} {:?}",
+                node.node_type(),
+                node.namespace_uri(),
+                node.name(),
+                node.value()
+            ),
+            XmlItem::Atomic(atomic) => atomic.to_string_value(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A buffer document of `text` over `names`.
+fn buffer_over<'a>(
+    arena: &'a bumpalo::Bump,
+    names: &'a NameTable,
+    text: &str,
+) -> crate::document::BufferDocument<'a> {
+    crate::document::BufferDocumentBuilder::new(
+        arena,
+        names,
+        None,
+        crate::document::BufferDocumentOptions::default(),
+    )
+    .expect("builder")
+    .build_bytes(text.as_bytes())
+    .expect("parse xml")
+}
+
+/// A navigator that keeps the trait's defaults selects by name what the
+/// navigator it wraps selects; a buffer document over the context's table
+/// and one over a table of its own select the same.
+#[test]
+fn a_navigator_that_keeps_the_defaults_selects_the_same_nodes_by_name() {
+    let names = NameTable::new();
+    let ctx = name_steps_context(&names);
+    let arena = bumpalo::Bump::new();
+    let shared = buffer_over(&arena, &names, NAME_TEST_DOC);
+    let own_names = NameTable::new();
+    let own = buffer_over(&arena, &own_names, NAME_TEST_DOC);
+    let doc = roxmltree::Document::parse(NAME_TEST_DOC).expect("parse xml");
+    let mut nonempty = 0;
+    for step in NAME_STEPS {
+        let roxml = selected_by(&ctx, RoXmlNavigator::new(&doc), step);
+        let buffer_root = crate::document::BufferDocNavigator::new(&shared, shared.root());
+        let buffered = selected_by(&ctx, buffer_root.clone(), step);
+        let plain = selected_by(&ctx, DefaultsOnly(buffer_root), step);
+        let foreign = selected_by(
+            &ctx,
+            crate::document::BufferDocNavigator::new(&own, own.root()),
+            step,
+        );
+        // The order of namespace nodes is implementation-dependent.
+        let sorted = |text: &str| {
+            let mut items: Vec<String> = text.split(", ").map(str::to_string).collect();
+            items.sort();
+            items
+        };
+        assert_eq!(
+            sorted(&buffered),
+            sorted(&roxml),
+            "{step}: buffer and roxmltree"
+        );
+        assert_eq!(plain, buffered, "{step}: defaults only");
+        assert_eq!(foreign, buffered, "{step}: a table of its own");
+        nonempty += usize::from(!buffered.is_empty());
+    }
+    assert_eq!(nonempty, 30);
+}
+
+/// The namespace axis selects namespace nodes by prefix (the name of a
+/// namespace node is its prefix, in no namespace); a name test in a
+/// namespace selects none, and the self axis, whose principal node kind is
+/// element, selects no namespace node by name.
+#[test]
+fn the_namespace_axis_selects_by_prefix_through_every_navigator() {
+    let names = NameTable::new();
+    let ctx = name_steps_context(&names);
+    let arena = bumpalo::Bump::new();
+    let buffer = buffer_over(&arena, &names, NAME_TEST_DOC);
+    let doc = roxmltree::Document::parse(NAME_TEST_DOC).expect("parse xml");
+    let count = |step: &str| {
+        let expr = format!("count({step})");
+        let root = crate::document::BufferDocNavigator::new(&buffer, buffer.root());
+        let buffered = selected_by(&ctx, root.clone(), &expr);
+        assert_eq!(
+            selected_by(&ctx, DefaultsOnly(root), &expr),
+            buffered,
+            "{step}"
+        );
+        assert_eq!(
+            selected_by(&ctx, RoXmlNavigator::new(&doc), &expr),
+            buffered,
+            "{step}"
+        );
+        buffered
+    };
+    for (step, expected) in [
+        ("//d:r/namespace::p", "1"),
+        ("//d:r/namespace::*:p", "1"),
+        ("//d:r/namespace::xml", "1"),
+        ("//d:r/namespace::*", "4"),
+        ("//d:r/namespace::q:*", "0"),
+        ("//d:r/namespace::q:p", "0"),
+        ("//d:r/namespace::d:p", "0"),
+        ("//d:r/namespace::p/self::p", "0"),
+        ("//d:r/namespace::p/self::*:p", "0"),
+        ("//d:r/namespace::p/self::node()", "1"),
+        ("//namespace::z", "2"),
+        ("//namespace::xml", "9"),
+    ] {
+        assert_eq!(count(step), expected, "{step}");
+    }
+}
+
+/// An id is a number in one table: a document over one table and an
+/// expression over another, where the document's id of `b` is the
+/// expression's id of `a` and the other way round, select by the strings.
+#[test]
+fn equal_ids_of_two_tables_name_different_names() {
+    let expression_names = NameTable::new();
+    let document_names = NameTable::new();
+    assert_eq!(expression_names.add("a"), document_names.add("b"));
+    assert_eq!(expression_names.add("b"), document_names.add("a"));
+    let text = r#"<r xmlns:a="urn:a" xmlns:b="urn:b"><a a="1">A</a><b b="2">B</b><a:x/></r>"#;
+    let arena = bumpalo::Bump::new();
+    let buffer = buffer_over(&arena, &document_names, text);
+    let doc = roxmltree::Document::parse(text).expect("parse xml");
+    let ctx = name_steps_context(&expression_names);
+    for (step, expected) in [
+        ("//a", r#"Element {}a "A""#),
+        ("//b", r#"Element {}b "B""#),
+        ("//@a", r#"Attribute {}a "1""#),
+        ("//@b", r#"Attribute {}b "2""#),
+        ("//r/namespace::a", r#"Namespace {}a "urn:a""#),
+        ("//r/namespace::b", r#"Namespace {}b "urn:b""#),
+        ("//*:a", r#"Element {}a "A""#),
+        ("//a:*", r#"Element {urn:a}a:x """#),
+        ("//a/self::a", r#"Element {}a "A""#),
+    ] {
+        let root = crate::document::BufferDocNavigator::new(&buffer, buffer.root());
+        let buffered = selected_by(&ctx, root.clone(), step);
+        assert_eq!(buffered, expected, "{step}");
+        assert_eq!(
+            selected_by(&ctx, DefaultsOnly(root), step),
+            expected,
+            "{step}"
+        );
+        assert_eq!(
+            selected_by(&ctx, RoXmlNavigator::new(&doc), step),
+            expected,
+            "{step}"
+        );
+    }
+}
+
+/// A path step's node test is held by the axis iterators alone, and they
+/// hold an `XPathContext`, which is neither `Send` nor `Sync`: it borrows a
+/// host's function catalog and collation resolver, traits without those
+/// bounds. State kept per step therefore costs no public type an auto trait.
+/// These lines stop compiling if one of these types becomes `Send` or `Sync`
+/// (both impls apply and the call is ambiguous): then that state has to be
+/// looked at again.
+#[test]
+fn the_axis_iterators_are_neither_send_nor_sync() {
+    use crate::xpath::axis_iterators::{
+        AttributeAxis, ChildAxis, ChildOverDescendantsNodeIterator, DescendantNodeIterator,
+        FollowingNodeIterator, NamespaceAxis, PrecedingNodeIterator, SequentialAxisNodeIterator,
+        SpecialChildNodeIterator, SpecialDescendantNodeIterator,
+    };
+    trait AmbiguousIfSend<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+    trait AmbiguousIfSync<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+    // Over a navigator that is both, so that only the iterator decides.
+    type I = crate::xpath::iterator::VecNodeIterator<RoXmlNavigator<'static>>;
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    send::<I>();
+    sync::<I>();
+    macro_rules! neither {
+        ($($t:ty),* $(,)?) => {$(
+            <$t as AmbiguousIfSend<_>>::some_item();
+            <$t as AmbiguousIfSync<_>>::some_item();
+        )*};
+    }
+    neither!(
+        XPathContext<'static>,
+        SequentialAxisNodeIterator<'static, I, ChildAxis>,
+        SequentialAxisNodeIterator<'static, I, AttributeAxis>,
+        SequentialAxisNodeIterator<'static, I, NamespaceAxis>,
+        SpecialChildNodeIterator<'static, I>,
+        DescendantNodeIterator<'static, I>,
+        SpecialDescendantNodeIterator<'static, I>,
+        ChildOverDescendantsNodeIterator<'static, I>,
+        FollowingNodeIterator<'static, I>,
+        PrecedingNodeIterator<'static, I>,
+    );
+}
+
+/// The buffer navigator gives the name of an element, an attribute and a
+/// namespace node as ids of the table its document was built over: the ids of
+/// the strings it gives. Other nodes have no name a name test selects.
+#[test]
+fn the_buffer_navigator_gives_the_name_ids_of_elements_attributes_and_namespace_nodes() {
+    use crate::namespace::well_known;
+    let check = |label: &str, buffer: &crate::document::BufferDocument<'_>, table: &NameTable| {
+        let mut named = 0;
+        for nav in every_node(&crate::document::BufferDocNavigator::new(
+            buffer,
+            buffer.root(),
+        )) {
+            let ids = nav.name_ids();
+            let at = format!("{label}: {:?} {}", nav.node_type(), nav.name());
+            match nav.node_type() {
+                DomNodeType::Element | DomNodeType::Attribute | DomNodeType::Namespace => {
+                    let ids = ids.unwrap_or_else(|| panic!("{at}: no ids"));
+                    assert!(std::ptr::eq(ids.names, table), "{at}");
+                    assert_eq!(table.resolve_ref(ids.local_name), nav.local_name(), "{at}");
+                    assert_eq!(
+                        table.resolve_ref(ids.namespace_uri),
+                        nav.namespace_uri(),
+                        "{at}"
+                    );
+                    assert_eq!(table.resolve_ref(ids.prefix), nav.prefix(), "{at}");
+                    if nav.node_type() == DomNodeType::Namespace {
+                        assert_eq!(ids.namespace_uri, well_known::EMPTY, "{at}");
+                        assert_eq!(ids.prefix, well_known::EMPTY, "{at}");
+                    }
+                    named += 1;
+                }
+                _ => assert!(ids.is_none(), "{at}"),
+            }
+        }
+        named
+    };
+    let arena = bumpalo::Bump::new();
+    let names = NameTable::new();
+    let buffer = buffer_over(&arena, &names, NAME_TEST_DOC);
+    let named = check("own table", &buffer, &names);
+    // 9 elements, 7 attributes, 36 namespace nodes.
+    assert_eq!(named, 52);
+
+    // A document built with a schema set is over the set's table.
+    let schema_set = crate::schema::SchemaSet::new();
+    let unused = NameTable::new();
+    let buffer = crate::document::BufferDocumentBuilder::new(
+        &arena,
+        &unused,
+        Some(&schema_set),
+        crate::document::BufferDocumentOptions::default(),
+    )
+    .expect("builder")
+    .build_bytes(NAME_TEST_DOC.as_bytes())
+    .expect("parse xml");
+    assert_eq!(check("schema set", &buffer, &schema_set.name_table), named);
+
+    // A roxmltree navigator keeps the default.
+    let doc = roxmltree::Document::parse(NAME_TEST_DOC).expect("parse xml");
+    assert!(every_node(&RoXmlNavigator::new(&doc))
+        .iter()
+        .all(|nav| nav.name_ids().is_none()));
+
+    let item = crate::namespace::QNameIds::intern(&names, "item", "urn:d", "");
+    let shown = format!("{item:?}");
+    assert!(
+        shown.contains("\"item\"") && shown.contains("\"urn:d\""),
+        "{shown}"
+    );
+}
+
+/// A navigator that counts how often a node's name is read as strings and as
+/// ids. With `other`, it gives its ids as ids of that table, and wrong: one
+/// more than the ids of its strings.
+#[derive(Clone)]
+struct NameReads<'c, N> {
+    nav: N,
+    other: Option<&'c NameTable>,
+    strings: &'c std::cell::Cell<usize>,
+    ids: &'c std::cell::Cell<usize>,
+}
+
+impl<N: DomNavigator> DomNavigator for NameReads<'_, N> {
+    fn is_same_position(&self, other: &Self) -> bool {
+        self.nav.is_same_position(&other.nav)
+    }
+    fn compare_position(&self, other: &Self) -> crate::navigator::XmlNodeOrder {
+        self.nav.compare_position(&other.nav)
+    }
+    fn move_to(&mut self, other: &Self) -> bool {
+        self.nav.move_to(&other.nav)
+    }
+    fn move_to_root(&mut self) {
+        self.nav.move_to_root()
+    }
+    fn move_to_parent(&mut self) -> bool {
+        self.nav.move_to_parent()
+    }
+    fn move_to_first_child(&mut self) -> bool {
+        self.nav.move_to_first_child()
+    }
+    fn move_to_next_sibling(&mut self) -> bool {
+        self.nav.move_to_next_sibling()
+    }
+    fn move_to_prev_sibling(&mut self) -> bool {
+        self.nav.move_to_prev_sibling()
+    }
+    fn move_to_first_attribute(&mut self) -> bool {
+        self.nav.move_to_first_attribute()
+    }
+    fn move_to_next_attribute(&mut self) -> bool {
+        self.nav.move_to_next_attribute()
+    }
+    fn move_to_first_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+        self.nav.move_to_first_namespace(scope)
+    }
+    fn move_to_next_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+        self.nav.move_to_next_namespace(scope)
+    }
+    fn move_to_following(&mut self, kind: DomNodeType, end: Option<&Self>) -> bool {
+        self.nav.move_to_following(kind, end.map(|end| &end.nav))
+    }
+    fn node_type(&self) -> DomNodeType {
+        self.nav.node_type()
+    }
+    fn local_name(&self) -> &str {
+        self.strings.set(self.strings.get() + 1);
+        self.nav.local_name()
+    }
+    fn name(&self) -> &str {
+        self.nav.name()
+    }
+    fn namespace_uri(&self) -> &str {
+        self.strings.set(self.strings.get() + 1);
+        self.nav.namespace_uri()
+    }
+    fn prefix(&self) -> &str {
+        self.nav.prefix()
+    }
+    fn name_ids(&self) -> Option<crate::namespace::QNameIds<'_>> {
+        self.ids.set(self.ids.get() + 1);
+        let ids = self.nav.name_ids()?;
+        Some(match self.other {
+            None => ids,
+            Some(other) => crate::namespace::QNameIds {
+                names: other,
+                local_name: crate::ids::NameId(ids.local_name.0 + 1),
+                namespace_uri: crate::ids::NameId(ids.namespace_uri.0 + 1),
+                prefix: ids.prefix,
+            },
+        })
+    }
+    fn value(&self) -> String {
+        self.nav.value()
+    }
+    fn base_uri(&self) -> &str {
+        self.nav.base_uri()
+    }
+    fn schema_type(&self) -> Option<crate::ids::SimpleTypeKey> {
+        self.nav.schema_type()
+    }
+    fn typed_value(&self) -> crate::navigator::TypedValue {
+        self.nav.typed_value()
+    }
+}
+
+/// A step compares ids when the node's table is the very table of the
+/// expression: no string of a node's name is read. Ids that come with
+/// another table, even ids that would name other names there, are never
+/// compared: the step reads the strings, and asks for ids only once.
+#[test]
+fn a_step_compares_ids_of_its_own_table_and_strings_otherwise() {
+    let names = NameTable::new();
+    let ctx = name_steps_context(&names);
+    let arena = bumpalo::Bump::new();
+    let buffer = buffer_over(&arena, &names, NAME_TEST_DOC);
+    let other = NameTable::new();
+    let strings = std::cell::Cell::new(0);
+    let ids = std::cell::Cell::new(0);
+    // Each step asks once: the descendant step, and the attribute or
+    // namespace step from the one `r` it selects.
+    for (step, count, steps) in [
+        ("count(/descendant::d:item)", "1", 1),
+        ("count(/descendant::*:item)", "3", 1),
+        ("count(/descendant::p:*)", "2", 1),
+        ("count(/descendant::d:r/attribute::p:a)", "1", 2),
+        ("count(/descendant::d:r/namespace::q)", "1", 2),
+    ] {
+        for (label, table) in [("own table", None), ("other table", Some(&other))] {
+            strings.set(0);
+            ids.set(0);
+            let nav = NameReads {
+                nav: crate::document::BufferDocNavigator::new(&buffer, buffer.root()),
+                other: table,
+                strings: &strings,
+                ids: &ids,
+            };
+            assert_eq!(selected_by(&ctx, nav, step), count, "{label} {step}");
+            match table {
+                None => {
+                    assert_eq!(strings.get(), 0, "{label} {step}: strings read");
+                    assert!(ids.get() > 0, "{label} {step}: no ids read");
+                }
+                Some(_) => {
+                    assert!(strings.get() > 0, "{label} {step}: no strings read");
+                    assert_eq!(ids.get(), steps, "{label} {step}: ids asked for");
+                }
+            }
+        }
+    }
+
+    // Every step selects what the buffer navigator selects.
+    for step in NAME_STEPS {
+        let root = crate::document::BufferDocNavigator::new(&buffer, buffer.root());
+        let expected = selected_by(&ctx, root.clone(), step);
+        for table in [None, Some(&other)] {
+            let nav = NameReads {
+                nav: root.clone(),
+                other: table,
+                strings: &strings,
+                ids: &ids,
+            };
+            assert_eq!(
+                selected_by(&ctx, nav, step),
+                expected,
+                "{step}, {}",
+                table.is_some()
+            );
+        }
+    }
+}

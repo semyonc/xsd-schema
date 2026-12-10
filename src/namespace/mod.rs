@@ -14,7 +14,9 @@ pub mod table;
 
 // Re-exports
 pub use context::{NamespaceContext, NamespaceContextSnapshot, NamespaceScope};
-pub use qname::{is_ncname, parse_qname, parse_qname_with_snapshot, QNameError, QualifiedName};
+pub use qname::{
+    is_ncname, parse_qname, parse_qname_with_snapshot, QNameError, QNameIds, QualifiedName,
+};
 pub use table::{
     well_known, NameTable, XMLNS_NAMESPACE, XML_NAMESPACE, XSI_NAMESPACE, XS_NAMESPACE,
 };

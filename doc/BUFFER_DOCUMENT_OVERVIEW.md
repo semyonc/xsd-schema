@@ -279,6 +279,18 @@ Schema binding assignment is performed by an external driver
 (`SchemaValidator` / `ValidationRuntime`), not by the builder itself —
 the document module stays free of validation logic.
 
+### Names as ids
+
+A document keeps every element and attribute name as ids of the name table
+it was built over: `BufferDocument::names`, the schema set's table for a
+document built with one, the `names` given to the builder otherwise.
+`BufferDocNavigator` gives a node's name as those ids through
+`DomNavigator::name_ids` (a `namespace::QNameIds`), for elements, attributes
+and namespace nodes, whose name is their prefix. A host that compiles its
+expressions over the same table has the name tests of their path steps
+compare the ids instead of the strings; over another table they compare the
+strings, with the same result.
+
 ---
 
 ## Serialization
