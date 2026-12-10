@@ -1026,6 +1026,12 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// where the builder takes an element's declarations; the attributes are
     /// then read again, each added as it is read, its value borrowed.
     ///
+    /// An attribute is added only with the prefix the namespace fixup bound to
+    /// its own namespace URI: the second reading ends at the first place where
+    /// it reaches no attribute, or one in another namespace than the first
+    /// reading found there, so a source whose attributes change between the
+    /// two readings loses attributes but never names one wrongly.
+    ///
     /// When the source gives its names as ids of the builder's own table,
     /// asked with that table ([`DomNavigator::name_ids`]), the names go in as
     /// those ids and are not looked up again. Ids of any other table, from a
@@ -1087,11 +1093,14 @@ impl<'a> BufferDocumentBuilder<'a> {
             }
         };
         if has_attributes {
-            // The attributes again, now to add them. A source that no longer
-            // reaches one ends them there: what it cannot reach is not copied,
-            // and the element is never read as one.
+            // The attributes again, now to add them. `prefix` is bound to
+            // `namespace`, the namespace of the attribute the first reading
+            // found here. A source that no longer reaches an attribute here,
+            // or reaches one in another namespace, ends them: what it cannot
+            // reach is not copied, the element is never read as one, and no
+            // attribute is stored with a prefix bound to another namespace.
             let mut attr = nav.clone();
-            for (index, (prefix, _)) in names.iter().enumerate() {
+            for (index, (prefix, namespace)) in names.iter().enumerate() {
                 let reached = if index == 0 {
                     attr.move_to_first_attribute()
                 } else {
@@ -1103,6 +1112,9 @@ impl<'a> BufferDocumentBuilder<'a> {
                 let value = attr.value_ref();
                 let attr_ref = match attr.name_ids(table).filter(|ids| ptr::eq(ids.names, table)) {
                     Some(ids) => {
+                        if table.try_resolve_ref(ids.namespace_uri) != Some(namespace.as_str()) {
+                            break;
+                        }
                         // The fixup may store the attribute with another prefix.
                         let ids = if table.try_resolve_ref(ids.prefix) == Some(prefix.as_str()) {
                             ids
@@ -1115,7 +1127,11 @@ impl<'a> BufferDocumentBuilder<'a> {
                         self.attribute_interned(ids, &value)?
                     }
                     None => {
-                        self.attribute(attr.local_name(), attr.namespace_uri(), prefix, &value)?
+                        let uri = attr.namespace_uri();
+                        if uri != namespace {
+                            break;
+                        }
+                        self.attribute(attr.local_name(), uri, prefix, &value)?
                     }
                 };
                 if mode == Annotate::Preserve {
@@ -2053,13 +2069,27 @@ mod tests {
 
     impl CopySource for IgnoresTheTable<'_> {}
 
-    /// A buffer navigator whose attributes are not all there the second time
-    /// they are read: every second `move_to_first_attribute` finds none or,
-    /// with `first_only`, only the first.
+    /// How a [`FlakyAttributes`] reads an element's attributes, counting every
+    /// `move_to_first_attribute` of the copy.
+    #[derive(Clone, Copy, Debug)]
+    enum Reading {
+        /// Every second reading finds none.
+        NoneTheSecondTime,
+        /// Every second reading finds only the first.
+        FirstOnlyTheSecondTime,
+        /// Every odd reading starts at the second attribute, every even one at
+        /// the first.
+        Shifted,
+        /// Every even reading starts at the second attribute.
+        Unshift,
+    }
+
+    /// A buffer navigator whose attributes are not the same each time they
+    /// are read (see [`Reading`]).
     #[derive(Clone)]
     struct FlakyAttributes<'d> {
         nav: BufferDocNavigator<'d>,
-        first_only: bool,
+        reading: Reading,
         reads: &'d std::cell::Cell<u32>,
         /// This reading stops after the first attribute.
         short: bool,
@@ -2092,12 +2122,18 @@ mod tests {
         }
         fn move_to_first_attribute(&mut self) -> bool {
             self.reads.set(self.reads.get() + 1);
-            let second = self.reads.get().is_multiple_of(2);
-            if second && !self.first_only {
-                return false;
-            }
-            self.short = second;
-            self.nav.move_to_first_attribute()
+            let even = self.reads.get().is_multiple_of(2);
+            self.short = false;
+            let skip_first = match (self.reading, even) {
+                (Reading::NoneTheSecondTime, true) => return false,
+                (Reading::FirstOnlyTheSecondTime, true) => {
+                    self.short = true;
+                    false
+                }
+                (Reading::Shifted, false) | (Reading::Unshift, true) => true,
+                _ => false,
+            };
+            self.nav.move_to_first_attribute() && (!skip_first || self.nav.move_to_next_attribute())
         }
         fn move_to_next_attribute(&mut self) -> bool {
             !self.short && self.nav.move_to_next_attribute()
@@ -2165,27 +2201,89 @@ mod tests {
                 r#"<p:a xmlns:p="urn:p" p:a="1"><p:a p:a="2"/><a a="4"/></p:a>"#,
             ),
         ] {
-            for (first_only, expected) in [(false, none), (true, first_only)] {
-                let arena = Bump::new();
-                let names = NameTable::new();
-                let doc = parse(source, &arena, &names);
-                let reads = std::cell::Cell::new(0);
-                let flaky = FlakyAttributes {
-                    nav: element_at(&doc, &[0]),
-                    first_only,
-                    reads: &reads,
-                    short: false,
+            for (reading, expected) in [
+                (Reading::NoneTheSecondTime, none),
+                (Reading::FirstOnlyTheSecondTime, first_only),
+            ] {
+                let got = flaky_copy(source, reading, CopyOptions::default());
+                assert_eq!(got, Ok(expected.to_string()), "{source}, {reading:?}");
+            }
+        }
+    }
+
+    /// `source`'s document element copied from a [`FlakyAttributes`] that
+    /// reads as `reading`, serialized.
+    fn flaky_copy(source: &str, reading: Reading, opts: CopyOptions) -> Result<String, String> {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let doc = parse(source, &arena, &names);
+        let reads = std::cell::Cell::new(0);
+        let flaky = FlakyAttributes {
+            nav: element_at(&doc, &[0]),
+            reading,
+            reads: &reads,
+            short: false,
+        };
+        let mut builder = new_builder(&arena, &names);
+        builder.copy_subtree(&flaky, opts).expect("copies");
+        let copy = builder.finalize().expect("finalizes");
+        serialize::to_string(&copy.create_navigator(), &Default::default())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// When the second reading reaches other attributes than the first, at the
+    /// same places, an attribute is added only with a prefix bound to its own
+    /// namespace: the copy serializes, and holds attributes of the source,
+    /// rightly named.
+    #[test]
+    fn attributes_a_source_reads_in_another_order_keep_their_namespaces() {
+        // The copies when the source reads shifted and unshifted, each with
+        // namespaces preserved and not.
+        for (source, expected) in [
+            (r#"<a a="01"><a a="02"/></a>"#, [r#"<a><a/></a>"#; 4]),
+            (
+                r#"<p:a xmlns:p="urn:p" p:a="1"><p:a p:a="2" a="3"/><a a="4" p:a="5"/></p:a>"#,
+                [r#"<p:a xmlns:p="urn:p"><p:a/><a/></p:a>"#; 4],
+            ),
+            (
+                r#"<r x="1" y="2">t<s z="3">u</s></r>"#,
+                [
+                    r#"<r x="1">t<s>u</s></r>"#,
+                    r#"<r x="1">t<s>u</s></r>"#,
+                    r#"<r y="2">t<s>u</s></r>"#,
+                    r#"<r y="2">t<s>u</s></r>"#,
+                ],
+            ),
+            (
+                r#"<e xmlns:p="urn:p" xmlns:q="urn:q" a="1" p:b="2" q:c="3"><f q:c="4" a="5" p:b="6"/></e>"#,
+                [r#"<e xmlns:p="urn:p" xmlns:q="urn:q"><f/></e>"#; 4],
+            ),
+            (
+                r#"<e xmlns:p="urn:p"><f xmlns:p="urn:q" p:x="1" b="2"/><g b="3" p:x="4"/></e>"#,
+                [
+                    r#"<e xmlns:p="urn:p"><f xmlns:p="urn:q"/><g/></e>"#,
+                    r#"<e><f xmlns:p="urn:q"/><g xmlns:p="urn:p"/></e>"#,
+                    r#"<e xmlns:p="urn:p"><f xmlns:p="urn:q"/><g/></e>"#,
+                    r#"<e><f/><g xmlns:p="urn:p"/></e>"#,
+                ],
+            ),
+        ] {
+            let cases = [Reading::Shifted, Reading::Unshift]
+                .into_iter()
+                .flat_map(|reading| {
+                    [CopyNamespaces::Preserve, CopyNamespaces::NoPreserve]
+                        .map(|namespaces| (reading, namespaces))
+                });
+            for ((reading, namespaces), expected) in cases.zip(expected) {
+                let opts = CopyOptions {
+                    namespaces,
+                    ..CopyOptions::default()
                 };
-                let mut builder = new_builder(&arena, &names);
-                builder
-                    .copy_subtree(&flaky, CopyOptions::default())
-                    .expect("copies");
-                let copy = builder.finalize().expect("finalizes");
-                let got = serialize::to_string(&copy.create_navigator(), &Default::default());
+                let got = flaky_copy(source, reading, opts);
                 assert_eq!(
-                    got.as_deref().map_err(|e| format!("{e:?}")),
-                    Ok(expected),
-                    "{source}, first only: {first_only}"
+                    got,
+                    Ok(expected.to_string()),
+                    "{source}, {reading:?}, {namespaces:?}"
                 );
             }
         }
