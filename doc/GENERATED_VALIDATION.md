@@ -757,7 +757,7 @@ documents of that table, all of which the tables answer `Valid`:
 | Compiling the `SchemaSet` | 0.04–0.06 ms | 13.2–13.3 ms | 2.8–2.9 ms | 29.3–29.8 ms |
 | `Plan::build_for_roots`, one root | 0.03–0.05 ms | 152–153 ms | 2.5 ms | 15.1–15.3 ms |
 | Pattern steps with a table | 0 | 85 | 30 | 0 |
-| Heap the plan holds | 1.6 KB | 1.62 MB | 0.23 MB | 1.06 MB |
+| Heap the plan holds | 0.6 KB | 1.01 MB | 0.14 MB | 0.73 MB |
 | Heap at its highest while the plan is built, above the start | 16 KB | 7.5 MB | 1.07 MB | 3.2 MB |
 | Heap the compiled set holds, for comparison | 0.11 MB | 15.3 MB | 1.50 MB | 13.5 MB |
 | Small document | 53 B | 12 KB | 5.8 KB | 19.6 KB |
@@ -787,7 +787,8 @@ from instruction counts (`/usr/bin/time -l`, the difference between a process
 that runs the operation a number of times and one that runs it none), which
 decide where two times are within a few percent. `Plan::build`, every global
 element, costs the same as `build_for_roots` for these schemas (within 1 % of
-instructions) and its plan answers as fast.
+instructions), its plan answers as fast, and it holds at most 13 KB more (the
+entries of UBL's 1,621 global elements).
 
 So a plan of one of these schemas has paid for itself after about a hundred
 documents the size of an invoice, or some 600 for NF-e, whose build takes more

@@ -73,7 +73,7 @@ impl Plan {
     /// Validation* measures (section "A plan built at start-up"), in a
     /// release build, it took from half the set's compile time to more than
     /// ten times it (2.5 ms for FatturaPA 1.2, 15 ms for UBL 2.1 Invoice,
-    /// 153 ms for NF-e 4.00), the plan held 0.23 to 1.62 MB, and it had paid
+    /// 153 ms for NF-e 4.00), the plan held 0.14 to 1.01 MB, and it had paid
     /// for itself after 79 to 624 documents the size of an invoice, or 2 to 9
     /// large ones. [`build_for_roots`](Self::build_for_roots) of one root cost
     /// the same there.
@@ -150,7 +150,14 @@ impl Plan {
         check(self.data.as_ref(), document, scratch)
     }
 
-    fn wrap((data, report): (PlanData, BuildReport)) -> (Plan, PlanReport) {
+    fn wrap((mut data, report): (PlanData, BuildReport)) -> (Plan, PlanReport) {
+        // The plan keeps what `check` reads (`PlanData::as_ref`), at its
+        // length: not the harness's `delegates`, and not the spare capacity
+        // of the builder's appends, which would make the plan of one root
+        // hold more than the plan of every global element. The builder's
+        // working tables are gone by now, so the build's peak is unchanged.
+        data.delegates = Vec::new();
+        data.shrink_to_fit();
         let report = PlanReport {
             uncovered: report.uncovered,
             patterns_refused: report.patterns_refused,
@@ -332,14 +339,15 @@ mod tests {
             .into_schema_set()
     }
 
-    /// The wrapper holds the builder's tables, whole: the wrapper changes no verdict.
+    /// The wrapper holds the builder's tables, every one `check` reads,
+    /// whole: the wrapper changes no verdict.
     #[test]
     fn the_tables_are_the_builders() {
         let set = set();
         let (plan, report) = Plan::build(&set).expect("plan");
         let (data, hidden) = build(&set);
         assert!(
-            plan.data == data,
+            plan.data.as_ref() == data.as_ref(),
             "{:?}",
             first_difference(&plan.data.as_ref(), &data.as_ref())
         );
@@ -350,10 +358,71 @@ mod tests {
         let (plan, _) = Plan::build_for_roots(&set, &[("urn:t", "b")]).expect("plan");
         let (data, _) = build_roots(&set, &[("urn:t".to_string(), "b".to_string())]).expect("plan");
         assert!(
-            plan.data == data,
+            plan.data.as_ref() == data.as_ref(),
             "{:?}",
             first_difference(&plan.data.as_ref(), &data.as_ref())
         );
+    }
+
+    /// The bytes of a plan's tables: (in use, allocated).
+    fn table_bytes(data: &PlanData) -> (usize, usize) {
+        fn add<T>(sum: &mut (usize, usize), v: &Vec<T>) {
+            sum.0 += v.len() * std::mem::size_of::<T>();
+            sum.1 += v.capacity() * std::mem::size_of::<T>();
+        }
+        let mut sum = (0, 0);
+        let d = data;
+        add(&mut sum, &d.namespaces);
+        add(&mut sum, &d.names);
+        add(&mut sum, &d.name_table);
+        add(&mut sum, &d.roots);
+        add(&mut sum, &d.globals);
+        add(&mut sum, &d.global_attrs);
+        add(&mut sum, &d.types);
+        add(&mut sum, &d.children);
+        add(&mut sum, &d.states);
+        add(&mut sum, &d.transitions);
+        add(&mut sum, &d.wilds);
+        add(&mut sum, &d.attr_wilds);
+        add(&mut sum, &d.wild_ns);
+        add(&mut sum, &d.attrs);
+        add(&mut sum, &d.uniques);
+        add(&mut sum, &d.xsi_sets);
+        add(&mut sum, &d.xsi_types);
+        add(&mut sum, &d.checks);
+        add(&mut sum, &d.bounds);
+        add(&mut sum, &d.enum_literals);
+        add(&mut sum, &d.members);
+        add(&mut sum, &d.literals);
+        add(&mut sum, &d.pattern_steps);
+        add(&mut sum, &d.patterns);
+        add(&mut sum, &d.pattern_trans);
+        add(&mut sum, &d.alphabets);
+        add(&mut sum, &d.excluded);
+        add(&mut sum, &d.bytes);
+        add(&mut sum, &d.delegates);
+        sum
+    }
+
+    /// A plan holds its tables at their length, and nothing `check` does
+    /// not read; so the plan of one root holds no more than the plan of
+    /// every global element, whose tables hold the root's.
+    #[test]
+    fn a_plan_holds_its_tables_and_no_spare_capacity() {
+        let set = set();
+        let (all, _) = Plan::build(&set).expect("plan");
+        let (one, _) = Plan::build_for_roots(&set, &[("urn:t", "a")]).expect("plan");
+        for plan in [&all, &one] {
+            let (used, allocated) = table_bytes(&plan.data);
+            assert_eq!(used, allocated);
+            assert!(plan.data.delegates.is_empty());
+        }
+        let (data, _) = build(&set);
+        assert!(
+            table_bytes(&data).0 < table_bytes(&data).1,
+            "the builder leaves spare capacity"
+        );
+        assert!(table_bytes(&one.data).1 <= table_bytes(&all.data).1);
     }
 
     /// The hidden builder's error text is what it was before the root test

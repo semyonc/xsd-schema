@@ -48,13 +48,15 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   the order given (`RootNotFound`), an XSD 1.1 set in a build without
   `xsd11` (`NeedsXsd11`), or a set whose processing returned an error
   (`ProcessingFailed`, see *Fixed*). A plan holds the tables the generator
-  builds for the same set, so it changes no verdict; it is `Send` and `Sync`,
-  and its `Debug` shows no tables. In 0.4.0 `plan-build` was the generator's
-  plan builder for this crate's tests and not a public API; it still brings
-  the dependency `regex-automata`. In a release build without `xsd11`,
-  building the plan took 2.5 ms for FatturaPA 1.2, 15 ms for UBL 2.1 Invoice
-  and 153 ms for NF-e 4.00, and the plan had paid for itself after 79 to 624
-  documents the size of an invoice, or 2 to 9 large ones ([Generated
+  builds for the same set, so it changes no verdict, at their length: 0.14 MB
+  for FatturaPA 1.2, 0.73 MB for UBL 2.1 Invoice, 1.01 MB for NF-e 4.00. It
+  is `Send` and `Sync`, and its `Debug` shows no tables. In 0.4.0
+  `plan-build` was the generator's plan builder for this crate's tests and
+  not a public API; it still brings the dependency `regex-automata`. In a
+  release build without `xsd11`, building the plan took 2.5 ms for
+  FatturaPA 1.2, 15 ms for UBL 2.1 Invoice and 153 ms for NF-e 4.00, and the
+  plan had paid for itself after 79 to 624 documents the size of an invoice,
+  or 2 to 9 large ones ([Generated
   Validation](doc/GENERATED_VALIDATION.md#a-plan-built-at-start-up), "What a
   plan costs", has the figures and how they were taken).
 - `DomNavigator::is_nilled`, a provided method: the XDM nilled property of the
