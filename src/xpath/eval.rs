@@ -129,6 +129,12 @@ pub fn eval_node<N: DomNavigator>(
                     });
                 }
             }
+            // An integer literal's value, parsed when the expression was bound.
+            if let ValueNode::Integer(_) = value_node {
+                if let Some(value) = arena.integer_literal(id) {
+                    return Ok(XPathValue::integer(value.clone()));
+                }
+            }
             // Convert ValueNode to XPathValue
             eval_value(value_node, ctx.static_context.mode())
         }

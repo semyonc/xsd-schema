@@ -7923,3 +7923,184 @@ mod the_node_test_of_a_step {
         );
     }
 }
+
+/// An integer literal evaluates to the integer its text denotes, at every
+/// evaluation, whatever happened to its node or its arena after the
+/// expression was bound.
+mod integer_literals {
+    use super::*;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::XPathMode;
+
+    type Nav = RoXmlNavigator<'static>;
+
+    /// The result of evaluating `root` of an arena already bound, as text, or
+    /// the error's code.
+    fn evaluate(arena: &AstArena, root: AstNodeId) -> String {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        let mut dynamic: DynamicContext<'_, Nav> = DynamicContext::new(&ctx, 0);
+        match eval_node(arena, root, &mut dynamic) {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => {
+                        format!("{:?} {}", atomic.type_code, atomic.to_string_value())
+                    }
+                    XmlItem::Node(_) => "node".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    /// An arena holding `literal` as an integer literal, bound; the literal's
+    /// id.
+    fn bound_literal(literal: &str) -> (AstArena, AstNodeId) {
+        let mut arena = AstArena::new();
+        let id = arena.add(AstNode::Value(ValueNode::Integer(literal.to_string())));
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        bind_node(&mut arena, id, &ctx, &mut NameBinder::new()).unwrap();
+        (arena, id)
+    }
+
+    /// `expr` compiled and evaluated without a context item, as text.
+    fn compiled(expr: &str, mode: XPathMode) -> String {
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names).with_mode(mode);
+        match XPathExpr::compile(expr, &ctx).and_then(|e| e.evaluator(&ctx).run::<Nav>()) {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(atomic) => {
+                        format!("{:?} {}", atomic.type_code, atomic.to_string_value())
+                    }
+                    XmlItem::Node(_) => "node".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => format!("error {}", e.error_code().unwrap_or("-")),
+        }
+    }
+
+    #[test]
+    fn literals_beyond_i64_and_u128_keep_their_value() {
+        let cases = [
+            ("0", "Integer 0"),
+            ("007", "Integer 7"),
+            ("9223372036854775807", "Integer 9223372036854775807"),
+            ("9223372036854775808", "Integer 9223372036854775808"),
+            ("-9223372036854775809", "Integer -9223372036854775809"),
+            (
+                "340282366920938463463374607431768211456",
+                "Integer 340282366920938463463374607431768211456",
+            ),
+            (
+                "340282366920938463463374607431768211456 + 1",
+                "Integer 340282366920938463463374607431768211457",
+            ),
+            ("(1, 2, 2)", "Integer 1 Integer 2 Integer 2"),
+            ("2 * 3 + 4", "Integer 10"),
+            ("1 = 1", "Boolean true"),
+            ("(5 to 7)[2]", "Integer 6"),
+        ];
+        let mut wrong = Vec::new();
+        for (expr, expected) in cases {
+            let got = compiled(expr, XPathMode::XPath20);
+            if got != expected {
+                wrong.push(format!("{expr}: {got}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An integer literal is an `xs:integer` in XPath 1.0 mode too (its
+    /// arithmetic is in doubles there).
+    #[test]
+    fn in_xpath_1_0_mode_an_integer_literal_evaluates_the_same_way() {
+        for (expr, in_1_0, in_2_0) in [
+            ("1", "Integer 1", "Integer 1"),
+            (
+                "9223372036854775808",
+                "Integer 9223372036854775808",
+                "Integer 9223372036854775808",
+            ),
+            ("2 + 3", "Double 5", "Integer 5"),
+            ("7 div 2", "Double 3.5", "Decimal 3.5"),
+        ] {
+            assert_eq!(
+                compiled(expr, XPathMode::XPath10),
+                in_1_0,
+                "{expr} in 1.0 mode"
+            );
+            assert_eq!(compiled(expr, XPathMode::XPath20), in_2_0, "{expr}");
+        }
+    }
+
+    /// A node handed out mutably after binding may get another text or
+    /// another kind: the evaluation then follows the node.
+    #[test]
+    fn a_literal_changed_through_get_mut_after_binding_evaluates_to_its_new_text() {
+        let (mut arena, id) = bound_literal("7");
+        assert_eq!(evaluate(&arena, id), "Integer 7");
+        *arena.get_mut(id) = AstNode::Value(ValueNode::Integer("8".to_string()));
+        assert_eq!(evaluate(&arena, id), "Integer 8");
+        *arena.get_mut(id) = AstNode::Value(ValueNode::String("s".to_string()));
+        assert_eq!(evaluate(&arena, id), "String s");
+
+        let (mut arena, id) = bound_literal("7");
+        *arena.try_get_mut(id).unwrap() = AstNode::Value(ValueNode::Integer("9".to_string()));
+        assert_eq!(evaluate(&arena, id), "Integer 9");
+
+        // Handed out and left as it was: the same value.
+        let (mut arena, id) = bound_literal("12");
+        let _ = arena.get_mut(id);
+        assert_eq!(evaluate(&arena, id), "Integer 12");
+    }
+
+    /// After `clear`, node ids start again at 0: a new literal there has its
+    /// own value, bound or not.
+    #[test]
+    fn a_cleared_arena_forgets_its_literals() {
+        let (mut arena, id) = bound_literal("5");
+        assert_eq!(id, 0);
+        arena.clear();
+        let id = arena.add(AstNode::Value(ValueNode::Integer("6".to_string())));
+        assert_eq!(id, 0);
+        assert_eq!(evaluate(&arena, id), "Integer 6");
+    }
+
+    /// A clone is changed independently of the original.
+    #[test]
+    fn a_cloned_arena_and_a_cloned_expression_keep_their_literals() {
+        let (mut arena, id) = bound_literal("3");
+        let copy = arena.clone();
+        *arena.get_mut(id) = AstNode::Value(ValueNode::Integer("4".to_string()));
+        assert_eq!(evaluate(&arena, id), "Integer 4");
+        assert_eq!(evaluate(&copy, id), "Integer 3");
+
+        let names = NameTable::new();
+        let ctx = XPathContext::new(&names);
+        let expr = XPathExpr::compile("40 + 2", &ctx).unwrap();
+        let clone = expr.clone();
+        drop(expr);
+        let value = clone.evaluator(&ctx).run::<Nav>().unwrap();
+        assert!(matches!(
+            value,
+            XPathValue::Item(XmlItem::Atomic(ref v)) if v.to_string_value() == "42"
+        ));
+    }
+
+    /// A literal whose text does not denote an integer (only a host's own
+    /// arena can hold one) is refused when it is evaluated, as before.
+    #[test]
+    fn a_literal_that_does_not_parse_is_refused_at_evaluation() {
+        let (arena, id) = bound_literal("1x");
+        assert_eq!(evaluate(&arena, id), "error FORG0001");
+        assert_eq!(evaluate(&arena, id), "error FORG0001");
+    }
+}

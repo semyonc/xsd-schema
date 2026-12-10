@@ -6,6 +6,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use num_bigint::BigInt;
+
 use crate::xpath::ast::AstNode;
 
 /// Unique identifier for an AST node within an arena.
@@ -70,6 +72,11 @@ impl SourceSpan {
 /// This enables efficient allocation and avoids recursive Box structures.
 pub struct AstArena {
     nodes: Vec<AstNode>,
+    /// The values of integer literals, parsed when the expression is bound,
+    /// by node id in ascending order: an evaluation copies the value instead
+    /// of parsing the literal's text. A node handed out mutably loses its
+    /// value, and then is parsed when it is evaluated.
+    integers: Vec<(AstNodeId, BigInt)>,
     /// What this arena's node ids mean, as a number no other arena — live or
     /// dropped — ever carries; see [`serial`](Self::serial).
     serial: u64,
@@ -105,6 +112,7 @@ impl Clone for AstArena {
     fn clone(&self) -> Self {
         Self {
             nodes: self.nodes.clone(),
+            integers: self.integers.clone(),
             serial: next_arena_serial(),
         }
     }
@@ -116,6 +124,7 @@ impl AstArena {
     pub fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            integers: Vec::new(),
             serial: next_arena_serial(),
         }
     }
@@ -125,6 +134,7 @@ impl AstArena {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             nodes: Vec::with_capacity(capacity),
+            integers: Vec::new(),
             serial: next_arena_serial(),
         }
     }
@@ -167,6 +177,7 @@ impl AstArena {
     #[inline]
     pub fn get_mut(&mut self, id: AstNodeId) -> &mut AstNode {
         self.serial = next_arena_serial();
+        self.forget_integer_literal(id);
         &mut self.nodes[id as usize]
     }
 
@@ -180,7 +191,35 @@ impl AstArena {
     #[inline]
     pub fn try_get_mut(&mut self, id: AstNodeId) -> Option<&mut AstNode> {
         self.serial = next_arena_serial();
+        self.forget_integer_literal(id);
         self.nodes.get_mut(id as usize)
+    }
+
+    /// Keep `value` as the value of the integer literal `id`, for its
+    /// evaluations to copy. The node keeps its text, and its meaning does not
+    /// change, so the serial stays.
+    pub(crate) fn set_integer_literal(&mut self, id: AstNodeId, value: BigInt) {
+        match self.integers.binary_search_by_key(&id, |(at, _)| *at) {
+            Ok(index) => self.integers[index].1 = value,
+            Err(index) => self.integers.insert(index, (id, value)),
+        }
+    }
+
+    /// The value kept for the integer literal `id`, if any.
+    #[inline]
+    pub(crate) fn integer_literal(&self, id: AstNodeId) -> Option<&BigInt> {
+        self.integers
+            .binary_search_by_key(&id, |(at, _)| *at)
+            .ok()
+            .map(|index| &self.integers[index].1)
+    }
+
+    /// Drop the value kept for `id`: its node is being handed out mutably.
+    #[inline]
+    fn forget_integer_literal(&mut self, id: AstNodeId) {
+        if let Ok(index) = self.integers.binary_search_by_key(&id, |(at, _)| *at) {
+            self.integers.remove(index);
+        }
     }
 
     /// Get the number of nodes in the arena.
@@ -199,6 +238,7 @@ impl AstArena {
     #[inline]
     pub fn clear(&mut self) {
         self.nodes.clear();
+        self.integers.clear();
         self.serial = next_arena_serial();
     }
 

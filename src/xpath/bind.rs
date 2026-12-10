@@ -18,7 +18,7 @@ use crate::types::{NameTest as ResolvedNameTest, XmlTypeCode};
 use crate::xpath::arena::{AstArena, AstNodeId};
 use crate::xpath::ast::{
     AstNode, FunctionCallNode, ItemTypeNode, NameTest, NodeTest, OccurrenceIndicator, QName,
-    SequenceTypeNode, TypeExprKind, TypeExprNode,
+    SequenceTypeNode, TypeExprKind, TypeExprNode, ValueNode,
 };
 use crate::xpath::context::{NameBinder, XPathContext};
 use crate::xpath::error::XPathError;
@@ -67,8 +67,17 @@ pub fn bind_node(
             }
         }
 
+        AstNode::Value(ValueNode::Integer(text)) => {
+            // Parsed once here, and copied at every evaluation. A text that
+            // does not parse keeps no value: the evaluation parses it, and
+            // refuses it, as without binding.
+            if let Ok(value) = text.parse::<num_bigint::BigInt>() {
+                arena.set_integer_literal(id, value);
+            }
+        }
+
         AstNode::Value(_) => {
-            // Literal values need no binding
+            // Other literal values need no binding
         }
 
         AstNode::ContextItem(_) => {
