@@ -1087,11 +1087,18 @@ impl<'a> BufferDocumentBuilder<'a> {
             }
         };
         if has_attributes {
+            // The attributes again, now to add them. A source that no longer
+            // reaches one ends them there: what it cannot reach is not copied,
+            // and the element is never read as one.
             let mut attr = nav.clone();
-            attr.move_to_first_attribute();
             for (index, (prefix, _)) in names.iter().enumerate() {
-                if index > 0 {
-                    attr.move_to_next_attribute();
+                let reached = if index == 0 {
+                    attr.move_to_first_attribute()
+                } else {
+                    attr.move_to_next_attribute()
+                };
+                if !reached {
+                    break;
                 }
                 let value = attr.value_ref();
                 let attr_ref = match attr.name_ids(table).filter(|ids| ptr::eq(ids.names, table)) {
@@ -2045,6 +2052,144 @@ mod tests {
     }
 
     impl CopySource for IgnoresTheTable<'_> {}
+
+    /// A buffer navigator whose attributes are not all there the second time
+    /// they are read: every second `move_to_first_attribute` finds none or,
+    /// with `first_only`, only the first.
+    #[derive(Clone)]
+    struct FlakyAttributes<'d> {
+        nav: BufferDocNavigator<'d>,
+        first_only: bool,
+        reads: &'d std::cell::Cell<u32>,
+        /// This reading stops after the first attribute.
+        short: bool,
+    }
+
+    impl DomNavigator for FlakyAttributes<'_> {
+        fn is_same_position(&self, other: &Self) -> bool {
+            self.nav.is_same_position(&other.nav)
+        }
+        fn compare_position(&self, other: &Self) -> crate::navigator::XmlNodeOrder {
+            self.nav.compare_position(&other.nav)
+        }
+        fn move_to(&mut self, other: &Self) -> bool {
+            self.nav.move_to(&other.nav)
+        }
+        fn move_to_root(&mut self) {
+            self.nav.move_to_root()
+        }
+        fn move_to_parent(&mut self) -> bool {
+            self.nav.move_to_parent()
+        }
+        fn move_to_first_child(&mut self) -> bool {
+            self.nav.move_to_first_child()
+        }
+        fn move_to_next_sibling(&mut self) -> bool {
+            self.nav.move_to_next_sibling()
+        }
+        fn move_to_prev_sibling(&mut self) -> bool {
+            self.nav.move_to_prev_sibling()
+        }
+        fn move_to_first_attribute(&mut self) -> bool {
+            self.reads.set(self.reads.get() + 1);
+            let second = self.reads.get().is_multiple_of(2);
+            if second && !self.first_only {
+                return false;
+            }
+            self.short = second;
+            self.nav.move_to_first_attribute()
+        }
+        fn move_to_next_attribute(&mut self) -> bool {
+            !self.short && self.nav.move_to_next_attribute()
+        }
+        fn move_to_first_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+            self.nav.move_to_first_namespace(scope)
+        }
+        fn move_to_next_namespace(&mut self, scope: crate::navigator::NamespaceAxisScope) -> bool {
+            self.nav.move_to_next_namespace(scope)
+        }
+        fn move_to_following(&mut self, kind: DomNodeType, end: Option<&Self>) -> bool {
+            self.nav.move_to_following(kind, end.map(|end| &end.nav))
+        }
+        fn node_type(&self) -> DomNodeType {
+            self.nav.node_type()
+        }
+        fn local_name(&self) -> &str {
+            self.nav.local_name()
+        }
+        fn name(&self) -> &str {
+            self.nav.name()
+        }
+        fn namespace_uri(&self) -> &str {
+            self.nav.namespace_uri()
+        }
+        fn prefix(&self) -> &str {
+            self.nav.prefix()
+        }
+        fn value(&self) -> String {
+            self.nav.value()
+        }
+        fn base_uri(&self) -> &str {
+            self.nav.base_uri()
+        }
+        fn schema_type(&self) -> Option<crate::ids::SimpleTypeKey> {
+            self.nav.schema_type()
+        }
+        fn typed_value(&self) -> crate::navigator::TypedValue {
+            self.nav.typed_value()
+        }
+    }
+
+    impl CopySource for FlakyAttributes<'_> {}
+
+    /// The copier reads an element's attributes twice: for the namespaces
+    /// they need, then to add them. When the second reading finds fewer, an
+    /// attribute it cannot reach is not copied, and nothing that is not an
+    /// attribute is added in its place.
+    #[test]
+    fn attributes_a_source_no_longer_has_are_not_copied() {
+        for (source, none, first_only) in [
+            (
+                r#"<a a="01"><a a="02"/></a>"#,
+                r#"<a><a/></a>"#,
+                r#"<a a="01"><a a="02"/></a>"#,
+            ),
+            (
+                r#"<r x="1" y="2">t<s z="3">u</s></r>"#,
+                r#"<r>t<s>u</s></r>"#,
+                r#"<r x="1">t<s z="3">u</s></r>"#,
+            ),
+            (
+                r#"<p:a xmlns:p="urn:p" p:a="1"><p:a p:a="2" a="3"/><a a="4" p:a="5"/></p:a>"#,
+                r#"<p:a xmlns:p="urn:p"><p:a/><a/></p:a>"#,
+                r#"<p:a xmlns:p="urn:p" p:a="1"><p:a p:a="2"/><a a="4"/></p:a>"#,
+            ),
+        ] {
+            for (first_only, expected) in [(false, none), (true, first_only)] {
+                let arena = Bump::new();
+                let names = NameTable::new();
+                let doc = parse(source, &arena, &names);
+                let reads = std::cell::Cell::new(0);
+                let flaky = FlakyAttributes {
+                    nav: element_at(&doc, &[0]),
+                    first_only,
+                    reads: &reads,
+                    short: false,
+                };
+                let mut builder = new_builder(&arena, &names);
+                builder
+                    .copy_subtree(&flaky, CopyOptions::default())
+                    .expect("copies");
+                let copy = builder.finalize().expect("finalizes");
+                let got = serialize::to_string(&copy.create_navigator(), &Default::default());
+                assert_eq!(
+                    got.as_deref().map_err(|e| format!("{e:?}")),
+                    Ok(expected),
+                    "{source}, first only: {first_only}"
+                );
+            }
+        }
+    }
 
     /// `NAMES_SOURCE`'s element at `path` copied with `opts` into an element
     /// `out` in the default namespace `urn:t` that binds `k` to `urn:other`:
