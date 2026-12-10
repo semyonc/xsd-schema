@@ -530,6 +530,18 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   `position() = 1` 2,517 and none instead of 8,495 and 10, `.` 762 and none
   instead of 1,345 and one, `@sku` 3,555 and 2 instead of 4,067 and 3, and
   `sum(../item/@qty)` 20,418 instead of 22,592.
+- `BufferDocumentBuilder::copy_subtree` no longer copies the name and the
+  value of every attribute into strings of its own before it opens the
+  copied element: it reads the attributes' names once, for the namespace
+  fixup, then adds each attribute as it reads it again, its value borrowed;
+  and when the source gives its names as ids of the builder's own name table
+  (`DomNavigator::name_ids`, see *Added*), it passes those ids instead of
+  looking each name up again. The copy is the same. Per element of a
+  document of 50,977 elements and 132,925 attributes, the copy alone (medians
+  of five runs): from a document over the builder's table, 5,375
+  instructions and 3.88 allocations instead of 8,992 and 9.09; from one over
+  another table, 7,247 instructions instead of 8,949, with the same
+  allocations.
 
 ## [0.4.0] - 2026-12-05
 
