@@ -68,6 +68,10 @@ pub(crate) enum PathArg {
     Exists,
     /// `fn:empty`: whether there is none; the last step stops at its first.
     Empty,
+    /// `fn:boolean` of a path, whose value is nodes only: `fn:exists`.
+    Boolean,
+    /// `fn:not` of a path, whose value is nodes only: `fn:empty`.
+    Not,
 }
 
 /// How a path step runs.
@@ -179,6 +183,8 @@ fn path_arg(call: &FunctionCallNode) -> Option<PathArg> {
         (FunctionId::Count, PathArg::Count),
         (FunctionId::Exists, PathArg::Exists),
         (FunctionId::Empty, PathArg::Empty),
+        (FunctionId::Boolean, PathArg::Boolean),
+        (FunctionId::Not, PathArg::Not),
     ]
     .into_iter()
     .find_map(|(id, consumer)| (handle == FunctionHandle::from(id)).then_some(consumer))

@@ -1323,8 +1323,8 @@ fn eval_path_arg<N: DomNavigator>(
     };
     Ok(Some(match consumer {
         PathArg::Count => count_value(eval_path(arena, path, ctx, CountSink)?),
-        PathArg::Exists => exists_value(eval_path(arena, path, ctx, FirstSink)?),
-        PathArg::Empty => empty_value(eval_path(arena, path, ctx, FirstSink)?),
+        PathArg::Exists | PathArg::Boolean => exists_value(eval_path(arena, path, ctx, FirstSink)?),
+        PathArg::Empty | PathArg::Not => empty_value(eval_path(arena, path, ctx, FirstSink)?),
     }))
 }
 
@@ -2259,10 +2259,15 @@ fn step_runs<N: DomNavigator>(
             arena,
             predicate,
             pick: kept.shapes.get(1),
+            stop: stops_early(kept, ctx),
+            single: false,
             ctx,
             survivors: KeepAll::default(),
         };
-        let filter = move |_| filter;
+        let filter = move |inputs: usize| FilterSink {
+            single: inputs == 1,
+            ..filter
+        };
         return Ok(
             run_axis(arena, step_id, step, axis, input, static_context, filter)?.map(|kept| {
                 AxisStepItems {
@@ -2414,16 +2419,23 @@ fn filter_into_end<N: DomNavigator, E: PathEnd<N>>(
     end: E,
 ) -> Result<E::Output, XPathError> {
     let predicate = step.predicates[0];
-    let pick = arena.kept_step(step_id).and_then(|kept| kept.shapes.get(1));
+    let kept = arena.kept_step(step_id);
+    let pick = kept.and_then(|kept| kept.shapes.get(1));
+    let stop = kept.is_some_and(|kept| stops_early(kept, ctx));
     let static_context = ctx.static_context;
     let sink = FilterSink {
         arena,
         predicate,
         pick,
+        stop,
+        single: false,
         ctx,
         survivors: end.survivors(),
     };
-    let sink = move |_| sink;
+    let sink = move |inputs: usize| FilterSink {
+        single: inputs == 1,
+        ..sink
+    };
     Ok(
         match run_axis(arena, step_id, step, axis, input, static_context, sink)? {
             Some(output) => output,
@@ -2908,10 +2920,17 @@ impl<N: DomNavigator> AxisSink<N> for RunsSink {
 /// only the survivor it selects from each run. The focus the step was
 /// evaluated with is saved, and put back before anything is returned: the
 /// survivors, an error, or a stop.
+///
+/// With `stop` ([`stops_early`]) the candidates after the one that decides
+/// are not tested: after the first survivor for survivors that one decides
+/// ([`Survivors::DECIDED_BY_ONE`]), after the `n`th survivor of a run for
+/// `[n]` (the axis stops when it runs from one node, `single`).
 struct FilterSink<'s, 'c, N: DomNavigator, T> {
     arena: &'s AstArena,
     predicate: AstNodeId,
     pick: Option<Positional>,
+    stop: bool,
+    single: bool,
     ctx: &'s mut DynamicContext<'c, N>,
     survivors: T,
 }
@@ -2927,6 +2946,8 @@ impl<N: DomNavigator, T: Survivors<N>> AxisSink<N> for FilterSink<'_, '_, N, T> 
             arena,
             predicate,
             pick,
+            stop,
+            single,
             ctx,
             mut survivors,
         } = self;
@@ -2954,7 +2975,7 @@ impl<N: DomNavigator, T: Survivors<N>> AxisSink<N> for FilterSink<'_, '_, N, T> 
                 };
                 Ok(
                     if test_in_place(arena, predicate, plan.as_ref(), node, position, ctx)? {
-                        survivors.take(node)
+                        take_survivor(&mut survivors, node, stop)
                     } else {
                         ControlFlow::Continue(())
                     },
@@ -2965,6 +2986,9 @@ impl<N: DomNavigator, T: Survivors<N>> AxisSink<N> for FilterSink<'_, '_, N, T> 
             // candidates of each input node from 1).
             Some(pick) => {
                 let mut run_survivors = 0usize;
+                // With `stop`, the run's `[n]` is chosen: its other
+                // candidates are not tested.
+                let mut run_decided = false;
                 drain_axis(iter, |item, position| {
                     debug_assert!(
                         position.is_some(),
@@ -2973,13 +2997,17 @@ impl<N: DomNavigator, T: Survivors<N>> AxisSink<N> for FilterSink<'_, '_, N, T> 
                     let position = position.unwrap_or(previous + 1);
                     if position <= previous {
                         run_survivors = 0;
+                        run_decided = false;
                         if let Some(last) = held.take() {
-                            if survivors.take(&last).is_break() {
+                            if take_survivor(&mut survivors, &last, stop).is_break() {
                                 return Ok(ControlFlow::Break(()));
                             }
                         }
                     }
                     previous = position;
+                    if run_decided {
+                        return Ok(ControlFlow::Continue(()));
+                    }
                     let XmlItemRef::Node(node) = item else {
                         unreachable!("an axis gives nodes")
                     };
@@ -2988,7 +3016,15 @@ impl<N: DomNavigator, T: Survivors<N>> AxisSink<N> for FilterSink<'_, '_, N, T> 
                     }
                     run_survivors += 1;
                     Ok(match pick {
-                        Positional::At(n) if run_survivors == n => survivors.take(node),
+                        Positional::At(n) if run_survivors == n => {
+                            run_decided = stop;
+                            match take_survivor(&mut survivors, node, stop) {
+                                ControlFlow::Continue(()) if stop && single => {
+                                    ControlFlow::Break(())
+                                }
+                                flow => flow,
+                            }
+                        }
                         Positional::At(_) => ControlFlow::Continue(()),
                         Positional::Last => {
                             held = Some(node.clone());
@@ -3008,9 +3044,27 @@ impl<N: DomNavigator, T: Survivors<N>> AxisSink<N> for FilterSink<'_, '_, N, T> 
     }
 }
 
+/// Give `node` to `survivors`; with `stop`, `Break` when that one survivor
+/// decides what they give.
+fn take_survivor<N: DomNavigator, T: Survivors<N>>(
+    survivors: &mut T,
+    node: &N,
+    stop: bool,
+) -> ControlFlow<()> {
+    let flow = survivors.take(node);
+    if stop && T::DECIDED_BY_ONE {
+        ControlFlow::Break(())
+    } else {
+        flow
+    }
+}
+
 /// What a [`FilterSink`] does with the candidates that pass.
 trait Survivors<N: DomNavigator> {
     type Output;
+    /// One survivor decides the output: with the early-exit switch, the
+    /// candidates after it are not tested ([`stops_early`]).
+    const DECIDED_BY_ONE: bool = false;
     /// Take a survivor; `Break` when no later one can change the output.
     fn take(&mut self, node: &N) -> ControlFlow<()>;
     fn finish(self) -> Self::Output;
@@ -3092,12 +3146,14 @@ impl<N: DomNavigator> Survivors<N> for CountAll {
     }
 }
 
-/// Whether there is a survivor. Every candidate is still tested: a later
+/// Whether there is a survivor. Every candidate is still tested, unless the
+/// early-exit switch lets the first survivor decide ([`stops_early`]): a later
 /// one's predicate raises what it raises.
 struct AnyOf(bool);
 
 impl<N: DomNavigator> Survivors<N> for AnyOf {
     type Output = bool;
+    const DECIDED_BY_ONE: bool = true;
 
     fn take(&mut self, _: &N) -> ControlFlow<()> {
         self.0 = true;
@@ -3640,12 +3696,19 @@ pub(crate) struct InPlace {
     /// intercept even a built-in and read the context size, which is not known
     /// in place: with one, the step's runs are collected as before.
     calls: bool,
+    /// Compiled with the early-exit switch on, outside XPath 1.0
+    /// compatibility mode, and evaluating the predicate on a candidate can do
+    /// nothing but give a value or raise an error: it holds no arithmetic
+    /// (which can warn) and calls no function but the built-ins of
+    /// [`quiet_function`]. The candidates after the one that decides need
+    /// not be tested ([`stops_early`]).
+    stops: bool,
 }
 
 /// The [`InPlace`] facts of the first of `predicates`, or `None` when it
 /// cannot be evaluated in place. The walk keeps an explicit stack; a tree that
 /// reaches a node twice (only one built by hand can) gives `None`.
-fn in_place_facts(arena: &AstArena, predicates: &[AstNodeId]) -> Option<InPlace> {
+fn in_place_facts(arena: &AstArena, predicates: &[AstNodeId], early_exit: bool) -> Option<InPlace> {
     let &first = predicates.first()?;
     if Positional::of(arena, first).is_some() {
         return None;
@@ -3653,6 +3716,7 @@ fn in_place_facts(arena: &AstArena, predicates: &[AstNodeId]) -> Option<InPlace>
     let position = FunctionHandle::from(FunctionId::Position);
     let last = FunctionHandle::from(FunctionId::Last);
     let mut calls = false;
+    let mut effects = false;
     let mut visits = 0;
     // Each node with whether it is evaluated in the predicate's own focus.
     let mut stack = vec![(first, true)];
@@ -3684,6 +3748,7 @@ fn in_place_facts(arena: &AstArena, predicates: &[AstNodeId]) -> Option<InPlace>
                     return None;
                 }
                 calls = true;
+                effects |= !quiet_function(handle);
                 stack.extend(call.args.iter().map(|&arg| (arg, own)));
             }
             // §3.2: only the first step of a relative path is evaluated in
@@ -3700,12 +3765,66 @@ fn in_place_facts(arena: &AstArena, predicates: &[AstNodeId]) -> Option<InPlace>
             }
             AstNode::PathStep(_) | AstNode::FilterExpr(_) => return None,
             AstNode::Range(range) => stack.extend([(range.start, own), (range.end, own)]),
-            AstNode::UnaryOp(op) => stack.push((op.operand, own)),
-            AstNode::BinaryOp(op) => stack.extend([(op.left, own), (op.right, own)]),
+            AstNode::UnaryOp(op) => {
+                effects = true;
+                stack.push((op.operand, own));
+            }
+            AstNode::BinaryOp(op) => {
+                effects |= matches!(
+                    op.kind,
+                    BinaryOpKind::Add
+                        | BinaryOpKind::Sub
+                        | BinaryOpKind::Mul
+                        | BinaryOpKind::Div
+                        | BinaryOpKind::IDiv
+                        | BinaryOpKind::Mod
+                );
+                stack.extend([(op.left, own), (op.right, own)]);
+            }
             AstNode::TypeExpr(expr) => stack.push((expr.operand, own)),
         }
     }
-    Some(InPlace { calls })
+    Some(InPlace {
+        calls,
+        stops: early_exit && !effects,
+    })
+}
+
+/// Whether the built-in `handle` can do nothing but give a value or raise an
+/// error: it warns of nothing, takes no collation and calls no host.
+fn quiet_function(handle: FunctionHandle) -> bool {
+    [
+        FunctionId::Not,
+        FunctionId::True,
+        FunctionId::False,
+        FunctionId::Boolean,
+        FunctionId::Exists,
+        FunctionId::Empty,
+        FunctionId::Count,
+        FunctionId::String,
+        FunctionId::Number,
+        FunctionId::StringLength,
+        FunctionId::NormalizeSpace,
+        FunctionId::Name,
+        FunctionId::LocalName,
+        FunctionId::NamespaceUri,
+        FunctionId::Data,
+    ]
+    .into_iter()
+    .any(|id| handle == FunctionHandle::from(id))
+}
+
+/// Whether the in-place predicate of the step kept as `kept` may stop being
+/// tested once the result is decided: compiling proved it can ([`InPlace`]'s
+/// `stops`), and this evaluation has the early-exit switch on, the built-in
+/// function evaluator, plain XPath 2.0 and the codepoint default collation.
+fn stops_early<N: DomNavigator>(kept: &KeptStep, ctx: &DynamicContext<'_, N>) -> bool {
+    let context = ctx.static_context;
+    kept.in_place.is_some_and(|facts| facts.stops)
+        && context.early_exit()
+        && !ctx.has_custom_evaluator()
+        && !context.xpath10_compatibility()
+        && context.default_collation_uri().is_none()
 }
 
 /// Whether the path step `id` has exactly one predicate, which compiling found
@@ -3770,7 +3889,7 @@ fn in_place_applies<N: DomNavigator>(
 /// `optimized`, also mark the steps an optimized tree evaluates in a form of
 /// their own (an exact attribute); a tree evaluated as written gets none, so
 /// it runs every step through the general axis.
-pub(crate) fn keep_steps(arena: &mut AstArena, optimized: bool) {
+pub(crate) fn keep_steps(arena: &mut AstArena, optimized: bool, early_exit: bool) {
     let mut kept = Vec::new();
     for id in 0..arena.len() as AstNodeId {
         let (predicates, node_test) = match arena.get(id) {
@@ -3794,7 +3913,7 @@ pub(crate) fn keep_steps(arena: &mut AstArena, optimized: bool) {
             && node_test.as_ref().and_then(exact_attribute_name).is_some();
         let shapes = PredicateShapes::of(arena, predicates);
         let in_place = if optimized && matches!(arena.get(id), AstNode::PathStep(_)) {
-            in_place_facts(arena, predicates)
+            in_place_facts(arena, predicates, early_exit)
         } else {
             None
         };

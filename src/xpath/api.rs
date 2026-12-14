@@ -264,7 +264,11 @@ impl XPathExpr {
         // Compile-time only: collect referenced externals, focus use and the
         // function-call inventory in a single post-bind walk.
         let deps = analyze(&arena, root, ctx, external_slot_count);
-        crate::xpath::eval::keep_steps(&mut arena, optimize);
+        crate::xpath::eval::keep_steps(
+            &mut arena,
+            optimize,
+            ctx.early_exit() && !ctx.xpath10_compatibility(),
+        );
         let entry = if optimize {
             crate::xpath::optimize::optimize(&mut arena, root, !ctx.xpath10_compatibility())
         } else {

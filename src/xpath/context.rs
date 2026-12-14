@@ -67,6 +67,9 @@ pub struct XPathContext<'a> {
     /// XPath 1.0 compatibility mode, set by
     /// [`with_xpath10_compatibility`](Self::with_xpath10_compatibility).
     xpath10_compatibility: bool,
+    /// Whether an evaluation may stop once its result is decided, set by
+    /// [`with_early_exit`](Self::with_early_exit).
+    early_exit: bool,
     /// Host collations, set by
     /// [`with_collation_resolver`](Self::with_collation_resolver). `None` means
     /// the codepoint collation is the only one this context supports.
@@ -105,6 +108,7 @@ impl<'a> XPathContext<'a> {
             function_catalog: None,
             default_function_ns_owned: None,
             xpath10_compatibility: false,
+            early_exit: false,
             collation_resolver: None,
             default_collation: None,
             schema_casts: true,
@@ -329,6 +333,79 @@ impl<'a> XPathContext<'a> {
     #[inline]
     pub fn xpath10_compatibility(&self) -> bool {
         self.xpath10_compatibility || self.mode == XPathMode::XPath10
+    }
+
+    /// Let an evaluation stop reading the nodes of a path once its result is
+    /// decided, though a node it did not read could have raised an error. Off
+    /// by default.
+    ///
+    /// With the switch on, `fn:exists`, `fn:empty`, `fn:boolean` and `fn:not`
+    /// of a path whose last step has a predicate may stop at the first node
+    /// that passes it, and a step `[p][n]` may stop at the `n`th node of its
+    /// run that passes `p`. Only errors are skipped. An evaluation that raises
+    /// no error with the switch off gives the same value, warnings and calls
+    /// of a host's functions and collations with it on. One that raises an
+    /// error with the switch off raises the same error with it on, or returns
+    /// the value it would give if the nodes it did not read raised none.
+    ///
+    /// A predicate is stopped in only when evaluating it on a node can do
+    /// nothing but give a value or raise an error: it holds no arithmetic
+    /// (which can warn) and calls no function but a few built-ins that warn
+    /// of nothing and call no host. The stop needs the built-in function
+    /// evaluator, the codepoint collation as the default collation, and plain
+    /// XPath 2.0 (not [XPath 1.0 compatibility
+    /// mode](Self::with_xpath10_compatibility)); the expression must have been
+    /// compiled with the switch on and be evaluated with it on.
+    ///
+    /// XPath 2.0 §2.3.4 permits it: "If, at such an intermediate stage of
+    /// evaluation, a processor is able to establish that there are only two
+    /// possible outcomes of evaluating Q, namely the value V or an error, then
+    /// the processor may deliver the result V without evaluating further items
+    /// in the operand E."
+    ///
+    /// It can change the outcome of an XSD 1.1 assertion: "If a dynamic error
+    /// or a type error is raised during evaluation, then the {test} is treated
+    /// as if it had evaluated (without error) to false" (XSD 1.1 Part 1
+    /// §3.13.4.1). An assertion `exists(item[xs:integer(@qty) gt 15])` over
+    /// items whose first `qty` is `20` and a later one `x` is not satisfied
+    /// with the switch off, and would be with it on. The schema validator
+    /// never turns it on: its assertions and type alternatives keep their
+    /// outcome.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use xsd_schema::namespace::table::NameTable;
+    /// use xsd_schema::xpath::{DomNavigator, RoXmlNavigator, XPathContext, XPathExpr};
+    ///
+    /// let names = NameTable::new();
+    /// let doc = roxmltree::Document::parse(r#"<r><i q="20"/><i q="x"/></r>"#).unwrap();
+    /// let mut r = RoXmlNavigator::new(&doc);
+    /// r.move_to_first_child();
+    /// let test = "exists(i[@q > 15])";
+    ///
+    /// // Off: the second `q` is read, and is no number (FORG0001).
+    /// let off = XPathContext::new(&names);
+    /// let expr = XPathExpr::compile(test, &off).unwrap();
+    /// assert!(expr.evaluator(&off).run_with_node(r.clone()).is_err());
+    ///
+    /// // On: the first `q` decides.
+    /// let on = XPathContext::new(&names).with_early_exit(true);
+    /// let expr = XPathExpr::compile(test, &on).unwrap();
+    /// let value = expr.evaluator(&on).run_with_node(r).unwrap();
+    /// assert_eq!(value.len(), 1);
+    /// assert!(!off.early_exit() && on.early_exit());
+    /// ```
+    pub fn with_early_exit(mut self, on: bool) -> Self {
+        self.early_exit = on;
+        self
+    }
+
+    /// Whether an evaluation may stop once its result is decided, set by
+    /// [`with_early_exit`](Self::with_early_exit); off by default.
+    #[inline]
+    pub fn early_exit(&self) -> bool {
+        self.early_exit
     }
 
     /// Get the XPath language mode.

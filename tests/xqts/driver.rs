@@ -71,6 +71,7 @@ fn print_usage() {
     println!("  -l, --list          List test groups and exit");
     println!("  --trace             Enable fn:trace() output to stderr");
     println!("  --session           Also evaluate each expression twice through a session");
+    println!("  --early-exit        Compile and evaluate with the early-exit switch on");
     println!("  -h, --help          Show this help message");
 }
 
@@ -110,8 +111,13 @@ fn build_xpath_context(names: &NameTable) -> XPathContext<'_> {
         ],
     };
 
-    XPathContext::new(names).with_namespaces(namespaces)
+    XPathContext::new(names)
+        .with_namespaces(namespaces)
+        .with_early_exit(EARLY_EXIT.load(std::sync::atomic::Ordering::Relaxed))
 }
+
+/// `--early-exit`: every context the driver builds has the switch on.
+static EARLY_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Execute a single XQTS test case.
 fn execute_test(
@@ -814,6 +820,9 @@ fn main() {
             }
             "--trace" => {
                 trace_enabled = true;
+            }
+            "--early-exit" => {
+                EARLY_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             "--session" => {
                 session_mode = true;

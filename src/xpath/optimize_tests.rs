@@ -2524,3 +2524,289 @@ const RUNS_SOURCES: &[&str] = &[
 fn positions_select_from_the_survivors_of_each_run() {
     on_both_navigators(RUNS_DOC, RUNS_SOURCES);
 }
+
+// ============================================================================
+// The early-exit switch
+// ============================================================================
+
+/// Errors before, between and after the candidates that pass: the first
+/// order's second `q` is no number, the second order's first, the third
+/// order's last.
+const SWITCH_DOC: &str = r#"<r><o><i q="20"/><i q="x"/><i q="5"/></o><o><i q="y"/><i q="30"/></o><o><i q="1"/><i q="40"/><i q="z"/></o><o><i q="50"/><i q="60"/></o><o/></r>"#;
+
+const SWITCH_SOURCES: &[&str] = &[
+    "exists(o/i[xs:integer(@q) gt 15])",
+    "empty(o/i[xs:integer(@q) gt 15])",
+    "boolean(o/i[xs:integer(@q) gt 15])",
+    "not(o/i[xs:integer(@q) gt 15])",
+    "exists(o/i[@q > 15])",
+    "empty(//i[@q = 40])",
+    "exists(o[4]/i[xs:integer(@q) gt 15])",
+    "exists(o[3]/i[xs:integer(@q) gt 15])",
+    "o/i[xs:integer(@q) gt 15][1]",
+    "o/i[@q > 15][1]",
+    "o/i[xs:integer(@q) gt 15][2]",
+    "o/i[xs:integer(@q) gt 15][last()]",
+    "o[4]/i[xs:integer(@q) gt 15][1]",
+    "o[1]/i[xs:integer(@q) gt 15][1]",
+    "count(o/i[xs:integer(@q) gt 15][1])",
+    "exists(o/i[xs:integer(@q) gt 15][2])",
+    "exists(o/i[xs:integer(@q) gt 15][last()])",
+    "o/i[last()]/preceding-sibling::i[xs:integer(@q) gt 15][1]",
+    "exists(o/i[last()]/preceding-sibling::i[xs:integer(@q) gt 15])",
+    "exists(o[exists(i[xs:integer(@q) gt 15])])",
+    "o[exists(i[xs:integer(@q) gt 15])]",
+    "if (exists(o/i[xs:integer(@q) gt 15])) then 1 else 2",
+    "exists(o/i[xs:integer(@q) gt 15]) and exists(o/i[@q = 'x'])",
+    // Not stopped: a count, arithmetic, a collation, a host's function,
+    // several predicates, a positional first predicate.
+    "count(o/i[xs:integer(@q) gt 15])",
+    "exists(o/i[xs:integer(@q) + 1 gt 15])",
+    "exists(o/i[-xs:integer(@q) lt -15])",
+    "exists(o/i[contains(@q, '0') and xs:integer(@q) gt 15])",
+    "exists(o/i[compare(@q, '2') = 0 or xs:integer(@q) gt 15])",
+    "exists(o/i[string-length(@q) = 1][xs:integer(@q) gt 15])",
+    "exists(o/i[1][xs:integer(@q) gt 15])",
+    "exists(o/i[position() < 3][xs:integer(@q) gt 15])",
+    "exists(o/i[xs:integer(@q) gt 15][position() < 3])",
+    "o/i[xs:integer(@q) gt 15][position() = last()]",
+    "sum(o/i[xs:integer(@q) gt 15]/@q)",
+];
+
+/// The cases of a comparison with the switch on that the reference does not
+/// give: the reference raised, and the run with the switch returned a value
+/// (`Value`) or raised the same code for another node (`Code`).
+#[derive(Debug, PartialEq)]
+enum Skipped {
+    Value,
+    Code,
+}
+
+/// Whether `source` holds a shape the switch may stop in: `fn:exists`,
+/// `fn:empty`, `fn:boolean`, `fn:not` of a path, or `[p][n]`.
+fn stop_shape(source: &str) -> bool {
+    ["exists(", "empty(", "boolean(", "not(", "]["]
+        .iter()
+        .any(|shape| source.contains(shape))
+}
+
+/// Whether `a` starts with `b`.
+fn starts<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    a.len() >= b.len() && a[..b.len()] == b[..]
+}
+
+/// Compile each of `sources` with the early-exit switch on and as written
+/// with it off, in every mode and under both default collations, and evaluate
+/// both as [`differential`] does. Every pair agrees, or the reference raised
+/// and the run with the switch, for a shape it may stop in, returned a value
+/// or raised the same code, its warnings and host calls starting with the
+/// reference's. Returns every case of the second kind.
+fn differential_switched<N: DomNavigator>(
+    names: &NameTable,
+    root: &N,
+    sources: &[&str],
+) -> Vec<(Skipped, String)> {
+    let mut skipped = Vec::new();
+    let collations: [DefaultCollation; 2] = [codepoint_collation, recording_collation];
+    let modes = [Mode::XPath20, Mode::Compatible, Mode::XPath10];
+    for (mode, collating) in modes
+        .into_iter()
+        .flat_map(|mode| (0..collations.len()).map(move |collating| (mode, collating)))
+    {
+        let off = collations[collating](static_context(names, mode));
+        let on = off.clone().with_early_exit(true);
+        let focuses = focuses(root, names);
+        for source in sources {
+            let switched = XPathExpr::compile_with_vars(source, &on, &["x"]);
+            let plain = XPathExpr::compile_unoptimized(source, &off, &["x"]);
+            let (switched, plain) = match (switched, plain) {
+                (Ok(switched), Ok(plain)) => (switched, plain),
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.error_code(), b.error_code(), "{mode:?} {source}");
+                    continue;
+                }
+                (a, b) => panic!("{mode:?} {source}: {:?} / {:?}", a.err(), b.err()),
+            };
+            for focus in &focuses {
+                for x in x_values(root) {
+                    for host in HOSTS {
+                        let a = observe(&switched, &on, focus, &x, host);
+                        let b = observe(&plain, &off, focus, &x, host);
+                        let Err(difference) = agree(&a, &b) else {
+                            continue;
+                        };
+                        let at = match focus {
+                            Focus::None => "no focus".to_string(),
+                            Focus::Item(at) => item(at),
+                        };
+                        let case = format!(
+                            "{mode:?} (collation {collating}) {host:?} `{source}` from {at}, $x = {}: {} / {}",
+                            value(&x),
+                            outcome(&a.value),
+                            outcome(&b.value)
+                        );
+                        let kind = match (&a.value, &b.value) {
+                            (Ok(_), Err(_)) => Some(Skipped::Value),
+                            (Err((a, _)), Err((b, _))) if a == b => Some(Skipped::Code),
+                            _ => None,
+                        };
+                        let skips = kind.is_some()
+                            && stop_shape(source)
+                            && starts(&a.warnings, &b.warnings)
+                            && starts(&a.calls, &b.calls)
+                            && starts(&a.collations, &b.collations);
+                        match kind {
+                            Some(kind) if skips => skipped.push((kind, case)),
+                            _ => panic!("{case}: {difference}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    skipped
+}
+
+/// [`differential_switched`] on `xml` as a buffer document, through
+/// roxmltree, and as a buffer document over another name table; the cases
+/// it lists, printed.
+fn switched_on_both_navigators(xml: &str, sources: &[&str]) -> Vec<(Skipped, String)> {
+    let names = NameTable::new();
+    let bump = bumpalo::Bump::new();
+    let buffer = BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(xml.as_bytes())
+        .unwrap();
+    let mut skipped = differential_switched(
+        &names,
+        &BufferDocNavigator::new(&buffer, buffer.root()),
+        sources,
+    );
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    skipped.extend(differential_switched(
+        &names,
+        &RoXmlNavigator::new(&doc),
+        sources,
+    ));
+    let doc_names = NameTable::new();
+    doc_names.add("zzz");
+    let other =
+        BufferDocumentBuilder::new(&bump, &doc_names, None, BufferDocumentOptions::default())
+            .unwrap()
+            .build_bytes(xml.as_bytes())
+            .unwrap();
+    skipped.extend(differential_switched(
+        &names,
+        &BufferDocNavigator::new(&other, other.root()),
+        sources,
+    ));
+    for (kind, case) in &skipped {
+        println!("{kind:?}: {case}");
+    }
+    skipped
+}
+
+#[test]
+fn the_switch_skips_only_errors() {
+    let skipped = switched_on_both_navigators(SWITCH_DOC, SWITCH_SOURCES);
+    // Every case is plain XPath 2.0 under the codepoint collation with the
+    // built-in functions, in a shape that stops.
+    for (_, case) in &skipped {
+        assert!(case.starts_with("XPath20 (collation 0) Builtin "), "{case}");
+    }
+    // The stops happen: `exists` past the second order's error, and `[1]`.
+    let has = |kind: Skipped, text: &str| {
+        skipped
+            .iter()
+            .any(|(k, case)| *k == kind && case.contains(text))
+    };
+    assert!(has(
+        Skipped::Value,
+        "`exists(o/i[xs:integer(@q) gt 15])` from Element r"
+    ));
+    assert!(has(
+        Skipped::Value,
+        "`not(o/i[xs:integer(@q) gt 15])` from Element r"
+    ));
+    assert!(has(
+        Skipped::Value,
+        "`o[1]/i[xs:integer(@q) gt 15][1]` from Element r"
+    ));
+    assert!(has(
+        Skipped::Code,
+        "`o/i[xs:integer(@q) gt 15][1]` from Element r"
+    ));
+    // And none where the switch does not apply.
+    for source in [
+        "count(o/i[xs:integer(@q) gt 15])",
+        "exists(o/i[xs:integer(@q) + 1 gt 15])",
+        "exists(o/i[contains(@q, '0') and xs:integer(@q) gt 15])",
+        "exists(o/i[string-length(@q) = 1][xs:integer(@q) gt 15])",
+        "o/i[xs:integer(@q) gt 15][last()]",
+    ] {
+        assert!(
+            !skipped
+                .iter()
+                .any(|(_, case)| case.contains(&format!("`{source}`"))),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn local_predicates_agree_with_the_switch_on() {
+    for (doc, sources) in [
+        (LOCAL_DOC, LOCAL_SOURCES),
+        (RUNS_DOC, RUNS_SOURCES),
+        (LAST_DOC, EXISTS_SOURCES),
+    ] {
+        let skipped = switched_on_both_navigators(doc, sources);
+        for (_, case) in &skipped {
+            assert!(case.starts_with("XPath20 (collation 0) Builtin "), "{case}");
+        }
+    }
+}
+
+/// An expression compiled with the switch off does not stop when evaluated
+/// with it on, nor one compiled with it on when evaluated with it off.
+#[test]
+fn the_switch_is_read_when_compiling_and_when_evaluating() {
+    let names = NameTable::new();
+    let doc = roxmltree::Document::parse(SWITCH_DOC).unwrap();
+    let mut r = RoXmlNavigator::new(&doc);
+    r.move_to_first_child();
+    let off = static_context(&names, Mode::XPath20);
+    let on = off.clone().with_early_exit(true);
+    let source = "exists(o/i[xs:integer(@q) gt 15])";
+    let run = |compiled: &XPathContext<'_>, evaluated: &XPathContext<'_>| {
+        XPathExpr::compile(source, compiled)
+            .unwrap()
+            .evaluator(evaluated)
+            .run_with_node(r.clone())
+            .map(|value| value.len())
+    };
+    assert_eq!(run(&on, &on).ok(), Some(1));
+    assert!(run(&off, &on).is_err());
+    assert!(run(&on, &off).is_err());
+    assert!(run(&off, &off).is_err());
+    // A host's function evaluator, XPath 1.0 compatibility mode and a
+    // default collation that is not the codepoint one each turn it off.
+    let compatible = on.clone().with_xpath10_compatibility(true);
+    assert!(run(&compatible, &compatible).is_err());
+    assert!(run(&on, &compatible).is_err());
+    let collated = recording_collation(on.clone());
+    assert!(run(&collated, &collated).is_err());
+    let log = RefCell::new(Vec::new());
+    let recorder = Recorder {
+        log: &log,
+        uncanonical: false,
+        xpath10: false,
+    };
+    let hosted = XPathExpr::compile(source, &on)
+        .unwrap()
+        .evaluator(&on)
+        .run_with_node_and_setup(Some(r.clone()), |evaluator| {
+            evaluator.context().set_function_evaluator(Some(&recorder));
+        });
+    assert!(hosted.is_err());
+}
