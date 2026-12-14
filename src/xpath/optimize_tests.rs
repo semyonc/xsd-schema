@@ -30,7 +30,7 @@ use crate::xpath::{DomNavigator, RoXmlNavigator, XPathMode};
 fn shown(arena: &AstArena, id: AstNodeId) -> String {
     let id = match arena.form(id) {
         Form::Forward(target) => target,
-        Form::Plain => id,
+        _ => id,
     };
     let list = |ids: &[AstNodeId]| {
         ids.iter()
@@ -100,12 +100,34 @@ fn shown(arena: &AstArena, id: AstNodeId) -> String {
     }
 }
 
-/// The steps of a path as an evaluation runs them.
+/// The steps of a path as an evaluation runs them: a descendant pair as the
+/// one step it runs, on the `descendant` axis with the second step's test.
 fn path_steps(arena: &AstArena, steps: &[AstNodeId]) -> Vec<String> {
-    steps.iter().map(|&id| shown(arena, id)).collect()
+    let mut shown_steps = Vec::new();
+    let mut index = 0;
+    while index < steps.len() {
+        let pair = matches!(
+            arena.form(steps[index]),
+            Form::Step {
+                how: StepForm::DescendantPair,
+                finish: Finish::Pass,
+            }
+        );
+        match (pair, steps.get(index + 1).map(|&id| arena.get(id))) {
+            (true, Some(AstNode::PathStep(second))) => {
+                shown_steps.push(step_shown(arena, second, Axis::Descendant));
+                index += 2;
+            }
+            _ => {
+                shown_steps.push(shown(arena, steps[index]));
+                index += 1;
+            }
+        }
+    }
+    shown_steps
 }
 
-fn step_shown(arena: &AstArena, step: &PathStepNode, axis: crate::xpath::ast::Axis) -> String {
+fn step_shown(arena: &AstArena, step: &PathStepNode, axis: Axis) -> String {
     let test = match &step.test {
         AstNodeTest::Name(AstNameTest { prefix, local_name }) => {
             match (prefix.as_deref(), local_name.as_deref()) {
@@ -401,12 +423,14 @@ fn outcome<N: DomNavigator>(
     }
 }
 
-/// The focuses every expression is evaluated from on a tree whose document
-/// node is `root`: none, the document node, every element and attribute
-/// (found without the decisions), and two atomic values.
+/// The focuses every expression is evaluated from on the tree under `root`:
+/// none, `root`, every element and attribute below it (found without the
+/// decisions, and relative to `root`, which need not be a document node), and
+/// two atomic values.
 fn focuses<N: DomNavigator>(root: &N, names: &NameTable) -> Vec<Focus<N>> {
     let ctx = XPathContext::new(names);
-    let select = XPathExpr::compile_unoptimized("//(*|@*)", &ctx, &[]).unwrap();
+    let select =
+        XPathExpr::compile_unoptimized("descendant-or-self::node()/(*|@*)", &ctx, &[]).unwrap();
     let nodes = select
         .evaluator(&ctx)
         .run_with_node(root.clone())
@@ -680,4 +704,375 @@ fn an_atomic_focus_is_the_value_of_dot_and_refused_by_an_axis() {
 fn a_compiled_expression_stays_send_and_sync() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<XPathExpr>();
+}
+
+// ============================================================================
+// The descendant pair
+// ============================================================================
+
+#[test]
+fn a_leading_descendant_pair_runs_as_one_descendant_step() {
+    for (source, run) in [
+        ("//*", "Path(root, Descendant(*))"),
+        ("//node()", "Path(root, Descendant(node()))"),
+        ("//item", "Path(root, Descendant(item))"),
+        ("//a:item", "Path(root, Descendant(a:item))"),
+        ("//*:item", "Path(root, Descendant(*:item))"),
+        ("//a:*", "Path(root, Descendant(a:*))"),
+        (
+            "count(//*)",
+            "Path(focus, Call(count, Path(root, Descendant(*))))",
+        ),
+        (
+            "count(//item/..)",
+            "Path(focus, Call(count, Path(root, Descendant(item), Parent(node()))))",
+        ),
+        (
+            "//item/@sku",
+            "Path(root, Descendant(item), Attribute(sku))",
+        ),
+        (
+            "//item/x[1]",
+            "Path(root, Descendant(item), Child(x)[Integer(1)])",
+        ),
+        (
+            "/descendant-or-self::node()/child::item",
+            "Path(root, Descendant(item))",
+        ),
+        (
+            "descendant-or-self::node()/item",
+            "Path(focus, Descendant(item))",
+        ),
+        (
+            "descendant-or-self::node()/node()",
+            "Path(focus, Descendant(node()))",
+        ),
+    ] {
+        assert_eq!(effective(source), run, "{source}");
+    }
+    // The tree as bound keeps both steps.
+    assert_eq!(
+        as_bound("//item"),
+        "Expr(Path(root, DescendantOrSelf(node()), Child(item)))"
+    );
+}
+
+#[test]
+fn shapes_that_are_not_the_leading_pair_keep_their_steps() {
+    for (source, run) in [
+        // A predicate on either step sees each parent's children apart.
+        ("//item[1]", "Path(root, DescendantOrSelf(node()), Child(item)[Integer(1)])"),
+        ("//item[@sku]", "Path(root, DescendantOrSelf(node()), Child(item)[Path(focus, Attribute(sku))])"),
+        (
+            "count(//item[@sku = 'P0001'])",
+            "Path(focus, Call(count, Path(root, DescendantOrSelf(node()), Child(item)[GeneralEq(Path(focus, Attribute(sku)), String(\"P0001\"))])))",
+        ),
+        (
+            "/descendant-or-self::node()[1]/item",
+            "Path(root, DescendantOrSelf(node())[Integer(1)], Child(item))",
+        ),
+        // Not at the start of the path.
+        (".//item", "Path(focus, ContextItem, DescendantOrSelf(node()), Child(item))"),
+        ("a//b", "Path(focus, Child(a), DescendantOrSelf(node()), Child(b))"),
+        ("/a//b", "Path(root, Child(a), DescendantOrSelf(node()), Child(b))"),
+        ("$x//item", "Path(focus, Var($x), DescendantOrSelf(node()), Child(item))"),
+        (
+            "(//a)//b",
+            "Path(focus, Path(root, Descendant(a)), DescendantOrSelf(node()), Child(b))",
+        ),
+        // The first step is not descendant-or-self::node().
+        ("descendant-or-self::*/x", "Path(focus, DescendantOrSelf(*), Child(x))"),
+        ("descendant::node()/x", "Path(focus, Descendant(node()), Child(x))"),
+        ("self::node()/x", "Path(focus, SelfAxis(node()), Child(x))"),
+        ("descendant-or-self::text()/x", "Path(focus, DescendantOrSelf(text()), Child(x))"),
+        // The second step is not on the child axis.
+        ("//@sku", "Path(root, DescendantOrSelf(node()), Attribute(sku))"),
+        ("//@*", "Path(root, DescendantOrSelf(node()), Attribute(*))"),
+        ("//self::item", "Path(root, DescendantOrSelf(node()), SelfAxis(item))"),
+        ("//descendant::item", "Path(root, DescendantOrSelf(node()), Descendant(item))"),
+        ("//..", "Path(root, DescendantOrSelf(node()), Parent(node()))"),
+        ("//following::item", "Path(root, DescendantOrSelf(node()), Following(item))"),
+        // The second step is a kind test other than node().
+        ("//text()", "Path(root, DescendantOrSelf(node()), Child(text()))"),
+        ("//comment()", "Path(root, DescendantOrSelf(node()), Child(comment()))"),
+        (
+            "//processing-instruction()",
+            "Path(root, DescendantOrSelf(node()), Child(processing-instruction()))",
+        ),
+        ("//element()", "Path(root, DescendantOrSelf(node()), Child(element()))"),
+        ("//element(item)", "Path(root, DescendantOrSelf(node()), Child(element(item)))"),
+        ("//document-node()", "Path(root, DescendantOrSelf(node()), Child(document-node()))"),
+        // The second step is not an axis step.
+        ("//(item)", "Path(root, DescendantOrSelf(node()), Path(focus, Child(item)))"),
+        ("//.", "Path(root, DescendantOrSelf(node()), ContextItem)"),
+    ] {
+        assert_eq!(effective(source), run, "{source}");
+    }
+}
+
+#[test]
+fn a_step_reached_from_two_places_keeps_no_form() {
+    // No parsed tree shares a node; build one that does, through the pass
+    // itself: one path, its first step listed twice.
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    let expr = XPathExpr::compile_unoptimized("//item", &ctx, &[]).unwrap();
+    let mut arena = expr.arena().clone();
+    let AstNode::Expr(top) = arena.get(expr.root()).clone() else {
+        panic!("an Expr at the root");
+    };
+    let path = top.items[0];
+    let AstNode::PathExpr(mut shared) = arena.get(path).clone() else {
+        panic!("a path");
+    };
+    shared.steps.push(shared.steps[0]);
+    shared.steps.push(shared.steps[1]);
+    *arena.get_mut(path) = AstNode::PathExpr(shared.clone());
+    optimize(&mut arena, expr.root());
+    assert_eq!(arena.form(shared.steps[0]), Form::Plain);
+
+    // The same tree without the second listing gets the pair.
+    let mut arena = expr.arena().clone();
+    optimize(&mut arena, expr.root());
+    assert!(matches!(arena.form(shared.steps[0]), Form::Step { .. }));
+}
+
+#[test]
+fn an_edited_pair_evaluates_as_edited() {
+    // `//item` with its first step changed to `child::node()`: the children's
+    // children named item, which a stale pair would answer as every
+    // descendant item.
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    let doc = roxmltree::Document::parse(DOC).unwrap();
+    let run = |arena: &AstArena, entry: AstNodeId| {
+        let mut dyn_ctx = DynamicContext::new(&ctx, 1);
+        dyn_ctx.context_item = Some(XmlItem::Node(RoXmlNavigator::new(&doc)));
+        crate::xpath::eval::eval_node(arena, entry, &mut dyn_ctx).map(|v| v.len())
+    };
+    let expr = XPathExpr::compile("//item", &ctx).unwrap();
+    assert_eq!(run(expr.arena(), expr.entry()).unwrap(), 5);
+    let first = (0..expr.arena().len() as AstNodeId)
+        .find(|&id| {
+            matches!(expr.arena().get(id), AstNode::PathStep(step) if step.axis == Axis::DescendantOrSelf)
+        })
+        .unwrap();
+    // A clone keeps the pair and its answer.
+    let cloned = expr.arena().clone();
+    assert!(matches!(cloned.form(first), Form::Step { .. }));
+    assert_eq!(run(&cloned, expr.entry()).unwrap(), 5);
+    let mut edited = expr.arena().clone();
+    if let AstNode::PathStep(step) = edited.get_mut(first) {
+        step.axis = Axis::Child;
+    }
+    assert_eq!(edited.form(first), Form::Plain);
+    // /child::node()/child::item: no item is a child of a child of the
+    // document node here (they are grandchildren of `orders`).
+    assert_eq!(run(&edited, expr.root()).unwrap(), 0);
+}
+
+/// Descendant pairs, the shapes that keep their steps, and paths after a pair,
+/// evaluated with and without the decisions.
+const PAIR_SOURCES: &[&str] = &[
+    "//*",
+    "//node()",
+    "//item",
+    "//a:item",
+    "//*:item",
+    "//a:*",
+    "//order",
+    "//note",
+    "//sub",
+    "count(//*)",
+    "count(//node())",
+    "count(//item)",
+    "count(//item/..)",
+    "//item/..",
+    "//item/../..",
+    "//item/ancestor::*",
+    "//item[1]",
+    "(//item)[1]",
+    "//item[last()]",
+    "(//item)[last()]",
+    "//item[position() = last()]",
+    "//item[@sku]",
+    "//item[@qty > 1]",
+    "sum(//item/@qty)",
+    "//item/@sku",
+    "//item/@*",
+    "//@*",
+    "//@sku",
+    "//text()",
+    "//comment()",
+    "//processing-instruction()",
+    "//element()",
+    "//element(item)",
+    "//self::item",
+    "//..",
+    "//following::item",
+    "//descendant::item",
+    "//item/self::item",
+    "//item/following-sibling::*",
+    "//item/preceding-sibling::*",
+    "//sub//item",
+    ".//item",
+    "item//x",
+    "$x//item",
+    "(//a:order)//item",
+    "//item/(@sku)",
+    "//item/string(@sku)",
+    "//item/(.)",
+    "//item[1]/@sku",
+    "descendant-or-self::node()/item",
+    "descendant-or-self::node()/node()",
+    "/descendant-or-self::node()/child::item",
+    "//order[item]",
+    "//node()/..",
+    "(//*)[last()]",
+    "//item | //order",
+    "count(//*) + count(//node())",
+    "//item/x",
+    "//*[1]",
+    "//item/name()",
+    "//(item)",
+    "//.",
+    "exists(//item)",
+    "empty(//nothing)",
+    "//item = 'P1'",
+    "//item/@sku = 'P1'",
+    "for $i in //item return $i/@sku",
+    "some $i in //item satisfies $i/@qty = 'x'",
+    "//item/@qty * 2",
+];
+
+#[test]
+fn descendant_pairs_agree_with_and_without_the_decisions() {
+    on_both_navigators(DOC, PAIR_SOURCES);
+}
+
+#[test]
+fn descendant_pairs_agree_in_an_assertion_scope_and_below_an_orphan() {
+    let names = NameTable::new();
+    let bump = bumpalo::Bump::new();
+    let doc = BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(DOC.as_bytes())
+        .unwrap();
+    let ctx = XPathContext::new(&names);
+    let second_order = XPathExpr::compile_unoptimized("/orders/order[2]", &ctx, &[])
+        .unwrap()
+        .evaluator(&ctx)
+        .run_with_node(BufferDocNavigator::new(&doc, doc.root()))
+        .unwrap()
+        .into_vec();
+    let [XmlItem::Node(order)] = &second_order[..] else {
+        panic!("one order");
+    };
+    let at = order.current_ref();
+    // In an assertion scope `//item` is empty (the document node hides its
+    // children); below an orphan it raises XPDY0050; relative pairs see the
+    // subtree.
+    for root in [
+        BufferDocNavigator::new_assertion(&doc, at),
+        BufferDocNavigator::new_orphan(&doc, at),
+    ] {
+        assert!(differential(&names, &root, PAIR_SOURCES) > 0);
+    }
+    let count = |root: BufferDocNavigator<'_>, source: &str| {
+        let expr = XPathExpr::compile(source, &ctx).unwrap();
+        expr.evaluator(&ctx)
+            .run_with_node(root)
+            .map(|v| v.len())
+            .map_err(|e| e.error_code())
+    };
+    assert_eq!(
+        count(BufferDocNavigator::new_assertion(&doc, at), "//item"),
+        Ok(0)
+    );
+    assert_eq!(
+        count(
+            BufferDocNavigator::new_assertion(&doc, at),
+            "descendant-or-self::node()/item"
+        ),
+        Ok(2)
+    );
+    assert_eq!(
+        count(BufferDocNavigator::new_orphan(&doc, at), "//item"),
+        Err(Some("XPDY0050"))
+    );
+    assert_eq!(
+        count(
+            BufferDocNavigator::new_orphan(&doc, at),
+            "descendant-or-self::node()/item"
+        ),
+        Ok(2)
+    );
+}
+
+#[test]
+fn per_parent_and_whole_result_positions_stay_apart() {
+    // XPath 2.0 §3.2.4: `//item[1]` is the first item of every parent,
+    // `(//item)[1]` the first of all; `//item/..` visits a parent once per
+    // child and gives it once.
+    let mut xml = String::from("<orders>");
+    for order in 0..100 {
+        xml.push_str(&format!("<order id='o{order}'>"));
+        for item in 0..3 {
+            xml.push_str(&format!("<item sku='P{item}'/>"));
+        }
+        xml.push_str("</order>");
+    }
+    xml.push_str("</orders>");
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    let count = |source: &str| {
+        let expr = XPathExpr::compile(source, &ctx).unwrap();
+        let plain = XPathExpr::compile_unoptimized(source, &ctx, &[]).unwrap();
+        let a = expr
+            .evaluator(&ctx)
+            .run_with_node(RoXmlNavigator::new(&doc))
+            .unwrap()
+            .len();
+        let b = plain
+            .evaluator(&ctx)
+            .run_with_node(RoXmlNavigator::new(&doc))
+            .unwrap()
+            .len();
+        assert_eq!(a, b, "{source}");
+        a
+    };
+    assert_eq!(count("//item[1]"), 100);
+    assert_eq!(count("(//item)[1]"), 1);
+    assert_eq!(count("//item"), 300);
+    assert_eq!(count("//item/.."), 100);
+    assert_eq!(count("//item[last()]"), 100);
+    assert_eq!(count("(//item)[last()]"), 1);
+}
+
+#[test]
+fn a_long_path_after_a_pair_and_a_deep_predicate_evaluate_alike() {
+    // Each `/order[1]/..` gives `orders` back once. (`/order/..` would give
+    // it once per order: the steps keep duplicates until the end of the
+    // path, so 300 of them would double the sequence 300 times.)
+    let long = format!("//orders{}", "/order[1]/..".repeat(300));
+    let long_self = format!("//item{}", "/self::item".repeat(1000));
+    let deep_predicate = format!("//item[{}1{}]", "(".repeat(60), ")".repeat(60));
+    let deep_pair = format!("{}//item{}", "(".repeat(60), ")".repeat(60));
+    // A relative path of one path keeps its wrapper (the inner value is not
+    // known to be canonical); the pair inside is still found.
+    assert_eq!(
+        effective(&deep_pair),
+        format!(
+            "{}Path(root, Descendant(item)){}",
+            "Path(focus, ".repeat(60),
+            ")".repeat(60)
+        )
+    );
+    std::thread::Builder::new()
+        .stack_size(1 << 28)
+        .spawn(move || on_both_navigators(DOC, &[&long, &long_self, &deep_predicate, &deep_pair]))
+        .unwrap()
+        .join()
+        .unwrap();
 }

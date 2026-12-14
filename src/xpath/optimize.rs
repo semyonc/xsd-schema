@@ -18,8 +18,9 @@
 //! [`XPathExpr::arena`]: super::api::XPathExpr::arena
 
 use crate::xpath::arena::{AstArena, AstNodeId, NO_NODE};
-use crate::xpath::ast::AstNode;
+use crate::xpath::ast::{AstNode, Axis, KindTest, NodeTest, PathExprNode};
 use crate::xpath::depth::children;
+use crate::xpath::eval::{axis_step_keeps_document_order, SequenceShape};
 
 /// What compiling decided about one node: the work its handler can skip.
 ///
@@ -34,6 +35,28 @@ pub(crate) enum Form {
     /// in every evaluation context: the same value, the same error. The target
     /// is never itself forwarded, so one look reaches it.
     Forward(AstNodeId),
+    /// A path step, at its place in the one path that holds it: how it runs,
+    /// and what its result needs before the next step or the path's caller
+    /// reads it.
+    Step { how: StepForm, finish: Finish },
+}
+
+/// How a path step runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepForm {
+    /// The first step of a path, `descendant-or-self::node()`, followed by
+    /// `child::T`, neither with a predicate: from the one node the path starts
+    /// at, the two select what `descendant::T` selects. They run as that one
+    /// step, with the second step's id and test; the second is consumed with
+    /// the first.
+    DescendantPair,
+}
+
+/// What a step's result needs before it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Finish {
+    /// Nothing: it is in document order without duplicates.
+    Pass,
 }
 
 /// A walk's stack entry with this bit is a node whose children are done; one
@@ -52,30 +75,83 @@ const CHILDREN_DONE: u32 = 1 << 31;
 pub(crate) fn optimize(arena: &mut AstArena, root: AstNodeId) -> AstNodeId {
     let len = arena.len();
     let mut forms = vec![Form::Plain; len];
-    let mut entered = vec![false; len];
+    // How often each node was reached: 0, 1, or 2 for twice or more.
+    let mut reached = vec![0u8; len];
+    // The first steps of the paths that start with a descendant pair.
+    let mut pairs = Vec::new();
     let mut stack: Vec<u32> = Vec::with_capacity(16);
     stack.push(root);
     while let Some(entry) = stack.pop() {
         if entry & CHILDREN_DONE != 0 && entry != NO_NODE {
             let id = entry & !CHILDREN_DONE;
-            if entered.get(id as usize) == Some(&true) {
+            if reached.get(id as usize).is_some_and(|&times| times > 0) {
                 forms[id as usize] = decide(arena, id, &forms);
+                if let AstNode::PathExpr(path) = arena.get(id) {
+                    pairs.extend(descendant_pair(arena, path));
+                }
             }
             continue;
         }
         // A child id past the end of the arena (a sentinel) is no node.
-        let Some(was_entered) = entered.get_mut(entry as usize) else {
+        let Some(times) = reached.get_mut(entry as usize) else {
             continue;
         };
-        if std::mem::replace(was_entered, true) {
+        *times = (*times + 1).min(2);
+        if *times > 1 {
             continue;
         }
         stack.push(entry | CHILDREN_DONE);
         children(arena.get(entry), &mut stack);
     }
+    // A step's form holds for its place in one path: a step reached from two
+    // places (which no parsed tree has) keeps none.
+    for first in pairs {
+        if reached[first as usize] == 1 {
+            forms[first as usize] = Form::Step {
+                how: StepForm::DescendantPair,
+                finish: Finish::Pass,
+            };
+        }
+    }
     let entry = effective(&forms, root);
     arena.set_forms(forms);
     entry
+}
+
+/// The first step of `path` when the path starts with
+/// `descendant-or-self::node()/child::T`, neither step with a predicate, T a
+/// name test (bound) or `node()`.
+///
+/// From one node, the children of the node and of all its descendants are
+/// its descendants, each once: `descendant::T` with the same test, in
+/// document order without duplicates, which the two steps give only once
+/// sorted. A path starts from one node, the document node for a leading `/`
+/// (raising the same errors as before for a tree without one) or the context
+/// node. The second step keeps its whole test; an axis whose principal node
+/// kind is not element, another kind test, a predicate on either step (which
+/// sees each parent's children apart), or a pair after the first step keeps
+/// the two steps.
+fn descendant_pair(arena: &AstArena, path: &PathExprNode) -> Option<AstNodeId> {
+    let [first, second, ..] = path.steps[..] else {
+        return None;
+    };
+    let (AstNode::PathStep(all), AstNode::PathStep(child)) =
+        (arena.try_get(first)?, arena.try_get(second)?)
+    else {
+        return None;
+    };
+    let every_node = all.axis == Axis::DescendantOrSelf
+        && all.predicates.is_empty()
+        && matches!(all.test, NodeTest::Kind(KindTest::AnyKind));
+    let child_test = child.axis == Axis::Child
+        && child.predicates.is_empty()
+        && match &child.test {
+            NodeTest::Name(_) => child.resolved_test.is_some(),
+            NodeTest::Kind(kind) => matches!(kind, KindTest::AnyKind),
+        };
+    // The evaluation's own order rules say whether the one step passes.
+    let passes = axis_step_keeps_document_order(Axis::Descendant, SequenceShape::SINGLE_NODE);
+    (every_node && child_test && passes).then_some(first)
 }
 
 /// The node `id` evaluates to: the target of its forward, or itself.

@@ -51,7 +51,7 @@ use crate::xpath::operators::{
     general_ge_iter_collated, general_gt_iter_collated, general_le_iter_collated,
     general_lt_iter_collated, general_ne_iter_collated,
 };
-use crate::xpath::optimize::Form;
+use crate::xpath::optimize::{Finish, Form, StepForm};
 use crate::xpath::schema_cast::{cast_value, resolve_cast_target, CastTarget};
 use crate::xpath::sequence_ops::{
     except_with_tree_order, intersect_with_tree_order, union_with_tree_order,
@@ -97,7 +97,7 @@ pub fn eval_node<N: DomNavigator>(
                 // found the node it evaluates to below more wrappers.
                 let target = match arena.form(id) {
                     Form::Forward(target) => target,
-                    Form::Plain => expr.items[0],
+                    _ => expr.items[0],
                 };
                 return eval_node(arena, target, ctx);
             }
@@ -212,7 +212,7 @@ pub fn eval_node<N: DomNavigator>(
         AstNode::PathExpr(path_expr) => match arena.form(id) {
             // A path of one primary whose value is already canonical.
             Form::Forward(target) => eval_node(arena, target, ctx),
-            Form::Plain => eval_path_expr(arena, path_expr, ctx),
+            _ => eval_path_expr(arena, path_expr, ctx),
         },
 
         AstNode::FilterExpr(filter_expr) => eval_filter_expr(arena, id, filter_expr, ctx),
@@ -1390,7 +1390,27 @@ fn eval_path_expr<N: DomNavigator>(
     let mut shape = SequenceShape::SINGLE_NODE;
     let step_count = path_expr.steps.len();
 
-    for (step_idx, &step_id) in path_expr.steps.iter().enumerate() {
+    let mut step_idx = 0;
+    while step_idx < step_count {
+        let mut step_id = path_expr.steps[step_idx];
+        // The axis this step runs, when it is not the step's own: compiling
+        // found `descendant-or-self::node()/child::T` at the start of the
+        // path, which from the one node a path starts at is `descendant::T`.
+        // It runs as one step with the second step's id and test.
+        let mut axis_of_pair = None;
+        if let Form::Step {
+            how: StepForm::DescendantPair,
+            finish: Finish::Pass,
+        } = arena.form(step_id)
+        {
+            if let Some(&second) = path_expr.steps.get(step_idx + 1) {
+                debug_assert_eq!(step_idx, 0, "a descendant pair starts its path");
+                step_id = second;
+                step_idx += 1;
+                axis_of_pair = Some(Axis::Descendant);
+            }
+        }
+
         // §3.2: the combined result of every `E1/E2` is "returned in document
         // order" with "duplicate nodes ... eliminated". That normalization is
         // only *observable* at the end of the path or by a step that can see
@@ -1414,15 +1434,16 @@ fn eval_path_expr<N: DomNavigator>(
         }
         current_nodes = match step {
             AstNode::PathStep(path_step) => {
-                let axis = path_step.axis;
+                let axis = axis_of_pair.unwrap_or(path_step.axis);
                 // A forward axis over an input that is already in document
                 // order without duplicates needs no sort at all.
                 let already_ordered = axis_step_keeps_document_order(axis, shape);
+                debug_assert!(axis_of_pair.is_none() || already_ordered);
                 let input = match start.take() {
                     Some(node) => StepInput::One(node),
                     None => StepInput::Many(current_nodes),
                 };
-                let items = eval_axis_step(arena, step_id, path_step, input, ctx)?;
+                let items = eval_axis_step(arena, step_id, path_step, axis, input, ctx)?;
                 let sorted = if normalize && !already_ordered {
                     sort_document_order(items, &mut ctx.tree_order)?
                 } else {
@@ -1451,6 +1472,7 @@ fn eval_path_expr<N: DomNavigator>(
         if current_nodes.is_empty() {
             return Ok(XPathValue::empty());
         }
+        step_idx += 1;
     }
 
     Ok(XPathValue::from_sequence(current_nodes))
@@ -1506,7 +1528,7 @@ impl<N: DomNavigator> XmlNodeIterator for SliceNodeIterator<'_, N> {
 /// normalization of a step's result can be skipped; every field is a
 /// conservative "known to be true", never a guess.
 #[derive(Debug, Clone, Copy)]
-struct SequenceShape {
+pub(crate) struct SequenceShape {
     /// Known to be in document order with no duplicates.
     ordered: bool,
     /// Known to contain no node that is an ancestor of another node in it.
@@ -1517,7 +1539,7 @@ struct SequenceShape {
 
 impl SequenceShape {
     /// The start of an absolute or relative path: exactly one node.
-    const SINGLE_NODE: Self = Self {
+    pub(crate) const SINGLE_NODE: Self = Self {
         ordered: true,
         peers: true,
         single: true,
@@ -1534,7 +1556,7 @@ impl SequenceShape {
 /// True when concatenating an axis step's per-node results is guaranteed to
 /// yield document order without duplicates, so the §3.2 normalization of that
 /// step's result would be a no-op.
-fn axis_step_keeps_document_order(axis: Axis, input: SequenceShape) -> bool {
+pub(crate) fn axis_step_keeps_document_order(axis: Axis, input: SequenceShape) -> bool {
     match axis {
         // A reverse axis delivers reverse document order, which always has to
         // be turned around — except `parent`, which yields at most one node
@@ -1632,13 +1654,21 @@ fn combine_expr_step_results<N: DomNavigator>(
 /// sequence's length and not the length of the concatenation over all context
 /// nodes. The axis itself cannot observe a focus, so it is still evaluated in a
 /// single pass; the pass records where each context node's own run starts.
+///
+/// `axis` is the axis the step runs: its own, or `descendant` for a pair of
+/// steps that compiling found to be one (see [`StepForm::DescendantPair`]),
+/// whose second step `step` is. Its test and predicates are the step's.
 fn eval_axis_step<N: DomNavigator>(
     arena: &AstArena,
     step_id: AstNodeId,
     step: &PathStepNode,
+    axis: Axis,
     input: StepInput<N>,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
+    // The step's test was resolved for the principal node kind of its own
+    // axis; the axis it runs has the same one.
+    debug_assert_eq!(principal_node_kind(axis), principal_node_kind(step.axis));
     // The nodes the axis runs over, borrowed: the one node a path starts
     // from as an array of one, or the items the previous step gave, which
     // must all be nodes (XPTY0019).
@@ -1705,8 +1735,7 @@ fn eval_axis_step<N: DomNavigator>(
         items: nodes,
         index: None,
     };
-    let stepped =
-        apply_axis_iterator(step.axis, node_test, xpath_ctx, base_iter, want_runs, limit)?;
+    let stepped = apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, want_runs, limit)?;
 
     // Apply predicates if any
     if step.predicates.is_empty() {
