@@ -1675,6 +1675,22 @@ impl<N: DomNavigator> XmlNodeIterator for ExactAttributeIterator<'_, N> {
     }
 }
 
+/// The one attribute of `node` that `test` names, or none, drained into
+/// `sink`. Never inlined: the general axis in [`run_axis`] keeps the code it
+/// had without this form.
+#[inline(never)]
+fn exact_attribute<N: DomNavigator, S: AxisSink<N>>(
+    node: &N,
+    test: ResolvedNameTest<'_>,
+    sink: S,
+) -> Result<S::Output, XPathError> {
+    sink.drain(&mut ExactAttributeIterator {
+        nav: Some(node.clone()),
+        test,
+        found: false,
+    })
+}
+
 /// The expanded name of `attribute(QName)` with no type, the node test a step
 /// `attribute::QName` (or `@QName`) gets: the one test the exact attribute walk
 /// replaces. A wildcard, a type or any other test is `None` and keeps its full
@@ -1942,20 +1958,14 @@ fn run_axis<N: DomNavigator, S: AxisSink<N>>(
     };
     // `attribute::QName` from one node: its one attribute of the name, found
     // by walking its attributes, without the axis machinery.
-    if let (Some(kept), [XmlItem::Node(node)], Some(name)) = (
-        kept,
-        nodes,
-        node_test.as_ref().and_then(exact_attribute_name),
-    ) {
+    if let (Some(kept), [XmlItem::Node(node)]) = (kept, nodes) {
         if kept.exact_attribute && axis == Axis::Attribute {
-            if let Some(test) = ResolvedNameTest::resolve(name, static_context.names) {
-                return sink(1)
-                    .drain(&mut ExactAttributeIterator {
-                        nav: Some(node.clone()),
-                        test,
-                        found: false,
-                    })
-                    .map(Some);
+            if let Some(test) = node_test
+                .as_ref()
+                .and_then(exact_attribute_name)
+                .and_then(|name| ResolvedNameTest::resolve(name, static_context.names))
+            {
+                return exact_attribute(node, test, sink(1)).map(Some);
             }
         }
     }
@@ -2849,8 +2859,11 @@ pub(crate) struct KeptStep {
 
 /// Keep, for every path step and filter expression of `arena`, what an
 /// evaluation would compute from the tree alone. Call once the whole
-/// expression is bound: the arena drops it at its next change.
-pub(crate) fn keep_steps(arena: &mut AstArena) {
+/// expression is bound: the arena drops it at its next change. With
+/// `optimized`, also mark the steps an optimized tree evaluates in a form of
+/// their own (an exact attribute); a tree evaluated as written gets none, so
+/// it runs every step through the general axis.
+pub(crate) fn keep_steps(arena: &mut AstArena, optimized: bool) {
     let mut kept = Vec::new();
     for id in 0..arena.len() as AstNodeId {
         let (predicates, node_test) = match arena.get(id) {
@@ -2868,7 +2881,8 @@ pub(crate) fn keep_steps(arena: &mut AstArena) {
         if predicates.is_empty() && node_test.is_none() {
             continue;
         }
-        let exact_attribute = predicates.is_empty()
+        let exact_attribute = optimized
+            && predicates.is_empty()
             && matches!(arena.get(id), AstNode::PathStep(step) if step.axis == Axis::Attribute)
             && node_test.as_ref().and_then(exact_attribute_name).is_some();
         let shapes = PredicateShapes::of(arena, predicates);

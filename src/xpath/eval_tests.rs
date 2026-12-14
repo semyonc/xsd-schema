@@ -9706,7 +9706,7 @@ mod steps_kept_by_the_arena {
         let mut arena = parsed.arena;
         let ctx = XPathContext::new(names);
         bind_node(&mut arena, parsed.root, &ctx, &mut NameBinder::new()).expect("bind");
-        keep_steps(&mut arena);
+        keep_steps(&mut arena, true);
         (arena, parsed.root)
     }
 
@@ -9764,7 +9764,7 @@ mod steps_kept_by_the_arena {
         )[0];
         *arena.get_mut(literal) = AstNode::Value(ValueNode::Integer("1".to_string()));
         assert_eq!(evaluate(&arena, root, &names), "1");
-        keep_steps(&mut arena);
+        keep_steps(&mut arena, true);
         assert_eq!(evaluate(&arena, root, &names), "1");
     }
 
