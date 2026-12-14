@@ -45,10 +45,10 @@ pub(crate) enum Form {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StepForm {
     /// The first step of a path, `descendant-or-self::node()`, followed by
-    /// `child::T`, neither with a predicate: from the one node the path starts
-    /// at, the two select what `descendant::T` selects. They run as that one
-    /// step, with the second step's id and test; the second is consumed with
-    /// the first.
+    /// `child::T`, neither with a predicate, and no predicate on the axis
+    /// steps right after them: from the one node the path starts at, the two
+    /// select what `descendant::T` selects. They run as that one step, with
+    /// the second step's id and test; the second is consumed with the first.
     DescendantPair,
 }
 
@@ -131,6 +131,16 @@ pub(crate) fn optimize(arena: &mut AstArena, root: AstNodeId) -> AstNodeId {
 /// kind is not element, another kind test, a predicate on either step (which
 /// sees each parent's children apart), or a pair after the first step keeps
 /// the two steps.
+///
+/// So does a predicate on any axis step of the run of axis steps that follows
+/// the pair. The steps of that run get their input unsorted (the sort waits
+/// for the end of the run), and the two steps give one parent's children
+/// after another, where the one step gives document order: the same nodes,
+/// in another order. A step runs its predicates once per input node, in input
+/// order, so they would run in another order too, which a host sees (the
+/// calls of its function evaluator and collations, the first error raised,
+/// the warning recorded). Steps without predicates test nodes only, which
+/// nothing observes; a step that is not an axis step gets its input sorted.
 fn descendant_pair(arena: &AstArena, path: &PathExprNode) -> Option<AstNodeId> {
     let [first, second, ..] = path.steps[..] else {
         return None;
@@ -151,7 +161,14 @@ fn descendant_pair(arena: &AstArena, path: &PathExprNode) -> Option<AstNodeId> {
         };
     // The evaluation's own order rules say whether the one step passes.
     let passes = axis_step_keeps_document_order(Axis::Descendant, SequenceShape::SINGLE_NODE);
-    (every_node && child_test && passes).then_some(first)
+    let later_predicate = path.steps[2..]
+        .iter()
+        .map_while(|&id| match arena.try_get(id) {
+            Some(AstNode::PathStep(step)) => Some(step),
+            _ => None,
+        })
+        .any(|step| !step.predicates.is_empty());
+    (every_node && child_test && passes && !later_predicate).then_some(first)
 }
 
 /// The node `id` evaluates to: the target of its forward, or itself.

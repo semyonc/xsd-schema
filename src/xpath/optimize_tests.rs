@@ -4,6 +4,8 @@
 //! them, which must agree in everything a caller can observe.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::rc::Rc;
 
 use super::*;
 use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
@@ -19,7 +21,9 @@ use crate::xpath::error::XPathError;
 use crate::xpath::functions::{BuiltinEvaluator, FunctionEvaluator, FunctionHandle, XPathValue};
 use crate::xpath::iterator::XmlItem;
 use crate::xpath::node_ops::same_node;
-use crate::xpath::{DomNavigator, RoXmlNavigator, XPathMode};
+use crate::xpath::{
+    Collation, CollationResolver, DomNavigator, DomNodeType, RoXmlNavigator, XPathMode,
+};
 
 // ============================================================================
 // The forms an evaluation runs
@@ -246,7 +250,7 @@ fn a_tree_built_by_hand_is_plain() {
 /// The test document: nested items, items in another namespace with the same
 /// local name, text, a comment, a processing instruction, and a quantity that
 /// is not a number.
-const DOC: &str = r#"<orders xmlns:a="urn:a"><order id="o1" date="2026-01-01"><item sku="P1" qty="5" price="10"/><item sku="P2" qty="15" price="200"/><note>first</note></order><order id="o2"><item sku="P1" qty="x" price="300"/><!--c--><?pi data?>text<sub><item sku="P3" qty="1"/><a:item sku="A1"/></sub></order><a:order><a:item sku="A2"/><item sku="P4" qty="2"/></a:order></orders>"#;
+const DOC: &str = r#"<orders xmlns:a="urn:a"><order id="o1" date="2026-01-01"><item sku="P1" qty="5" price="10"/><item sku="P2" qty="15" price="200"/><note>first</note></order><order id="o2"><item sku="P1" qty="x" price="300"/><!--c--><?pi data?>text<sub><item sku="P3" qty="1"/><a:item sku="A1"/></sub></order><a:order><a:item sku="A2"/><item sku="P4" qty="y"/></a:order></orders>"#;
 
 /// What a caller can observe of one evaluation.
 #[derive(Debug)]
@@ -254,8 +258,90 @@ struct Observed<N: DomNavigator> {
     /// The value, as the variant it came in, or the error's code and text.
     value: Result<XPathValue<N>, (Option<&'static str>, String)>,
     warnings: Vec<(&'static str, String)>,
-    /// The calls the function evaluator received, in order.
+    /// The calls the function evaluator received, in order: the function and
+    /// every argument's items, a node by where it is in its tree.
     calls: Vec<String>,
+    /// The calls of the collation resolver and of its collation, in order.
+    collations: Vec<String>,
+}
+
+/// A node as a caller can tell it from another: its path of positions from
+/// the top of its tree, an attribute or namespace node by its name. The same
+/// node gives the same key in every evaluation.
+fn node_key<N: DomNavigator>(node: &N) -> String {
+    let mut steps = Vec::new();
+    let mut at = node.clone();
+    loop {
+        let step = match at.node_type() {
+            DomNodeType::Attribute => format!("@{}", at.name()),
+            DomNodeType::Namespace => format!("namespace({})", at.local_name()),
+            _ => {
+                let mut position = 1;
+                let mut sibling = at.clone();
+                while sibling.move_to_prev_sibling() {
+                    position += 1;
+                }
+                position.to_string()
+            }
+        };
+        if !at.move_to_parent() {
+            steps.push(format!("{:?}", at.node_type()));
+            break;
+        }
+        steps.push(step);
+    }
+    steps.reverse();
+    steps.join("/")
+}
+
+/// The items of a value as a caller can tell them apart: a node by its key,
+/// an atomic value by its type and value.
+fn items_shown<N: DomNavigator>(value: &XPathValue<N>) -> String {
+    let items: Vec<String> = value
+        .as_slice()
+        .iter()
+        .map(|item| match item {
+            XmlItem::Node(node) => node_key(node),
+            XmlItem::Atomic(atomic) => format!("{atomic:?}"),
+        })
+        .collect();
+    format!("[{}]", items.join(" "))
+}
+
+/// The URI of the recording collation (see [`recording_collation`]).
+const RECORDING_COLLATION: &str = "urn:x-test:recording-collation";
+
+thread_local! {
+    /// The collation calls of the evaluation running on this thread.
+    static COLLATIONS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A host's collation resolver that records every call, and answers with a
+/// collation that records every comparison and orders by code point.
+#[derive(Debug)]
+struct RecordingResolver;
+
+impl CollationResolver for RecordingResolver {
+    fn resolve(&self, uri: &str) -> Option<Rc<dyn Collation>> {
+        COLLATIONS.with(|log| log.borrow_mut().push(format!("resolve {uri}")));
+        Some(Rc::new(RecordingCollation))
+    }
+}
+
+struct RecordingCollation;
+
+impl Collation for RecordingCollation {
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        COLLATIONS.with(|log| log.borrow_mut().push(format!("compare {a:?} {b:?}")));
+        a.cmp(b)
+    }
+}
+
+/// `ctx` with the recording collation as its default: every comparison of
+/// two strings goes to the host.
+fn recording_collation(ctx: XPathContext<'_>) -> XPathContext<'_> {
+    ctx.with_collation_resolver(&RecordingResolver)
+        .with_default_collation(RECORDING_COLLATION)
 }
 
 /// A function evaluator that records every call and then answers with the
@@ -273,10 +359,10 @@ impl<N: DomNavigator> FunctionEvaluator<N> for Recorder<'_> {
         ctx: &mut DynamicContext<'_, N>,
         args: Vec<XPathValue<N>>,
     ) -> Result<XPathValue<N>, XPathError> {
-        let lens: Vec<String> = args.iter().map(|arg| arg.len().to_string()).collect();
+        let shown: Vec<String> = args.iter().map(items_shown).collect();
         self.log
             .borrow_mut()
-            .push(format!("{handle:?}({})", lens.join(",")));
+            .push(format!("{handle:?}({})", shown.join(", ")));
         let value = BuiltinEvaluator.eval(handle, ctx, args)?;
         Ok(if self.uncanonical {
             XPathValue::Sequence(value.into_vec())
@@ -324,6 +410,7 @@ fn observe<'d, N: DomNavigator + 'd>(
         uncanonical,
     };
     let warnings = RefCell::new(Vec::new());
+    COLLATIONS.with(|log| log.borrow_mut().clear());
     let value = expr
         .evaluator(ctx)
         .with_warnings(&warnings)
@@ -347,6 +434,7 @@ fn observe<'d, N: DomNavigator + 'd>(
         value,
         warnings,
         calls: log.into_inner(),
+        collations: COLLATIONS.with(|log| log.take()),
     }
 }
 
@@ -359,6 +447,12 @@ fn agree<N: DomNavigator>(a: &Observed<N>, b: &Observed<N>) -> Result<(), String
     }
     if a.calls != b.calls {
         return Err(format!("calls {:?} / {:?}", a.calls, b.calls));
+    }
+    if a.collations != b.collations {
+        return Err(format!(
+            "collation calls {:?} / {:?}",
+            a.collations, b.collations
+        ));
     }
     let (a, b) = match (&a.value, &b.value) {
         (Err(a), Err(b)) if a == b => return Ok(()),
@@ -454,14 +548,24 @@ fn x_values<N: DomNavigator>(root: &N) -> Vec<XPathValue<N>> {
 }
 
 /// Compile each of `sources` with and without the decisions, in every mode,
-/// and evaluate both from every focus of the tree under `root`, with every
-/// value of `$x`, with a function evaluator that answers as the built-in one
-/// and with one that answers with vectors; every pair must agree. Returns how
-/// many evaluations were compared.
+/// with the code point collation and with a host's recording collation as the
+/// default, and evaluate both from every focus of the tree under `root`, with
+/// every value of `$x`, with a function evaluator that answers as the built-in
+/// one and with one that answers with vectors; every pair must agree, host
+/// calls included. Returns how many evaluations were compared.
 fn differential<N: DomNavigator>(names: &NameTable, root: &N, sources: &[&str]) -> usize {
     let mut compared = 0;
-    for mode in [Mode::XPath20, Mode::Compatible, Mode::XPath10] {
+    let modes = [Mode::XPath20, Mode::Compatible, Mode::XPath10];
+    for (mode, collating) in modes
+        .into_iter()
+        .flat_map(|mode| [(mode, false), (mode, true)])
+    {
         let ctx = static_context(names, mode);
+        let ctx = if collating {
+            recording_collation(ctx)
+        } else {
+            ctx
+        };
         let focuses = focuses(root, names);
         for source in sources {
             let optimized = XPathExpr::compile_with_vars(source, &ctx, &["x"]);
@@ -485,7 +589,9 @@ fn differential<N: DomNavigator>(names: &NameTable, root: &N, sources: &[&str]) 
                                 Focus::Item(at) => item(at),
                             };
                             let x = value(&x);
-                            panic!("{mode:?} `{source}` from {at}, $x = {x}: {difference}");
+                            panic!(
+                                "{mode:?} (collating {collating}) `{source}` from {at}, $x = {x}: {difference}"
+                            );
                         }
                         compared += 1;
                     }
@@ -731,9 +837,11 @@ fn a_leading_descendant_pair_runs_as_one_descendant_step() {
             "//item/@sku",
             "Path(root, Descendant(item), Attribute(sku))",
         ),
+        ("//item/..", "Path(root, Descendant(item), Parent(node()))"),
+        ("//item/x", "Path(root, Descendant(item), Child(x))"),
         (
-            "//item/x[1]",
-            "Path(root, Descendant(item), Child(x)[Integer(1)])",
+            "//item/(x[1])",
+            "Path(root, Descendant(item), Path(focus, Child(x)[Integer(1)]))",
         ),
         (
             "/descendant-or-self::node()/child::item",
@@ -811,6 +919,30 @@ fn shapes_that_are_not_the_leading_pair_keep_their_steps() {
         ("//element()", "Path(root, DescendantOrSelf(node()), Child(element()))"),
         ("//element(item)", "Path(root, DescendantOrSelf(node()), Child(element(item)))"),
         ("//document-node()", "Path(root, DescendantOrSelf(node()), Child(document-node()))"),
+        // An axis step with a predicate follows the pair, with only axis
+        // steps between: the pair would give it its input in document order,
+        // where the two steps give one parent's children after another, so
+        // its predicate would run in another order.
+        (
+            "//item/x[1]",
+            "Path(root, DescendantOrSelf(node()), Child(item), Child(x)[Integer(1)])",
+        ),
+        (
+            "//*/*[name(.) = 'c']",
+            "Path(root, DescendantOrSelf(node()), Child(*), Child(*)[GeneralEq(Path(focus, Call(name, ContextItem)), String(\"c\"))])",
+        ),
+        (
+            "//a/b/c[1]",
+            "Path(root, DescendantOrSelf(node()), Child(a), Child(b), Child(c)[Integer(1)])",
+        ),
+        (
+            "//item/@sku[. = 'P1']",
+            "Path(root, DescendantOrSelf(node()), Child(item), Attribute(sku)[GeneralEq(ContextItem, String(\"P1\"))])",
+        ),
+        (
+            "//item/..[1]",
+            "Path(root, DescendantOrSelf(node()), Child(item), Parent(node())[Integer(1)])",
+        ),
         // The second step is not an axis step.
         ("//(item)", "Path(root, DescendantOrSelf(node()), Path(focus, Child(item)))"),
         ("//.", "Path(root, DescendantOrSelf(node()), ContextItem)"),
@@ -955,7 +1087,46 @@ const PAIR_SOURCES: &[&str] = &[
     "for $i in //item return $i/@sku",
     "some $i in //item satisfies $i/@qty = 'x'",
     "//item/@qty * 2",
+    "//*/*[name(.) = 'item']",
+    "//*/*[xs:integer(@qty) ge 0]",
+    "count(//*/*[xs:integer(@qty) ge 0])",
+    "//order/item[xs:integer(@qty) ge 0]",
+    "//orders/order/item[xs:integer(@qty) ge 0]",
+    "//*/*/@qty[xs:integer(.) ge 0]",
+    "exists(//*/*/@qty[xs:integer(.) ge 0])",
+    "//item/..[name(.) != 'x']",
+    "//*/*[@sku = 'P1']",
+    "//*/*[@sku < 'P3']",
+    "//item/x[1]",
+    "//item/(x[1])",
+    "//item/(.[xs:integer(@qty) ge 0])",
+    "(//*/*[xs:integer(@qty) ge 0])[1]",
+    ".//*/*[name(.) = 'item']",
 ];
+
+/// Two failing values in two subtrees, the first in document order under the
+/// second parent a `//*/*` step reaches: a predicate run in another order
+/// raises another error, calls a host with other nodes first, and records
+/// another warning.
+const TWO_FAILURES: &str = r#"<r><a><x><c n="1" d="0" t="PT51.1234567890123456789012345678S">1</c></x></a><b><c n="q" d="1" t="PT52.1234567890123456789012345678S">q</c></b></r>"#;
+
+const TWO_FAILURE_SOURCES: &[&str] = &[
+    "//*/*[xs:integer(@n) idiv xs:integer(@d) ge 0]",
+    "count(//*/*[xs:integer(@n) idiv xs:integer(@d) ge 0])",
+    "exists(//*/*/@n[xs:integer(.) idiv xs:integer(../@d) ge 0])",
+    "//*/@n[xs:integer(.) idiv (xs:integer(.) - 1) ge 0]",
+    "//*/*[name(.) = 'c']",
+    "//*/*[. = 'q']",
+    "//*/*[xs:dayTimeDuration(@t) + xs:dayTimeDuration('PT0.0000000000000000000000000001S') gt xs:dayTimeDuration('PT0S')]",
+    ".//*/*[name(.) = 'c']",
+    "//*/*",
+    "//c/..",
+];
+
+#[test]
+fn predicates_after_a_pair_run_in_the_order_they_ran_before() {
+    on_both_navigators(TWO_FAILURES, TWO_FAILURE_SOURCES);
+}
 
 #[test]
 fn descendant_pairs_agree_with_and_without_the_decisions() {
