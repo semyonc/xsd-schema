@@ -4592,6 +4592,76 @@ fn eval_on_doc(expr: &str, xml: &str) -> Result<String, Option<&'static str>> {
 /// to the next axis step, to an expression step, to a predicate, and to the
 /// caller as one item; the second node starts a vector. The values are the
 /// same either way, and so is the canonical form of the path's value.
+/// `node()` on every axis selects every node of the axis: each kind the axis
+/// can give, once, and in the axis's order where a predicate sees it; on both
+/// navigators.
+#[test]
+fn a_node_step_selects_every_node_of_its_axis() {
+    use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::table::NameTable;
+    use crate::xpath::api::XPathExpr;
+    use crate::xpath::RoXmlNavigator;
+
+    const DOC: &str = r#"<?pi top?><!--c0--><r xmlns:p="urn:p" a="1" p:b="2"><x>t1<!--c1--><?pi in?><y c="3">t2</y></x>t3<p:z/><x/></r><!--c2-->"#;
+    const AXES: &[(&str, bool)] = &[
+        ("child", false),
+        ("descendant", false),
+        ("descendant-or-self", false),
+        ("self", false),
+        ("attribute", false),
+        ("following-sibling", false),
+        ("following", false),
+        ("parent", true),
+        ("ancestor", true),
+        ("ancestor-or-self", true),
+        ("preceding-sibling", true),
+        ("preceding", true),
+    ];
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    let doc = roxmltree::Document::parse(DOC).unwrap();
+    let bump = bumpalo::Bump::new();
+    let buffer = BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(DOC.as_bytes())
+        .unwrap();
+    let truth = |source: &str| {
+        let expr = XPathExpr::compile(source, &ctx).unwrap();
+        let roxml = expr
+            .evaluator(&ctx)
+            .run_with_node(RoXmlNavigator::new(&doc))
+            .map(|v| v.as_bool());
+        let buffered = expr
+            .evaluator(&ctx)
+            .run_with_node(BufferDocNavigator::new(&buffer, buffer.root()))
+            .map(|v| v.as_bool());
+        for (navigator, value) in [("roxmltree", roxml), ("buffer", buffered)] {
+            let value = value.unwrap_or_else(|e| panic!("{navigator}: {source}: {e}"));
+            assert_eq!(value, Some(true), "{navigator}: {source}");
+        }
+    };
+    for &(axis, reverse) in AXES {
+        let kinds = format!(
+            "{axis}::element() | {axis}::attribute() | {axis}::text() | {axis}::comment() \
+             | {axis}::processing-instruction() | {axis}::document-node()"
+        );
+        // The same nodes as every kind test together.
+        truth(&format!(
+            "every $n in (//node(), //@*) satisfies \
+             (count($n/{axis}::node()) = count($n/({kinds})) \
+             and count($n/{axis}::node() except $n/({kinds})) = 0)"
+        ));
+        // The nearest node first where a predicate sees the axis.
+        let nearest = if reverse { "last()" } else { "1" };
+        truth(&format!(
+            "every $n in (//node(), //@*) satisfies \
+             (empty($n/{axis}::node()) or $n/{axis}::node()[1] is $n/({kinds})[{nearest}])"
+        ));
+    }
+    // Some node of every kind is reached.
+    truth("count(//node()) = 13 and count(/descendant-or-self::node()) = 14 and count(//@*) = 3");
+}
+
 #[test]
 fn one_node_and_many_nodes_go_through_a_path_alike() {
     use crate::xpath::api::XPathExpr;

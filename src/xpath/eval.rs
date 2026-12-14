@@ -23,8 +23,9 @@ use crate::types::{
 use crate::xpath::arena::{AstArena, AstNodeId, NumericLiteral};
 use crate::xpath::ast::{
     AstNode, Axis, BinaryOpKind, FilterExprNode, ForBinding, ForNode, FunctionCallNode,
-    ItemTypeNode, NodeTest as AstNodeTest, OccurrenceIndicator, PathExprNode, PathStepNode,
-    QuantifiedNode, QuantifierKind, TypeExprKind, TypeExprNode, ValueNode, VarRefNode,
+    ItemTypeNode, KindTest, NodeTest as AstNodeTest, OccurrenceIndicator, PathExprNode,
+    PathStepNode, QuantifiedNode, QuantifierKind, TypeExprKind, TypeExprNode, ValueNode,
+    VarRefNode,
 };
 use crate::xpath::axis_iterators::{
     AncestorAxis, AttributeAxis, ChildAxis, DescendantNodeIterator, FollowingNodeIterator,
@@ -1990,6 +1991,10 @@ fn step_to_node_test(
             };
             Ok(Some(name_test_for_principal_kind(resolved, principal)))
         }
+        // `node()` matches every node, so the step keeps every node its axis
+        // gives, as with no test at all; a test would be asked of each node
+        // only to say yes.
+        AstNodeTest::Kind(KindTest::AnyKind) => Ok(None),
         AstNodeTest::Kind(kind_test) => Ok(Some(NodeTest::Type(SequenceType::one(
             crate::xpath::node_test::item_type_of_kind_test(kind_test, ctx)?,
         )))),
