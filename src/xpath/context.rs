@@ -345,11 +345,17 @@ impl<'a> XPathContext<'a> {
     /// run that passes `p`. Only errors are skipped. An evaluation that raises
     /// no error with the switch off gives the same value, warnings and calls
     /// of a host's functions and collations with it on. One that raises an
-    /// error with the switch off raises the same error with it on, or returns
-    /// the value it would give if the nodes it did not read raised none.
+    /// error with the switch off does one of three things with it on: raises
+    /// the same error; returns the value it gives when the nodes it did not
+    /// read raise none; or raises another error, one that a later part of the
+    /// expression raises. XPath 2.0 §2.3.1 leaves open which error is
+    /// reported: "If more than one error is present, or if an error condition
+    /// comes within the scope of more than one error defined in this
+    /// specification, then any non-empty subset of these errors may be
+    /// reported."
     ///
-    /// A predicate is stopped in only when evaluating it on a node can do
-    /// nothing but give a value or raise an error: it holds no arithmetic
+    /// The evaluation stops only at a predicate whose evaluation on a node can
+    /// do nothing but give a value or raise an error: it holds no arithmetic
     /// (which can warn) and calls no function but a few built-ins that warn
     /// of nothing and call no host. The stop needs the built-in function
     /// evaluator, the codepoint collation as the default collation, and plain
