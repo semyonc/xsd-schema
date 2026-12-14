@@ -2180,15 +2180,13 @@ fn run_axis<N: DomNavigator, S: AxisSink<N>>(
 
     // Convert the step's node test to runtime NodeTest
     let kept = arena.kept_step(step_id);
-    let node_test = match kept.and_then(|kept| kept.node_test.as_ref()) {
-        Some(test) => Some(test.clone()),
-        None => step_to_node_test(step, static_context)?,
-    };
     // `attribute::QName` from one node: its attributes of the name, found by
-    // walking its attributes, without the axis machinery.
+    // walking its attributes, without the axis machinery (and without a copy
+    // of the kept node test, which the walk only reads).
     if let (Some(kept), [XmlItem::Node(node)]) = (kept, nodes) {
         if kept.exact_attribute && axis == Axis::Attribute {
-            if let Some(test) = node_test
+            if let Some(test) = kept
+                .node_test
                 .as_ref()
                 .and_then(exact_attribute_name)
                 .and_then(|name| ResolvedNameTest::resolve(name, static_context.names))
@@ -2197,6 +2195,10 @@ fn run_axis<N: DomNavigator, S: AxisSink<N>>(
             }
         }
     }
+    let node_test = match kept.and_then(|kept| kept.node_test.as_ref()) {
+        Some(test) => Some(test.clone()),
+        None => step_to_node_test(step, static_context)?,
+    };
 
     // Apply axis iterator. It reads the static context only to test a node:
     // a test that reads nothing of it but the name table gets a context of the
