@@ -2592,6 +2592,18 @@ const RUNS_SOURCES: &[&str] = &[
     "//i[@q > 10][last()]",
     "o/i[@q > 10][1]/@q",
     "o/i[@q > 10][1][@q]",
+    // A third predicate filters what the position selected.
+    "o/i[@q > 10][1][@q > 25]",
+    "o/i[@q > 10][last()][@q < 45]",
+    "o/i[@q > 10][1][2]",
+    "o/i[@q > 10][last()][position() > 1]",
+    "i[@q > 10][1][@q < 25]",
+    "i[@q > 10][last()][@q < 35]",
+    "i[@q > 10][1][last()]",
+    "i[@q > 10][last()][2]",
+    "count(o/i[@q > 10][1][@q > 25])",
+    "exists(o[2]/i[@q > 10][1][@q < 25])",
+    "empty(o/i[@q > 10][last()][2])",
     "o/i[@q > 10][position() = 1]",
     "count(o/i[@q > 10][1])",
     "count(o/i[@q > 10][last()])",
@@ -2606,6 +2618,66 @@ const RUNS_SOURCES: &[&str] = &[
 #[test]
 fn positions_select_from_the_survivors_of_each_run() {
     on_both_navigators(RUNS_DOC, RUNS_SOURCES);
+}
+
+/// `source` compiled and evaluated under `ctx` from the element below `root`:
+/// its items as [`items_shown`] gives them, or the code of its error.
+fn from_element<N: DomNavigator>(
+    source: &str,
+    ctx: &XPathContext<'_>,
+    root: &N,
+) -> Result<String, Option<&'static str>> {
+    let mut element = root.clone();
+    assert!(element.move_to_first_child());
+    XPathExpr::compile(source, ctx)
+        .unwrap()
+        .evaluator(ctx)
+        .run_with_node(element)
+        .map(|value| items_shown(&value))
+        .map_err(|error| error.error_code())
+}
+
+/// A third predicate after `[p][n]` or `[p][last()]` filters the node they
+/// selected, whether it selects by position or not, from one input node and
+/// from several, with the early-exit switch off and on.
+#[test]
+fn a_third_predicate_filters_what_a_position_selected() {
+    // The survivors of `[@q > 10]`: `20` in the first order, `30` and `40` in
+    // the second, none in the third, `50` in the fourth.
+    const CASES: &[(&str, &str)] = &[
+        ("o/i[@q > 10][1][@q > 25]", "[Root/1/2/4 Root/1/4/1]"),
+        ("o/i[@q > 10][last()][@q < 45]", "[Root/1/1/2 Root/1/2/5]"),
+        ("o/i[@q > 10][1][2]", "[]"),
+        ("o/i[@q > 10][last()][position() > 1]", "[]"),
+        ("o[2]/i[@q > 10][1][@q < 25]", "[]"),
+        ("o[2]/i[@q > 10][last()][@q < 35]", "[]"),
+        ("o[2]/i[@q > 10][1][2]", "[]"),
+        ("o[2]/i[@q > 10][last()][position() > 1]", "[]"),
+        ("o[2]/i[@q > 10][last()][@q > 35]", "[Root/1/2/5]"),
+    ];
+    fn check<N: DomNavigator>(names: &NameTable, root: &N) {
+        let off = static_context(names, Mode::XPath20);
+        let on = off.clone().with_early_exit(true);
+        for (source, expected) in CASES {
+            for ctx in [&off, &on] {
+                assert_eq!(
+                    from_element(source, ctx, root).as_deref(),
+                    Ok(*expected),
+                    "`{source}`, switch {}",
+                    ctx.early_exit()
+                );
+            }
+        }
+    }
+    let names = NameTable::new();
+    let bump = bumpalo::Bump::new();
+    let buffer = BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(RUNS_DOC.as_bytes())
+        .unwrap();
+    check(&names, &BufferDocNavigator::new(&buffer, buffer.root()));
+    let doc = roxmltree::Document::parse(RUNS_DOC).unwrap();
+    check(&names, &RoXmlNavigator::new(&doc));
 }
 
 // ============================================================================
@@ -2892,4 +2964,97 @@ fn the_switch_is_read_when_compiling_and_when_evaluating() {
             evaluator.context().set_function_evaluator(Some(&recorder));
         });
     assert!(hosted.is_err());
+}
+
+/// Two orders: the second quantity of the first is no number, those of the
+/// second are. A predicate that holds for the first item raises on the second.
+const QUIET_DOC: &str = r#"<r><o><i q="20"/><i q="x"/></o><o><i q="30"/><i q="40"/></o></r>"#;
+
+/// Predicates alike but for one call: the first calls only built-ins the
+/// evaluation may stop at, the second `concat`, `substring`, `contains` or
+/// `sum`, which it may not.
+const QUIET_PAIRS: &[(&str, &str)] = &[
+    (
+        "xs:integer(string(@q)) gt 15",
+        "xs:integer(concat(@q, '')) gt 15",
+    ),
+    (
+        "xs:integer(normalize-space(@q)) gt 15",
+        "xs:integer(substring(@q, 1)) gt 15",
+    ),
+    (
+        "string-length(@q) = 2 or xs:integer(@q) gt 15",
+        "contains(@q, '0') or xs:integer(@q) gt 15",
+    ),
+    ("number(xs:integer(@q)) gt 15", "sum(xs:integer(@q)) gt 15"),
+];
+
+/// The shapes an evaluation may stop in, their last step from several input
+/// nodes and from one; `{p}` is the predicate.
+const STOP_SHAPES: &[&str] = &[
+    "exists(o/i[{p}])",
+    "exists(o[1]/i[{p}])",
+    "empty(o/i[{p}])",
+    "empty(o[1]/i[{p}])",
+    "boolean(o/i[{p}])",
+    "boolean(o[1]/i[{p}])",
+    "not(o/i[{p}])",
+    "not(o[1]/i[{p}])",
+    "o/i[{p}][1]",
+    "o[1]/i[{p}][1]",
+];
+
+/// With the switch on, a predicate evaluated in place that calls a built-in
+/// outside the ones the evaluation may stop at raises the error it raises with
+/// the switch off; the same predicate with a call from them stops before the
+/// item that raises.
+#[test]
+fn a_call_outside_the_quiet_built_ins_keeps_the_error() {
+    fn check<N: DomNavigator>(names: &NameTable, root: &N) {
+        let off = static_context(names, Mode::XPath20);
+        let on = off.clone().with_early_exit(true);
+        for (quiet, other) in QUIET_PAIRS {
+            for shape in STOP_SHAPES {
+                let stops = shape.replace("{p}", quiet);
+                let raises = shape.replace("{p}", other);
+                let reference = from_element(&stops, &off, root);
+                assert_eq!(reference, Err(Some("FORG0001")), "`{stops}`");
+                assert!(
+                    from_element(&stops, &on, root).is_ok(),
+                    "`{stops}` does not stop"
+                );
+                assert_eq!(from_element(&raises, &off, root), reference, "`{raises}`");
+                assert_eq!(
+                    from_element(&raises, &on, root),
+                    reference,
+                    "`{raises}` stops"
+                );
+            }
+        }
+    }
+    // Each predicate is evaluated in place: it is the stop that differs.
+    let names = NameTable::new();
+    let on = static_context(&names, Mode::XPath20).with_early_exit(true);
+    for (quiet, other) in QUIET_PAIRS {
+        for shape in STOP_SHAPES {
+            for source in [shape.replace("{p}", quiet), shape.replace("{p}", other)] {
+                let expr = XPathExpr::compile(&source, &on).unwrap();
+                let arena = expr.arena();
+                assert!(
+                    arena
+                        .iter()
+                        .any(|(id, _)| crate::xpath::eval::filters_in_place(arena, id)),
+                    "`{source}`: no step filters in place"
+                );
+            }
+        }
+    }
+    let bump = bumpalo::Bump::new();
+    let buffer = BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(QUIET_DOC.as_bytes())
+        .unwrap();
+    check(&names, &BufferDocNavigator::new(&buffer, buffer.root()));
+    let doc = roxmltree::Document::parse(QUIET_DOC).unwrap();
+    check(&names, &RoXmlNavigator::new(&doc));
 }
