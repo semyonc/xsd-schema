@@ -455,6 +455,9 @@ pub fn eval_node<N: DomNavigator>(
                 | BinaryOpKind::GeneralLe
                 | BinaryOpKind::GeneralGt
                 | BinaryOpKind::GeneralGe => {
+                    if let Some(result) = attr_literal(arena, id, bin_op, ctx)? {
+                        return Ok(XPathValue::boolean(result));
+                    }
                     // `=` and `!=` outside XPath 1.0 compatibility mode go
                     // through `compare_cache`, which may reuse the index of an
                     // operand that does not change during this run. With nothing
@@ -540,85 +543,24 @@ pub fn eval_node<N: DomNavigator>(
                     // One item against one item: the one pair, without the
                     // loops' iterators.
                     if !ctx.static_context.xpath10_compatibility() {
-                        if let (Some(l), Some(r)) = (
-                            crate::xpath::operators::single_item(&left_val),
-                            crate::xpath::operators::single_item(&right_val),
-                        ) {
-                            let static_context = ctx.static_context;
-                            let tz = ctx.effective_implicit_timezone();
-                            let deferred = ctx.deferred_default_collation();
-                            if let Some(result) =
-                                crate::xpath::operators::general_compare_single_items(
-                                    bin_op.kind,
-                                    static_context,
-                                    l,
-                                    r,
-                                    deferred.as_ref(),
-                                    tz,
-                                )?
-                            {
-                                return Ok(XPathValue::boolean(result));
-                            }
-                        }
+                        return general_compare(bin_op.kind, left_val, right_val, ctx)
+                            .map(XPathValue::boolean);
                     }
 
                     let left_iter = VecNodeIterator::new(left_val.into_vec());
                     let right_iter = VecNodeIterator::new(right_val.into_vec());
-
-                    let result = if ctx.static_context.xpath10_compatibility() {
-                        // §3.5.2 compares the converted operands with `eq`,
-                        // `ne`, …, so two strings are compared under the
-                        // default collation, as the value comparisons above
-                        // compare them — resolved only if two strings meet.
-                        //
-                        // In the XPath 1.0 language (`XPathMode::XPath10`) the
-                        // pairs follow XPath 1.0 §3.4; an XPath 2.0 expression
-                        // in compatibility mode follows §3.5.2 after
-                        // atomization, with the static context for its casts.
-                        let static_context = ctx.static_context;
-                        let compat = (!ebv_is_xpath10(static_context)).then_some(static_context);
-                        let tz = ctx.effective_implicit_timezone();
-                        let deferred = ctx.deferred_default_collation();
-                        crate::xpath::operators::general_compare_iter_10(
-                            bin_op.kind,
-                            &left_iter,
-                            &right_iter,
-                            deferred.as_ref(),
-                            tz,
-                            compat,
-                        )?
-                    } else {
-                        // The default collation is resolved only if two strings
-                        // are compared, and then through the per-run memo.
-                        // F&O §10.4: the implicit timezone of the dynamic
-                        // context, for date/time values without one.
-                        let static_context = ctx.static_context;
-                        let tz = ctx.effective_implicit_timezone();
-                        let deferred = ctx.deferred_default_collation();
-                        let collation = deferred.as_ref();
-                        let (l, r) = (&left_iter, &right_iter);
-                        match bin_op.kind {
-                            BinaryOpKind::GeneralEq => {
-                                general_eq_iter_collated(static_context, l, r, collation, tz)?
-                            }
-                            BinaryOpKind::GeneralNe => {
-                                general_ne_iter_collated(static_context, l, r, collation, tz)?
-                            }
-                            BinaryOpKind::GeneralLt => {
-                                general_lt_iter_collated(static_context, l, r, collation, tz)?
-                            }
-                            BinaryOpKind::GeneralLe => {
-                                general_le_iter_collated(static_context, l, r, collation, tz)?
-                            }
-                            BinaryOpKind::GeneralGt => {
-                                general_gt_iter_collated(static_context, l, r, collation, tz)?
-                            }
-                            BinaryOpKind::GeneralGe => {
-                                general_ge_iter_collated(static_context, l, r, collation, tz)?
-                            }
-                            _ => unreachable!(),
-                        }
-                    };
+                    let static_context = ctx.static_context;
+                    let compat = (!ebv_is_xpath10(static_context)).then_some(static_context);
+                    let tz = ctx.effective_implicit_timezone();
+                    let deferred = ctx.deferred_default_collation();
+                    let result = crate::xpath::operators::general_compare_iter_10(
+                        bin_op.kind,
+                        &left_iter,
+                        &right_iter,
+                        deferred.as_ref(),
+                        tz,
+                        compat,
+                    )?;
                     Ok(XPathValue::boolean(result))
                 }
 
@@ -1624,6 +1566,242 @@ impl<N: DomNavigator> XmlNodeIterator for SliceNodeIterator<'_, N> {
             Ok(false)
         }
     }
+}
+
+/// A general comparison (XPath 2.0 §3.5.2) of two values already evaluated,
+/// outside XPath 1.0 compatibility mode: one item against one item through
+/// that pair, otherwise every pair of their atomized items.
+#[inline(never)]
+fn general_compare<N: DomNavigator>(
+    kind: BinaryOpKind,
+    left_val: XPathValue<N>,
+    right_val: XPathValue<N>,
+    ctx: &mut DynamicContext<'_, N>,
+) -> Result<bool, XPathError> {
+    if let (Some(l), Some(r)) = (
+        crate::xpath::operators::single_item(&left_val),
+        crate::xpath::operators::single_item(&right_val),
+    ) {
+        let static_context = ctx.static_context;
+        let tz = ctx.effective_implicit_timezone();
+        let deferred = ctx.deferred_default_collation();
+        if let Some(result) = crate::xpath::operators::general_compare_single_items(
+            kind,
+            static_context,
+            l,
+            r,
+            deferred.as_ref(),
+            tz,
+        )? {
+            return Ok(result);
+        }
+    }
+
+    let left_iter = VecNodeIterator::new(left_val.into_vec());
+    let right_iter = VecNodeIterator::new(right_val.into_vec());
+    let static_context = ctx.static_context;
+    let tz = ctx.effective_implicit_timezone();
+    let deferred = ctx.deferred_default_collation();
+    let collation = deferred.as_ref();
+    let (l, r) = (&left_iter, &right_iter);
+    Ok(match kind {
+        BinaryOpKind::GeneralEq => general_eq_iter_collated(static_context, l, r, collation, tz)?,
+        BinaryOpKind::GeneralNe => general_ne_iter_collated(static_context, l, r, collation, tz)?,
+        BinaryOpKind::GeneralLt => general_lt_iter_collated(static_context, l, r, collation, tz)?,
+        BinaryOpKind::GeneralLe => general_le_iter_collated(static_context, l, r, collation, tz)?,
+        BinaryOpKind::GeneralGt => general_gt_iter_collated(static_context, l, r, collation, tz)?,
+        BinaryOpKind::GeneralGe => general_ge_iter_collated(static_context, l, r, collation, tz)?,
+        _ => unreachable!(),
+    })
+}
+
+/// The step of `@QName op literal`: a general comparison whose left operand
+/// is a relative path of one exact attribute step (as [`exact_attribute_name`]
+/// takes it, with no predicate) and whose right operand is a string or numeric
+/// literal, as in `@sku = 'P0001'` or `@qty > 0`.
+fn attr_literal_step(arena: &AstArena, op: &crate::xpath::ast::BinaryOpNode) -> Option<AstNodeId> {
+    if !matches!(
+        op.kind,
+        BinaryOpKind::GeneralEq
+            | BinaryOpKind::GeneralNe
+            | BinaryOpKind::GeneralLt
+            | BinaryOpKind::GeneralLe
+            | BinaryOpKind::GeneralGt
+            | BinaryOpKind::GeneralGe
+    ) {
+        return None;
+    }
+    let AstNode::PathExpr(path) = arena.get(op.left) else {
+        return None;
+    };
+    let [step_id] = path.steps.as_slice() else {
+        return None;
+    };
+    let AstNode::PathStep(step) = arena.get(*step_id) else {
+        return None;
+    };
+    let exact = !path.is_absolute
+        && step.axis == Axis::Attribute
+        && step.predicates.is_empty()
+        && step.resolved_test.as_ref().is_some_and(|resolved| {
+            exact_attribute_name(&name_test_for_principal_kind(
+                resolved.clone(),
+                principal_node_kind(step.axis),
+            ))
+            .is_some()
+        });
+    (exact && literal_operand(arena, op.right).is_some()).then_some(*step_id)
+}
+
+/// The string or numeric literal `id` is, seen through the wrappers the
+/// grammar puts around a primary expression, with its own id: the wrappers
+/// evaluate to it.
+fn literal_operand(arena: &AstArena, mut id: AstNodeId) -> Option<(AstNodeId, &ValueNode)> {
+    for _ in 0..POSITIONAL_WRAPPERS + 2 {
+        id = match arena.get(id) {
+            AstNode::Value(
+                value @ (ValueNode::String(_)
+                | ValueNode::Integer(_)
+                | ValueNode::Decimal(_)
+                | ValueNode::Double(_)),
+            ) => return Some((id, value)),
+            AstNode::Expr(expr) if expr.items.len() == 1 => expr.items[0],
+            AstNode::PathExpr(path) if !path.is_absolute && path.steps.len() == 1 => path.steps[0],
+            AstNode::FilterExpr(filter) if filter.predicates.is_empty() => filter.base,
+            _ => return None,
+        };
+    }
+    None
+}
+
+/// `@QName op literal` from the context node ([`attr_literal_step`]): the
+/// attribute is found by the exact walk, and the comparison is made by the
+/// helpers the general comparison uses, without asking the comparison cache
+/// for a plan (an index of one literal costs more than it saves). `None`,
+/// having evaluated nothing, when the comparison is not of that form, in
+/// XPath 1.0 compatibility mode, or when the focus is not a node: the regular
+/// path then raises what it raises.
+#[inline(never)]
+fn attr_literal<N: DomNavigator>(
+    arena: &AstArena,
+    id: AstNodeId,
+    bin_op: &crate::xpath::ast::BinaryOpNode,
+    ctx: &mut DynamicContext<'_, N>,
+) -> Result<Option<bool>, XPathError> {
+    let Some((step, number)) = arena
+        .kept_step(id)
+        .and_then(|kept| Some((kept.attr_literal?, kept.attr_number)))
+    else {
+        return Ok(None);
+    };
+    if ctx.static_context.xpath10_compatibility() {
+        return Ok(None);
+    }
+    let Some(XmlItem::Node(node)) = &ctx.context_item else {
+        return Ok(None);
+    };
+    let Some(test) = arena
+        .kept_step(step)
+        .filter(|kept| kept.exact_attribute)
+        .and_then(|kept| kept.node_test.as_ref())
+        .and_then(exact_attribute_name)
+        .and_then(|name| ResolvedNameTest::resolve(name, ctx.static_context.names))
+    else {
+        return Ok(None);
+    };
+    let mut walk = ExactAttributeIterator {
+        nav: Some(node.clone()),
+        test,
+        found: false,
+    };
+    // No attribute: the empty sequence, which no general comparison holds for.
+    if !walk.move_next()? {
+        return Ok(Some(false));
+    }
+    let Some(attribute) = walk.nav.take() else {
+        unreachable!("the walk found an attribute")
+    };
+    // An attribute without a type annotation is xs:untypedAtomic, compared
+    // with a string as a string (XPath 2.0 §3.5.2); under the codepoint
+    // collation, which is known without resolving one, `=` is equality of the
+    // text.
+    if let (BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe, Some((_, ValueNode::String(text)))) =
+        (bin_op.kind, literal_operand(arena, bin_op.right))
+    {
+        if ctx.static_context.default_collation_uri().is_none()
+            && matches!(
+                attribute.typed_value(),
+                crate::navigator::TypedValue::Untyped
+            )
+        {
+            let equal = attribute.value_ref() == text.as_str();
+            return Ok(Some(equal == (bin_op.kind == BinaryOpKind::GeneralEq)));
+        }
+    }
+    // An untyped attribute against a number: its text cast to xs:double, as
+    // the general comparison casts it, then compared.
+    if let Some((literal, ValueNode::Integer(_) | ValueNode::Decimal(_) | ValueNode::Double(_))) =
+        literal_operand(arena, bin_op.right)
+    {
+        if matches!(
+            attribute.typed_value(),
+            crate::navigator::TypedValue::Untyped
+        ) {
+            // The literal as the double it is promoted to: the text cast as
+            // the general comparison casts it, then the two doubles compared
+            // (NaN: `!=` holds, nothing else does).
+            if let Some(number) = number {
+                let text = attribute.value_ref();
+                let Some(d) = crate::xpath::cast::parse_xsd_double(&text) else {
+                    return Err(XPathError::invalid_cast_value(text.as_ref(), "xs:double"));
+                };
+                return Ok(Some(match bin_op.kind {
+                    BinaryOpKind::GeneralEq => d == number,
+                    BinaryOpKind::GeneralNe => d != number,
+                    BinaryOpKind::GeneralLt => d < number,
+                    BinaryOpKind::GeneralLe => d <= number,
+                    BinaryOpKind::GeneralGt => d > number,
+                    BinaryOpKind::GeneralGe => d >= number,
+                    _ => unreachable!(),
+                }));
+            }
+            let right = eval_node(arena, literal, ctx)?;
+            if let Some(XmlItemRef::Atomic(number)) = crate::xpath::operators::single_item(&right) {
+                let static_context = ctx.static_context;
+                let tz = ctx.effective_implicit_timezone();
+                let deferred = ctx.deferred_default_collation();
+                return crate::xpath::operators::general_compare_untyped_text_with_number(
+                    bin_op.kind,
+                    static_context,
+                    &attribute.value_ref(),
+                    number,
+                    deferred.as_ref(),
+                    tz,
+                )
+                .map(Some);
+            }
+            return Ok(Some(general_compare(
+                bin_op.kind,
+                XPathValue::from_node(attribute),
+                right,
+                ctx,
+            )?));
+        }
+    }
+    let left = XPathValue::from_node(attribute);
+    let right = eval_node(arena, bin_op.right, ctx)?;
+    let result = match bin_op.kind {
+        BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe => {
+            crate::xpath::compare_cache::compare_values(
+                ctx,
+                left,
+                right,
+                bin_op.kind == BinaryOpKind::GeneralEq,
+            )?
+        }
+        kind => general_compare(kind, left, right, ctx)?,
+    };
+    Ok(Some(result))
 }
 
 /// The attribute axis of one node under an exact expanded name: the first
@@ -2855,6 +3033,13 @@ pub(crate) struct KeptStep {
     /// predicate: from one node it selects that node's one attribute of the
     /// name, or nothing ([`ExactAttributeIterator`]).
     exact_attribute: bool,
+    /// For a general comparison of an exact attribute with a literal
+    /// ([`attr_literal_step`]): the attribute's step.
+    attr_literal: Option<AstNodeId>,
+    /// The literal of that comparison as the `xs:double` the comparison
+    /// promotes it to, when that is exact: a double literal, or an integer
+    /// literal of at most 2^53 in magnitude.
+    attr_number: Option<f64>,
 }
 
 /// Keep, for every path step and filter expression of `arena`, what an
@@ -2866,6 +3051,31 @@ pub(crate) struct KeptStep {
 pub(crate) fn keep_steps(arena: &mut AstArena, optimized: bool) {
     let mut kept = Vec::new();
     for id in 0..arena.len() as AstNodeId {
+        if let AstNode::BinaryOp(op) = arena.get(id) {
+            if let Some(step) = attr_literal_step(arena, op).filter(|_| optimized) {
+                kept.push((
+                    id,
+                    KeptStep {
+                        shapes: PredicateShapes::of(arena, &[]),
+                        node_test: None,
+                        exact_attribute: false,
+                        attr_literal: Some(step),
+                        attr_number: match literal_operand(arena, op.right) {
+                            Some((_, ValueNode::Double(text))) => {
+                                crate::xpath::cast::parse_xsd_double(text)
+                            }
+                            Some((_, ValueNode::Integer(text))) => text
+                                .parse::<i64>()
+                                .ok()
+                                .filter(|n| n.unsigned_abs() <= 1 << 53)
+                                .map(|n| n as f64),
+                            _ => None,
+                        },
+                    },
+                ));
+            }
+            continue;
+        }
         let (predicates, node_test) = match arena.get(id) {
             AstNode::PathStep(step) => (
                 &step.predicates,
@@ -2892,6 +3102,8 @@ pub(crate) fn keep_steps(arena: &mut AstArena, optimized: bool) {
                 shapes,
                 node_test,
                 exact_attribute,
+                attr_literal: None,
+                attr_number: None,
             },
         ));
     }

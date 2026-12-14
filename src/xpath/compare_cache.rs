@@ -335,7 +335,7 @@ fn probe_plan<N: DomNavigator>(
 /// The comparison as the evaluator ran it before this module existed, with the
 /// default collation resolved — through the per-run memo — only if two strings
 /// are compared.
-fn compare_values<N: DomNavigator>(
+pub(crate) fn compare_values<N: DomNavigator>(
     ctx: &mut DynamicContext<'_, N>,
     left: XPathValue<N>,
     right: XPathValue<N>,

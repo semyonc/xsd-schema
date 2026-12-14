@@ -1961,3 +1961,100 @@ fn a_host_that_answers_exists_and_empty_gets_the_finished_argument() {
         .collect();
     assert_eq!(answers, ["host", "host", "1005"]);
 }
+
+/// A general comparison of an exact attribute with a literal, and the forms
+/// next to it that stay general, agree with and without the decisions: every
+/// operator against a string, an integer, a decimal and a double, over values
+/// that are numbers, are not, are empty or padded, `NaN`, `INF` and `-0`, and
+/// an attribute that is absent; an attribute in a namespace by prefix and by
+/// `*:`; the literal on the left; two attributes; a sequence and a variable.
+#[test]
+fn attribute_comparisons_agree_with_and_without_the_decisions() {
+    const XML: &str = r#"<r xmlns:a="urn:a" a="1" b="" c=" 1 " d="abc" e="NaN" f="INF" g="-0" h="1e2" s="P1" a:n="1" n="2"><i a="2"/></r>"#;
+    let mut sources = Vec::new();
+    for attribute in ["a", "b", "c", "d", "e", "f", "g", "h", "s", "zz"] {
+        for op in ["=", "!=", "<", "<=", ">", ">="] {
+            for literal in ["'1'", "'P1'", "1", "0", "1.0", "1e0", "-0e0", "100"] {
+                sources.push(format!("@{attribute} {op} {literal}"));
+            }
+        }
+    }
+    sources.extend(
+        [
+            "@a:n = '1'",
+            "@a:n = 1",
+            "@*:n = '1'",
+            "@*:n > 1",
+            "'P1' = @s",
+            "1 < @a",
+            "@a = @n",
+            "@a = (1, 2)",
+            "@a = $x",
+            "i[@a = 2]",
+            "count(i[@a = '2'])",
+            "@a = 99999999999999999999",
+            "@a = 1.5",
+        ]
+        .map(String::from),
+    );
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    on_both_navigators(XML, &sources);
+}
+
+/// The same over a document validated by a schema: attributes typed as a
+/// string, an integer, a list, a union and a double, and an attribute of an
+/// element that is nilled. A typed attribute is compared by the general
+/// helpers, from the node the exact walk found.
+#[test]
+fn typed_attribute_comparisons_agree_with_and_without_the_decisions() {
+    use crate::document::typed_builder::build_typed_document;
+    use crate::pipeline::load_and_process_schema;
+    use crate::schema::SchemaSet;
+
+    const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="intList"><xs:list itemType="xs:integer"/></xs:simpleType>
+      <xs:simpleType name="intOrString"><xs:union memberTypes="xs:integer xs:string"/></xs:simpleType>
+      <xs:element name="r">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="n" nillable="true" maxOccurs="2">
+              <xs:complexType><xs:simpleContent><xs:extension base="xs:integer">
+                <xs:attribute name="k" type="xs:integer"/>
+              </xs:extension></xs:simpleContent></xs:complexType>
+            </xs:element>
+          </xs:sequence>
+          <xs:attribute name="s" type="xs:string"/>
+          <xs:attribute name="i" type="xs:integer"/>
+          <xs:attribute name="l" type="intList"/>
+          <xs:attribute name="u" type="intOrString"/>
+          <xs:attribute name="v" type="intOrString"/>
+          <xs:attribute name="d" type="xs:double"/>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>"#;
+    const XML: &str = r#"<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" s="P1" i="1" l="1 2 3" u="x" v="2" d="1.5"><n xsi:nil="true" k="1"/><n k="2">3</n></r>"#;
+    let mut schema_set = SchemaSet::xsd11();
+    load_and_process_schema(SCHEMA.as_bytes(), "test.xsd", &mut schema_set, None).unwrap();
+    let bump = bumpalo::Bump::new();
+    let doc = build_typed_document(
+        XML.as_bytes(),
+        &bump,
+        &schema_set,
+        BufferDocumentOptions::default(),
+    )
+    .unwrap();
+    let mut sources = Vec::new();
+    for attribute in ["s", "i", "l", "u", "v", "d", "zz"] {
+        for op in ["=", "!=", "<", ">="] {
+            for literal in ["'1'", "'P1'", "'x'", "1", "2", "1.5", "1e0"] {
+                sources.push(format!("@{attribute} {op} {literal}"));
+            }
+        }
+    }
+    sources.extend(
+        ["n/@k = 1", "n[@k = 1]", "n[@k = 2]", "count(n[@k > 0])"].map(String::from),
+    );
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let compared = differential(&schema_set.name_table, &doc.create_navigator(), &sources);
+    assert!(compared > 0);
+}

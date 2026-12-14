@@ -3064,6 +3064,26 @@ pub(crate) fn general_compare_single_items<N: DomNavigator>(
 /// comparison `kind`, as the loops below decide it for one pair: `<=` and
 /// `>=` as "equal, or less / greater", an equality that is not defined
 /// falling through to the ordering; `!=` as "not `eq`".
+/// A general comparison of one `xs:untypedAtomic` value, given by its text,
+/// with one numeric value `right`: the text is cast to `xs:double` exactly as
+/// [`cast_untyped_to_double`] casts it (the same parse and the same error for
+/// text that is not a double), then promoted and compared as
+/// [`general_compare_single_items`] compares the pair.
+pub(crate) fn general_compare_untyped_text_with_number(
+    kind: BinaryOpKind,
+    context: &XPathContext,
+    text: &str,
+    right: &XmlValue,
+    collation: CollationRef<'_>,
+    tz: TimezoneOffset,
+) -> Result<bool, XPathError> {
+    let d = crate::xpath::cast::parse_xsd_double(text)
+        .ok_or_else(|| XPathError::invalid_cast_value(text, "xs:double"))?;
+    let left = XmlValue::double(d);
+    let (l, r) = promote_for_comparison(context, &left, right)?;
+    pair_holds(kind, &l, &r, collation, tz)
+}
+
 #[inline]
 fn pair_holds(
     kind: BinaryOpKind,
