@@ -4588,13 +4588,10 @@ fn eval_on_doc(expr: &str, xml: &str) -> Result<String, Option<&'static str>> {
         .map_err(|e| e.error_code())
 }
 
-/// A step that gives one node hands the node on as it is, without a vector:
-/// to the next axis step, to an expression step, to a predicate, and to the
-/// caller as one item; the second node starts a vector. The values are the
-/// same either way, and so is the canonical form of the path's value.
 /// `node()` on every axis selects every node of the axis: each kind the axis
 /// can give, once, and in the axis's order where a predicate sees it; on both
-/// navigators.
+/// navigators. The namespace axis, which no kind test selects, is compared
+/// with `*`.
 #[test]
 fn a_node_step_selects_every_node_of_its_axis() {
     use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
@@ -4658,10 +4655,24 @@ fn a_node_step_selects_every_node_of_its_axis() {
              (empty($n/{axis}::node()) or $n/{axis}::node()[1] is $n/({kinds})[{nearest}])"
         ));
     }
-    // Some node of every kind is reached.
+    // The namespace axis gives namespace nodes only, which no kind test of
+    // XPath 2.0 names; `*` selects every one of them that has a name, as
+    // each has here (the document declares no default namespace).
+    truth(
+        "every $n in (//node(), //@*) satisfies \
+         (count($n/namespace::node()) = count($n/namespace::*) \
+         and count($n/namespace::node() except $n/namespace::*) = 0 \
+         and (empty($n/namespace::node()) or $n/namespace::node()[1] is $n/namespace::*[1]))",
+    );
+    // Some node of every kind is reached, a namespace node too.
     truth("count(//node()) = 13 and count(/descendant-or-self::node()) = 14 and count(//@*) = 3");
+    truth("exists(/r/namespace::node()) and empty(/namespace::node()) and empty(//@*/namespace::node())");
 }
 
+/// A step that gives one node hands the node on as it is, without a vector:
+/// to the next axis step, to an expression step, to a predicate, and to the
+/// caller as one item; the second node starts a vector. The values are the
+/// same either way, and so is the canonical form of the path's value.
 #[test]
 fn one_node_and_many_nodes_go_through_a_path_alike() {
     use crate::xpath::api::XPathExpr;
