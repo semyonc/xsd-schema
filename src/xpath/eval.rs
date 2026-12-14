@@ -1618,7 +1618,8 @@ fn general_compare<N: DomNavigator>(
 /// The step of `@QName op literal`: a general comparison whose left operand
 /// is a relative path of one exact attribute step (as [`exact_attribute_name`]
 /// takes it, with no predicate) and whose right operand is a string or numeric
-/// literal, as in `@sku = 'P0001'` or `@qty > 0`.
+/// literal that cannot raise when it is evaluated ([`literal_cannot_raise`]),
+/// as in `@sku = 'P0001'` or `@qty > 0`.
 fn attr_literal_step(arena: &AstArena, op: &crate::xpath::ast::BinaryOpNode) -> Option<AstNodeId> {
     if !matches!(
         op.kind,
@@ -1650,7 +1651,28 @@ fn attr_literal_step(arena: &AstArena, op: &crate::xpath::ast::BinaryOpNode) -> 
             ))
             .is_some()
         });
-    (exact && literal_operand(arena, op.right).is_some()).then_some(*step_id)
+    let literal =
+        literal_operand(arena, op.right).is_some_and(|(_, value)| literal_cannot_raise(value));
+    (exact && literal).then_some(*step_id)
+}
+
+/// Whether evaluating the literal `value` in the XPath 2.0 modes cannot
+/// raise. The comparison of an attribute with a literal may give its result
+/// without evaluating the literal (no attribute: false), and atomizes the
+/// attribute before it evaluates the literal, where the general comparison
+/// evaluates the literal first: both are the general comparison's results only
+/// for a literal that cannot raise. A string never raises; a double neither
+/// (a text the grammar gives parses, out of range as an infinity); an integer
+/// is arbitrary-precision, and a text the grammar gives always parses; a
+/// decimal raises when the cast to `xs:decimal` refuses it (`FOAR0002` too
+/// large, or too precise), so it is marked only when that cast succeeds.
+fn literal_cannot_raise(value: &ValueNode) -> bool {
+    match value {
+        ValueNode::String(_) | ValueNode::Double(_) => true,
+        ValueNode::Integer(text) => text.parse::<num_bigint::BigInt>().is_ok(),
+        ValueNode::Decimal(text) => crate::xpath::cast::decimal_from_lexical(text).is_ok(),
+        _ => false,
+    }
 }
 
 /// The string or numeric literal `id` is, seen through the wrappers the

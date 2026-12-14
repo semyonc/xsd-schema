@@ -2056,3 +2056,63 @@ fn typed_attribute_comparisons_agree_with_and_without_the_decisions() {
     let compared = differential(&schema_set.name_table, &doc.create_navigator(), &sources);
     assert!(compared > 0);
 }
+
+/// A decimal literal the cast to `xs:decimal` refuses (too precise, too large)
+/// raises when it is evaluated, and the general comparison evaluates it with
+/// the attribute present or absent: such a comparison is not marked, and
+/// raises the literal's error either way, with and without the decisions.
+#[test]
+fn a_comparison_with_a_literal_that_raises_raises_with_or_without_the_attribute() {
+    const XML: &str = r#"<r a="1"/>"#;
+    const LITERALS: [&str; 2] = [
+        "1.00000000000000000000000000000000000001",
+        "100000000000000000000000000000000000000.5",
+    ];
+    let mut sources = Vec::new();
+    for attribute in ["a", "zz"] {
+        for literal in LITERALS {
+            for op in ["=", "!=", "<", ">="] {
+                sources.push(format!("@{attribute} {op} {literal}"));
+            }
+        }
+    }
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    on_both_navigators(XML, &sources);
+
+    // The error itself, from the element, on both navigators.
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    let bump = bumpalo::Bump::new();
+    let buffer = BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(XML.as_bytes())
+        .unwrap();
+    let doc = roxmltree::Document::parse(XML).unwrap();
+    let mut on_buffer = BufferDocNavigator::new(&buffer, buffer.root());
+    assert!(on_buffer.move_to_first_child());
+    let mut on_roxml = RoXmlNavigator::new(&doc);
+    assert!(on_roxml.move_to_first_child());
+    for literal in LITERALS {
+        let own = XPathExpr::compile(literal, &ctx)
+            .unwrap()
+            .evaluator(&ctx)
+            .run::<RoXmlNavigator<'_>>()
+            .err()
+            .and_then(|e| e.error_code());
+        assert!(own.is_some(), "{literal} raises");
+        for source in sources.iter().filter(|source| source.ends_with(literal)) {
+            let expr = XPathExpr::compile(source, &ctx).unwrap();
+            let buffer_code = expr
+                .evaluator(&ctx)
+                .run_with_node(on_buffer.clone())
+                .err()
+                .and_then(|e| e.error_code());
+            let roxml_code = expr
+                .evaluator(&ctx)
+                .run_with_node(on_roxml.clone())
+                .err()
+                .and_then(|e| e.error_code());
+            assert_eq!((buffer_code, roxml_code), (own, own), "{source}");
+        }
+    }
+}
