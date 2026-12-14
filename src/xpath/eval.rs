@@ -1443,14 +1443,23 @@ fn eval_path_expr<N: DomNavigator>(
                     Some(node) => StepInput::One(node),
                     None => StepInput::Many(current_nodes),
                 };
-                let items = eval_axis_step(arena, step_id, path_step, axis, input, ctx)?;
-                let sorted = if normalize && !already_ordered {
-                    sort_document_order(items, &mut ctx.tree_order)?
-                } else {
-                    items
-                };
+                let stepped = eval_axis_step(arena, step_id, path_step, axis, input, ctx)?;
                 shape = axis_step_result_shape(axis, shape, already_ordered || normalize);
-                sorted
+                match stepped {
+                    Collected::None => return Ok(XPathValue::empty()),
+                    // One node goes on as the node itself, as the start of the
+                    // path did: to the next step, or to the caller as the
+                    // path's value. One item needs no sort.
+                    Collected::One(XmlItem::Node(node)) => {
+                        start = Some(node);
+                        Vec::new()
+                    }
+                    Collected::One(item) => vec![item],
+                    Collected::Many(items) if normalize && !already_ordered => {
+                        sort_document_order(items, &mut ctx.tree_order)?
+                    }
+                    Collected::Many(items) => items,
+                }
             }
             _ if step_idx == 0 && current_nodes.is_empty() => {
                 // The path starts with a primary expression and there is no
@@ -1469,13 +1478,16 @@ fn eval_path_expr<N: DomNavigator>(
         };
 
         // Early exit if sequence becomes empty
-        if current_nodes.is_empty() {
+        if start.is_none() && current_nodes.is_empty() {
             return Ok(XPathValue::empty());
         }
         step_idx += 1;
     }
 
-    Ok(XPathValue::from_sequence(current_nodes))
+    Ok(match start {
+        Some(node) => XPathValue::from_node(node),
+        None => XPathValue::from_sequence(current_nodes),
+    })
 }
 
 /// What an axis step runs over: the one node a path starts from, held as it
@@ -1665,7 +1677,7 @@ fn eval_axis_step<N: DomNavigator>(
     axis: Axis,
     input: StepInput<N>,
     ctx: &mut DynamicContext<'_, N>,
-) -> Result<Vec<XmlItem<N>>, XPathError> {
+) -> Result<Collected<N>, XPathError> {
     // The step's test was resolved for the principal node kind of its own
     // axis; the axis it runs has the same one.
     debug_assert_eq!(principal_node_kind(axis), principal_node_kind(step.axis));
@@ -1684,7 +1696,7 @@ fn eval_axis_step<N: DomNavigator>(
                 return Err(XPathError::XPTY0019);
             }
             if items.is_empty() {
-                return Ok(Vec::new());
+                return Ok(Collected::None);
             }
             many = items;
             &many
@@ -1726,7 +1738,6 @@ fn eval_axis_step<N: DomNavigator>(
     } else {
         ctx.static_context.clone()
     };
-    let want_runs = !step.predicates.is_empty();
     // The runtime node test carries the whole kind test — for `element(N, T)`
     // and `attribute(N, T)` the TypeName and the nilled clause too (XPath 2.0
     // §2.5.4.3, §2.5.4.5) — so the predicates below see only the nodes the
@@ -1735,12 +1746,10 @@ fn eval_axis_step<N: DomNavigator>(
         items: nodes,
         index: None,
     };
-    let stepped = apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, want_runs, limit)?;
-
-    // Apply predicates if any
     if step.predicates.is_empty() {
-        return Ok(stepped.items);
+        return apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, CollectSink);
     }
+    let stepped = apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, RunsSink { limit })?;
 
     // Each run is moved out of the step's items, not copied; with a
     // positional first predicate only its one item is.
@@ -1784,7 +1793,7 @@ fn eval_axis_step<N: DomNavigator>(
             )?);
         }
     }
-    Ok(result)
+    Ok(Collected::Many(result))
 }
 
 /// Evaluate `E1/E2` where E2 is not an axis step, giving every item of E1 an
@@ -1914,8 +1923,8 @@ fn resolve_step_name_ns(
     }
 }
 
-/// The raw items an axis step produced, with the boundaries of the runs the
-/// individual input nodes contributed.
+/// The raw items an axis step with predicates produced, with the boundaries of
+/// the runs the individual input nodes contributed (see [`RunsSink`]).
 struct AxisStepItems<N: DomNavigator> {
     /// Every item the axis yielded, in input-node order then axis order.
     items: Vec<XmlItem<N>>,
@@ -1925,59 +1934,54 @@ struct AxisStepItems<N: DomNavigator> {
     run_starts: Vec<usize>,
 }
 
-/// Apply an axis iterator to a base iterator.
-///
-/// When `want_runs` is set, the result records where each input node's own run
-/// of results starts, which is what a step's predicates need as their input
-/// sequence (§3.2.2). A `limit` stops the axis after that many items; it is for
-/// one input node, whose one run it cuts short.
-fn apply_axis_iterator<N: DomNavigator>(
+/// Build the iterator of `axis` over a base iterator and hand it to `sink`,
+/// which moves it and decides what to keep of each item (see [`AxisSink`]).
+fn apply_axis_iterator<N: DomNavigator, S: AxisSink<N>>(
     axis: Axis,
     node_test: Option<NodeTest>,
     ctx: XPathContext<'_>,
     base_iter: SliceNodeIterator<'_, N>,
-    want_runs: bool,
-    limit: Option<usize>,
-) -> Result<AxisStepItems<N>, XPathError> {
+    sink: S,
+) -> Result<S::Output, XPathError> {
     match axis {
         Axis::Child => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, ChildAxis);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::Descendant => {
             let mut iter = DescendantNodeIterator::new(ctx, node_test, false, base_iter);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::DescendantOrSelf => {
             let mut iter = DescendantNodeIterator::new(ctx, node_test, true, base_iter);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::Attribute => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, AttributeAxis);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::SelfAxis => {
             // SelfAxis returns current node via move_to_first, so match_self=false
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, SelfAxis);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::Parent => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, ParentAxis);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::Ancestor => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, false, base_iter, AncestorAxis);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::AncestorOrSelf => {
             let mut iter =
                 SequentialAxisNodeIterator::new(ctx, node_test, true, base_iter, AncestorAxis);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::FollowingSibling => {
             let mut iter = SequentialAxisNodeIterator::new(
@@ -1987,7 +1991,7 @@ fn apply_axis_iterator<N: DomNavigator>(
                 base_iter,
                 FollowingSiblingAxis,
             );
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::PrecedingSibling => {
             let mut iter = SequentialAxisNodeIterator::new(
@@ -1997,15 +2001,15 @@ fn apply_axis_iterator<N: DomNavigator>(
                 base_iter,
                 PrecedingSiblingAxis,
             );
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::Following => {
             let mut iter = FollowingNodeIterator::new(ctx, node_test, base_iter);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::Preceding => {
             let mut iter = PrecedingNodeIterator::new(ctx, node_test, base_iter);
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
         Axis::Namespace => {
             let mut iter = SequentialAxisNodeIterator::new(
@@ -2015,56 +2019,126 @@ fn apply_axis_iterator<N: DomNavigator>(
                 base_iter,
                 NamespaceAxis::default(),
             );
-            collect_axis_iterator(&mut iter, want_runs, limit)
+            sink.drain(&mut iter)
         }
     }
 }
 
-/// Collect iterator results into a Vec.
-fn collect_iterator<I: XmlNodeIterator>(
+/// The one loop that moves an iterator to its end: each item it reaches goes,
+/// borrowed, to `emit`, with the position the iterator reports for it in the
+/// run of its input node (see [`XmlNodeIterator::sequential_position`]), and
+/// `emit` says whether to go on. The borrow ends before the next move, so an
+/// item `emit` keeps, it clones; the loop holds nothing of the dynamic context.
+fn drain_axis<I: XmlNodeIterator>(
     iter: &mut I,
-) -> Result<Vec<XmlItem<I::Navigator>>, XPathError> {
-    let mut results = Vec::new();
+    mut emit: impl FnMut(
+        XmlItemRef<'_, I::Navigator>,
+        Option<usize>,
+    ) -> Result<ControlFlow<()>, XPathError>,
+) -> Result<ControlFlow<()>, XPathError> {
     while iter.move_next()? {
-        if let Some(item_ref) = iter.current() {
-            let item = match item_ref {
-                crate::xpath::iterator::XmlItemRef::Node(n) => XmlItem::Node(n.clone()),
-                crate::xpath::iterator::XmlItemRef::Atomic(v) => XmlItem::Atomic(v.clone()),
-            };
-            results.push(item);
+        let position = iter.sequential_position();
+        if let Some(item) = iter.current() {
+            if emit(item, position)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
         }
     }
-    Ok(results)
+    Ok(ControlFlow::Continue(()))
 }
 
-/// Collect an axis iterator, optionally splitting the output into the runs the
-/// individual input nodes produced.
-///
-/// Every axis iterator in [`crate::xpath::axis_iterators`] restarts
-/// `sequential_position()` at 1 when it moves on to the next input node, which
-/// is what delimits the runs.
-///
-/// With a `limit` (only with `want_runs`) no item past the first `limit` is
-/// asked for.
-fn collect_axis_iterator<I: XmlNodeIterator>(
-    iter: &mut I,
-    want_runs: bool,
-    limit: Option<usize>,
-) -> Result<AxisStepItems<I::Navigator>, XPathError> {
-    if !want_runs {
-        debug_assert!(limit.is_none(), "a limit is for the runs of a step");
-        return Ok(AxisStepItems {
-            items: collect_iterator(iter)?,
-            run_starts: Vec::new(),
-        });
+/// An item the loop lent, owned: a node or an atomic value cloned.
+fn owned<N: DomNavigator>(item: XmlItemRef<'_, N>) -> XmlItem<N> {
+    match item {
+        XmlItemRef::Node(node) => XmlItem::Node(node.clone()),
+        XmlItemRef::Atomic(value) => XmlItem::Atomic(value.clone()),
     }
+}
 
-    let mut results = Vec::new();
-    let mut run_starts = Vec::new();
-    let mut prev_pos = 0usize;
-    while limit.is_none_or(|limit| results.len() < limit) && iter.move_next()? {
-        if let Some(item_ref) = iter.current() {
-            let pos = iter.sequential_position();
+/// What an axis step does with the items of its axis: the caller picks it,
+/// [`apply_axis_iterator`] builds the iterator, and the sink moves it through
+/// [`drain_axis`] and keeps what it needs. Generic over the iterator, so each
+/// axis gets its own loop and nothing is boxed.
+trait AxisSink<N: DomNavigator> {
+    type Output;
+    fn drain<I: XmlNodeIterator<Navigator = N>>(
+        self,
+        iter: &mut I,
+    ) -> Result<Self::Output, XPathError>;
+}
+
+/// The items of a step without predicates, gathered as the caller will hold
+/// them: no item, one owned item, or a vector built when the second item
+/// comes (and, after predicates, a vector of any length).
+enum Collected<N: DomNavigator> {
+    None,
+    One(XmlItem<N>),
+    Many(Vec<XmlItem<N>>),
+}
+
+/// The ordinary collector: every item, in the order the axis gives them.
+struct CollectSink;
+
+impl<N: DomNavigator> AxisSink<N> for CollectSink {
+    type Output = Collected<N>;
+
+    fn drain<I: XmlNodeIterator<Navigator = N>>(
+        self,
+        iter: &mut I,
+    ) -> Result<Collected<N>, XPathError> {
+        // The first item waits on its own; the second starts the vector, with
+        // the capacity a vector's first push gives, and every later item is
+        // pushed straight into it.
+        let mut first: Option<XmlItem<N>> = None;
+        let mut items: Vec<XmlItem<N>> = Vec::new();
+        let _to_the_end = drain_axis(iter, |item, _| {
+            if !items.is_empty() {
+                items.push(owned(item));
+            } else if let Some(one) = first.take() {
+                items.reserve(4);
+                items.push(one);
+                items.push(owned(item));
+            } else {
+                first = Some(owned(item));
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(match first {
+            Some(one) => Collected::One(one),
+            None if items.is_empty() => Collected::None,
+            None => Collected::Many(items),
+        })
+    }
+}
+
+/// The items of a step with predicates, with the boundaries of the runs the
+/// individual input nodes contributed (§3.2.2: a predicate's input is one
+/// node's run). Every axis iterator in [`crate::xpath::axis_iterators`]
+/// restarts `sequential_position()` at 1 when it moves on to the next input
+/// node, which is what delimits the runs.
+///
+/// With a `limit` the axis stops once it gave that many items: it is for one
+/// input node, whose one run it cuts short. No item past the limit is asked
+/// for, and with a limit of 0 the axis does not move at all.
+struct RunsSink {
+    limit: Option<usize>,
+}
+
+impl<N: DomNavigator> AxisSink<N> for RunsSink {
+    type Output = AxisStepItems<N>;
+
+    fn drain<I: XmlNodeIterator<Navigator = N>>(
+        self,
+        iter: &mut I,
+    ) -> Result<AxisStepItems<N>, XPathError> {
+        let mut items = Vec::new();
+        let mut run_starts = Vec::new();
+        if self.limit == Some(0) {
+            return Ok(AxisStepItems { items, run_starts });
+        }
+        let mut prev_pos = 0usize;
+        // It ends at the end of the axis or at the limit: the same items.
+        let _at_end_or_limit = drain_axis(iter, |item, pos| {
             debug_assert!(
                 pos.is_some(),
                 "an axis iterator must report its per-input-node position"
@@ -2074,20 +2148,30 @@ fn collect_axis_iterator<I: XmlNodeIterator>(
             // wrong split.
             let pos = pos.unwrap_or(prev_pos + 1);
             if run_starts.is_empty() || pos <= prev_pos {
-                run_starts.push(results.len());
+                run_starts.push(items.len());
             }
             prev_pos = pos;
-            let item = match item_ref {
-                crate::xpath::iterator::XmlItemRef::Node(n) => XmlItem::Node(n.clone()),
-                crate::xpath::iterator::XmlItemRef::Atomic(v) => XmlItem::Atomic(v.clone()),
-            };
-            results.push(item);
-        }
+            items.push(owned(item));
+            Ok(if self.limit.is_some_and(|limit| items.len() >= limit) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+        Ok(AxisStepItems { items, run_starts })
     }
-    Ok(AxisStepItems {
-        items: results,
-        run_starts,
-    })
+}
+
+/// Collect iterator results into a Vec.
+fn collect_iterator<I: XmlNodeIterator>(
+    iter: &mut I,
+) -> Result<Vec<XmlItem<I::Navigator>>, XPathError> {
+    let mut results = Vec::new();
+    let _to_the_end = drain_axis(iter, |item, _| {
+        results.push(owned(item));
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(results)
 }
 
 // ============================================================================

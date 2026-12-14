@@ -4588,6 +4588,55 @@ fn eval_on_doc(expr: &str, xml: &str) -> Result<String, Option<&'static str>> {
         .map_err(|e| e.error_code())
 }
 
+/// A step that gives one node hands the node on as it is, without a vector:
+/// to the next axis step, to an expression step, to a predicate, and to the
+/// caller as one item; the second node starts a vector. The values are the
+/// same either way, and so is the canonical form of the path's value.
+#[test]
+fn one_node_and_many_nodes_go_through_a_path_alike() {
+    use crate::xpath::api::XPathExpr;
+
+    let xml = "<r><a id='1'><b>x</b></a><a id='2'><b>y</b><b>z</b></a><c/></r>";
+    for (expr, want) in [
+        ("string(/r/c/..)", "xyz"),
+        ("count(/r/c)", "1"),
+        ("/r/a[1]/b/string()", "x"),
+        ("/r/a[2]/b/string()", "y z"),
+        ("/r/c/../a/@id/string()", "1 2"),
+        ("/r/a[1]/(b, @id)/string()", "1 x"),
+        ("/r/a[1]/b[1]/string()", "x"),
+        ("count(/r/a[1]/b[0])", "0"),
+        ("count(/r/c/following-sibling::*)", "0"),
+        ("count(/r/a/b/..)", "2"),
+        ("/r/a/b[last()]/string()", "x z"),
+        ("/r/c/preceding-sibling::*[1]/@id/string()", "2"),
+    ] {
+        assert_eq!(eval_on_doc(expr, xml).as_deref(), Ok(want), "{expr}");
+    }
+
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let value = |expr: &str| {
+        XPathExpr::compile(expr, &ctx)
+            .unwrap()
+            .evaluator(&ctx)
+            .run_with_node(RoXmlNavigator::new(&doc))
+            .unwrap()
+    };
+    assert!(matches!(value("/r/c"), XPathValue::Item(XmlItem::Node(_))));
+    assert!(matches!(
+        value("/r/c/.."),
+        XPathValue::Item(XmlItem::Node(_))
+    ));
+    assert!(matches!(value("/r/a"), XPathValue::Sequence(items) if items.len() == 2));
+    assert!(matches!(value("/r/d"), XPathValue::Empty));
+    assert!(matches!(
+        value("/r/a[1]/b"),
+        XPathValue::Item(XmlItem::Node(_))
+    ));
+}
+
 /// `fn:min` and `fn:max` accept every type that has an ordering, which
 /// includes the date and time types, not only the numeric ones.
 #[test]
