@@ -1721,9 +1721,13 @@ fn literal_operand(arena: &AstArena, mut id: AstNodeId) -> Option<(AstNodeId, &V
 /// attribute is found by the exact walk, and the comparison is made by the
 /// helpers the general comparison uses, without asking the comparison cache
 /// for a plan (an index of one literal costs more than it saves). `None`,
-/// having evaluated nothing, when the comparison is not of that form, in
-/// XPath 1.0 compatibility mode, or when the focus is not a node: the regular
-/// path then raises what it raises.
+/// having evaluated nothing, so that the general comparison is made as it is
+/// without the form: in XPath 1.0 compatibility mode; under a default
+/// collation other than the codepoint collation (a host collation then gets
+/// the calls, and the comparison cache the places, that the general
+/// comparison gives them); when the focus is not a node; and when the node
+/// has two attributes of the name (a tree that is not namespace-well-formed,
+/// which the push API and a host navigator can give).
 #[inline(never)]
 fn attr_literal<N: DomNavigator>(
     arena: &AstArena,
@@ -1732,7 +1736,9 @@ fn attr_literal<N: DomNavigator>(
     number: bool,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<Option<bool>, XPathError> {
-    if ctx.static_context.xpath10_compatibility() {
+    if ctx.static_context.xpath10_compatibility()
+        || ctx.static_context.default_collation_uri().is_some()
+    {
         return Ok(None);
     }
     let Some(XmlItem::Node(node)) = &ctx.context_item else {
@@ -1750,33 +1756,35 @@ fn attr_literal<N: DomNavigator>(
     let mut walk = ExactAttributeIterator {
         nav: Some(node.clone()),
         test,
-        found: false,
+        found: 0,
     };
     // No attribute: the empty sequence, which no general comparison holds for.
     if !walk.move_next()? {
         return Ok(Some(false));
     }
-    let Some(attribute) = walk.nav.take() else {
+    let Some(attribute) = walk.nav.clone() else {
         unreachable!("the walk found an attribute")
     };
+    // A second attribute of the name: the general comparison, over both.
+    if walk.move_next()? {
+        return Ok(None);
+    }
     // The attribute's typed value, asked of the navigator once: the paths
     // below read it, and the general helpers get it already atomized.
     let typed = attribute.typed_value();
     let untyped = matches!(typed, crate::navigator::TypedValue::Untyped);
     // An attribute without a type annotation is xs:untypedAtomic, compared
     // with a string as a string (XPath 2.0 §3.5.2); under the codepoint
-    // collation, which is known without resolving one, `=` is equality of the
-    // text.
+    // collation (the only default collation this form runs under) `=` is
+    // equality of the text.
     if let (
         true,
         BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe,
         Some((_, ValueNode::String(text))),
     ) = (untyped, bin_op.kind, literal_operand(arena, bin_op.right))
     {
-        if ctx.static_context.default_collation_uri().is_none() {
-            let equal = attribute.value_ref() == text.as_str();
-            return Ok(Some(equal == (bin_op.kind == BinaryOpKind::GeneralEq)));
-        }
+        let equal = attribute.value_ref() == text.as_str();
+        return Ok(Some(equal == (bin_op.kind == BinaryOpKind::GeneralEq)));
     }
     // An untyped attribute against a number: its text cast to xs:double, as
     // the general comparison casts it, then compared.
@@ -1847,13 +1855,18 @@ fn attr_literal<N: DomNavigator>(
     Ok(Some(result))
 }
 
+/// The attributes of one node that an exact name test names, in the order the
+/// attribute axis gives them. A namespace-well-formed tree has at most one; a
+/// tree built through the push API, or a host navigator, can have more, and
+/// the walk goes on to the last attribute for them.
 #[derive(Clone)]
 struct ExactAttributeIterator<'n, N: DomNavigator> {
-    /// The node before the first `move_next`; then the attribute found, or
-    /// `None` when there is none or the iterator is past it.
+    /// The node before the first `move_next`; then the attribute last found;
+    /// `None` once the walk is past the last attribute.
     nav: Option<N>,
     test: ResolvedNameTest<'n>,
-    found: bool,
+    /// How many attributes of the name the walk has found.
+    found: usize,
 }
 
 impl<N: DomNavigator> XmlNodeIterator for ExactAttributeIterator<'_, N> {
@@ -1861,39 +1874,37 @@ impl<N: DomNavigator> XmlNodeIterator for ExactAttributeIterator<'_, N> {
 
     fn current(&self) -> Option<XmlItemRef<'_, N>> {
         match &self.nav {
-            Some(nav) if self.found => Some(XmlItemRef::Node(nav)),
+            Some(nav) if self.found > 0 => Some(XmlItemRef::Node(nav)),
             _ => None,
         }
     }
 
     fn current_position(&self) -> Option<usize> {
-        self.found.then_some(0)
+        self.nav.as_ref().and(self.found.checked_sub(1))
     }
 
     fn move_next(&mut self) -> Result<bool, XPathError> {
-        if !self.found {
-            if let Some(nav) = self.nav.as_mut() {
-                if nav.move_to_first_attribute() {
-                    loop {
-                        if nav.node_type() == DomNodeType::Attribute && self.test.matches(nav) {
-                            self.found = true;
-                            return Ok(true);
-                        }
-                        if !nav.move_to_next_attribute() {
-                            break;
-                        }
-                    }
+        if let Some(nav) = self.nav.as_mut() {
+            let mut more = if self.found == 0 {
+                nav.move_to_first_attribute()
+            } else {
+                nav.move_to_next_attribute()
+            };
+            while more {
+                if nav.node_type() == DomNodeType::Attribute && self.test.matches(nav) {
+                    self.found += 1;
+                    return Ok(true);
                 }
+                more = nav.move_to_next_attribute();
             }
         }
         self.nav = None;
-        self.found = false;
         Ok(false)
     }
 }
 
-/// The one attribute of `node` that `test` names, or none, drained into
-/// `sink`. Never inlined: the general axis in [`run_axis`] keeps the code it
+/// The attributes of `node` that `test` names ([`ExactAttributeIterator`]),
+/// drained into `sink`. Never inlined: the general axis in [`run_axis`] keeps the code it
 /// had without this form.
 #[inline(never)]
 fn exact_attribute<N: DomNavigator, S: AxisSink<N>>(
@@ -1904,7 +1915,7 @@ fn exact_attribute<N: DomNavigator, S: AxisSink<N>>(
     sink.drain(&mut ExactAttributeIterator {
         nav: Some(node.clone()),
         test,
-        found: false,
+        found: 0,
     })
 }
 
@@ -2173,8 +2184,8 @@ fn run_axis<N: DomNavigator, S: AxisSink<N>>(
         Some(test) => Some(test.clone()),
         None => step_to_node_test(step, static_context)?,
     };
-    // `attribute::QName` from one node: its one attribute of the name, found
-    // by walking its attributes, without the axis machinery.
+    // `attribute::QName` from one node: its attributes of the name, found by
+    // walking its attributes, without the axis machinery.
     if let (Some(kept), [XmlItem::Node(node)]) = (kept, nodes) {
         if kept.exact_attribute && axis == Axis::Attribute {
             if let Some(test) = node_test
@@ -3069,8 +3080,8 @@ pub(crate) struct KeptStep {
     /// A path step's runtime node test, when binding resolved its name test.
     node_test: Option<NodeTest>,
     /// The step is `attribute::QName` with an exact expanded name and no
-    /// predicate: from one node it selects that node's one attribute of the
-    /// name, or nothing ([`ExactAttributeIterator`]).
+    /// predicate: from one node it selects that node's attributes of the name
+    /// by walking them ([`ExactAttributeIterator`]).
     exact_attribute: bool,
 }
 

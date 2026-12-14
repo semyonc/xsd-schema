@@ -52,8 +52,9 @@ pub(crate) enum Form {
     /// `number` says whether the literal is exactly the `xs:double` the
     /// comparison promotes it to (the evaluation reads that double from the
     /// literal the binding kept). It applies from a context node outside
-    /// XPath 1.0 compatibility mode, which the evaluation checks; otherwise
-    /// the comparison is evaluated as any other.
+    /// XPath 1.0 compatibility mode, under the codepoint default collation,
+    /// and when the node has at most one attribute of the name, which the
+    /// evaluation checks; otherwise the comparison is evaluated as any other.
     AttrLiteral { step: AstNodeId, number: bool },
 }
 

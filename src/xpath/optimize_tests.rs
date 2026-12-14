@@ -354,6 +354,66 @@ fn recording_collation(ctx: XPathContext<'_>) -> XPathContext<'_> {
         .with_default_collation(RECORDING_COLLATION)
 }
 
+/// A host's collation resolver that records every call and answers with a
+/// recording collation that has a sort key: `keyed` (its key agrees with its
+/// compare: code point order) or `badkey` (it compares ASCII letters without
+/// case but keys the raw bytes, against the documented contract).
+#[derive(Debug)]
+struct KeyedResolver;
+
+impl CollationResolver for KeyedResolver {
+    fn resolve(&self, uri: &str) -> Option<Rc<dyn Collation>> {
+        COLLATIONS.with(|log| log.borrow_mut().push(format!("resolve {uri}")));
+        match uri {
+            "urn:x-test:keyed" => Some(Rc::new(KeyedCollation { caseless: false })),
+            "urn:x-test:badkey" => Some(Rc::new(KeyedCollation { caseless: true })),
+            _ => None,
+        }
+    }
+}
+
+struct KeyedCollation {
+    caseless: bool,
+}
+
+impl Collation for KeyedCollation {
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        COLLATIONS.with(|log| log.borrow_mut().push(format!("compare {a:?} {b:?}")));
+        if self.caseless {
+            a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+        } else {
+            a.cmp(b)
+        }
+    }
+
+    fn sort_key(&self, s: &str) -> Option<Vec<u8>> {
+        COLLATIONS.with(|log| log.borrow_mut().push(format!("key {s:?}")));
+        Some(s.as_bytes().to_vec())
+    }
+}
+
+/// `ctx` with the recording collation whose sort key agrees with its compare
+/// as its default.
+fn keyed_collation(ctx: XPathContext<'_>) -> XPathContext<'_> {
+    ctx.with_collation_resolver(&KeyedResolver)
+        .with_default_collation("urn:x-test:keyed")
+}
+
+/// `ctx` with the recording collation whose sort key disagrees with its
+/// compare as its default.
+fn badkey_collation(ctx: XPathContext<'_>) -> XPathContext<'_> {
+    ctx.with_collation_resolver(&KeyedResolver)
+        .with_default_collation("urn:x-test:badkey")
+}
+
+/// `ctx` as it is: the codepoint collation.
+fn codepoint_collation(ctx: XPathContext<'_>) -> XPathContext<'_> {
+    ctx
+}
+
+/// The default collations [`differential`] compares under.
+type DefaultCollation = for<'a> fn(XPathContext<'a>) -> XPathContext<'a>;
+
 /// The function evaluator an evaluation runs with: none (the built-in
 /// functions, where a path argument may feed its function directly), or a
 /// host's, which records every call and answers with the built-in function,
@@ -592,18 +652,28 @@ fn x_values<N: DomNavigator>(root: &N) -> Vec<XPathValue<N>> {
 /// evaluator of [`HOSTS`]; every pair must agree, host calls included. Returns
 /// how many evaluations were compared.
 fn differential<N: DomNavigator>(names: &NameTable, root: &N, sources: &[&str]) -> usize {
+    differential_under(
+        names,
+        root,
+        sources,
+        &[codepoint_collation, recording_collation],
+    )
+}
+
+/// [`differential`] under each of `collations` as the default collation.
+fn differential_under<N: DomNavigator>(
+    names: &NameTable,
+    root: &N,
+    sources: &[&str],
+    collations: &[DefaultCollation],
+) -> usize {
     let mut compared = 0;
     let modes = [Mode::XPath20, Mode::Compatible, Mode::XPath10];
     for (mode, collating) in modes
         .into_iter()
-        .flat_map(|mode| [(mode, false), (mode, true)])
+        .flat_map(|mode| (0..collations.len()).map(move |collating| (mode, collating)))
     {
-        let ctx = static_context(names, mode);
-        let ctx = if collating {
-            recording_collation(ctx)
-        } else {
-            ctx
-        };
+        let ctx = collations[collating](static_context(names, mode));
         let focuses = focuses(root, names);
         for source in sources {
             let optimized = XPathExpr::compile_with_vars(source, &ctx, &["x"]);
@@ -628,7 +698,7 @@ fn differential<N: DomNavigator>(names: &NameTable, root: &N, sources: &[&str]) 
                             };
                             let x = value(&x);
                             panic!(
-                                "{mode:?} (collating {collating}) {host:?} `{source}` from {at}, $x = {x}: {difference}"
+                                "{mode:?} (collation {collating}) {host:?} `{source}` from {at}, $x = {x}: {difference}"
                             );
                         }
                         compared += 1;
@@ -2115,4 +2185,91 @@ fn a_comparison_with_a_literal_that_raises_raises_with_or_without_the_attribute(
             assert_eq!((buffer_code, roxml_code), (own, own), "{source}");
         }
     }
+}
+
+/// Two attributes of one expanded name on one element, which the push API
+/// accepts (it does not check uniqueness) and a host navigator can report:
+/// every step and comparison selects or compares both, with and without the
+/// decisions, in every mode; once with one name, once with two prefixes
+/// bound to one namespace.
+#[test]
+fn duplicate_attributes_agree_with_and_without_the_decisions() {
+    let names = NameTable::new();
+    let bump = bumpalo::Bump::new();
+    let mut builder =
+        BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default()).unwrap();
+    builder.start_element("r", "", "", &[]).unwrap();
+    builder.end_of_attributes();
+    builder.start_element("e", "", "", &[]).unwrap();
+    builder.attribute("a", "", "", "1").unwrap();
+    builder.attribute("b", "", "", "x").unwrap();
+    builder.attribute("a", "", "", "2").unwrap();
+    builder.end_of_attributes();
+    builder.end_element().unwrap();
+    builder
+        .start_element("e", "", "", &[("p", "urn:a"), ("q", "urn:a")])
+        .unwrap();
+    builder.attribute("a", "urn:a", "p", "1").unwrap();
+    builder.attribute("a", "urn:a", "q", "2").unwrap();
+    builder.end_of_attributes();
+    builder.end_element().unwrap();
+    builder.end_element().unwrap();
+    let doc = builder.finalize().unwrap();
+    let mut sources = Vec::new();
+    for name in ["a", "a:a"] {
+        sources.push(format!("@{name}"));
+        sources.push(format!("count(@{name})"));
+        sources.push(format!("(@{name})[2]"));
+        sources.push(format!("count(e[@{name} = '2'])"));
+        for op in ["=", "!=", "<", "<=", ">", ">="] {
+            for literal in ["'1'", "'2'", "1", "2"] {
+                sources.push(format!("@{name} {op} {literal}"));
+            }
+        }
+    }
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let compared = differential(&names, &BufferDocNavigator::new(&doc, doc.root()), &sources);
+    assert!(compared > 0);
+}
+
+/// Under a default collation with a sort key, a comparison of an attribute
+/// with a literal is made as the general comparison makes it: the same
+/// results and the same calls to the host's collation (sort keys where the
+/// comparison cache indexes the comparison), and the same places in the
+/// cache, which tracks a limited number of comparisons, for the comparisons
+/// after it; with a sort key that agrees with its compare and with one that
+/// does not.
+#[test]
+fn attribute_comparisons_under_a_collation_with_a_sort_key_agree() {
+    const XML: &str = r#"<r><e v="a" n="1"/><e v="b" n="2"/><e v="A" n="3"/></r>"#;
+    let marked: Vec<String> = (1..=33).map(|i| format!("@v = 'b{i:02}'")).collect();
+    let slots = format!(
+        "for $i in 1 to 3 return ({} or string(@v) = ('a', 'c'))",
+        marked.join(" or ")
+    );
+    let sources = [
+        "count(//e[@v = 'a'])",
+        "count(//e[@v != 'a'])",
+        "count(//e[@v < 'b'])",
+        "count(//e[@n > 1])",
+        "for $i in 1 to 4 return count(//e[@v = 'a'])",
+        slots.as_str(),
+    ];
+    let names = NameTable::new();
+    let bump = bumpalo::Bump::new();
+    let buffer = BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(XML.as_bytes())
+        .unwrap();
+    let collations: [DefaultCollation; 2] = [keyed_collation, badkey_collation];
+    let compared = differential_under(
+        &names,
+        &BufferDocNavigator::new(&buffer, buffer.root()),
+        &sources,
+        &collations,
+    );
+    assert!(compared > 0);
+    let doc = roxmltree::Document::parse(XML).unwrap();
+    let compared = differential_under(&names, &RoXmlNavigator::new(&doc), &sources, &collations);
+    assert!(compared > 0);
 }
