@@ -10070,3 +10070,58 @@ fn nested_expressions_evaluate_on_a_small_thread_stack() {
         }
     }
 }
+
+/// A tree built by hand whose step holds a predicate id that names no node
+/// (compiling never makes one): the shape of that predicate is none, so the
+/// step raises the errors of its input and its node test, XPTY0019 for an
+/// atomic input and XPST0081 for a type name with no bound prefix, before
+/// anything reads the id. An empty input gives the empty sequence.
+#[test]
+fn a_predicate_id_that_names_no_node_leaves_the_step_its_own_errors() {
+    use crate::xpath::parser::parse;
+
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    let doc = roxmltree::Document::parse("<r><x/></r>").unwrap();
+    let mut element = RoXmlNavigator::new(&doc);
+    assert!(element.move_to_first_child());
+
+    // The source; whether it is bound; whether the focus is the element `r`;
+    // the error code, `None` for the empty sequence.
+    for (source, bound, focus, code) in [
+        ("(1)/y", true, false, Some("XPTY0019")),
+        ("(1, 2)/y", true, false, Some("XPTY0019")),
+        ("x/element(*, xs:integer)", false, true, Some("XPST0081")),
+        ("()/y", true, false, None),
+    ] {
+        let mut parsed = parse(source).unwrap();
+        if bound {
+            bind_node(&mut parsed.arena, parsed.root, &ctx, &mut NameBinder::new()).unwrap();
+        }
+        let step = parsed
+            .arena
+            .iter()
+            .filter(|(_, node)| matches!(node, AstNode::PathStep(_)))
+            .map(|(id, _)| id)
+            .last()
+            .unwrap();
+        let AstNode::PathStep(path_step) = parsed.arena.get_mut(step) else {
+            unreachable!()
+        };
+        path_step.predicates.push(999_999);
+        let mut dynamic: DynamicContext<'_, RoXmlNavigator<'_>> = DynamicContext::new(&ctx, 32);
+        if focus {
+            dynamic.context_item = Some(XmlItem::Node(element.clone()));
+            dynamic.context_position = 1;
+            dynamic.context_size = 1;
+        }
+        let got = match eval_node(&parsed.arena, parsed.root, &mut dynamic) {
+            Ok(value) => {
+                assert!(value.is_empty(), "{source}");
+                None
+            }
+            Err(error) => Some(error.error_code().unwrap_or("?")),
+        };
+        assert_eq!(got, code, "{source}");
+    }
+}

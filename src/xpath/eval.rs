@@ -2609,19 +2609,24 @@ const POSITIONAL_WRAPPERS: usize = 4;
 
 impl Positional {
     /// The shape of the predicate `pred`, or `None` for the general path.
+    ///
+    /// An id that names no node, which only a tree built by hand can hold,
+    /// has no shape: the step then checks its input and builds its node test
+    /// before anything reads the id, and raises their errors as it would with
+    /// the shapes read after them.
     fn of(arena: &AstArena, pred: AstNodeId) -> Option<Self> {
-        let operand = |id| arena.get(unwrap_operand(arena, id));
+        let operand = |id| arena.try_get(unwrap_operand(arena, id));
         let at = |literal: &AstNode| match literal {
             AstNode::Value(ValueNode::Integer(text)) => position_literal(text).map(Positional::At),
             _ => None,
         };
-        match operand(pred) {
+        match operand(pred)? {
             node @ AstNode::Value(_) => at(node),
             node if is_focus_call(node, FunctionId::Last) => Some(Positional::Last),
             AstNode::BinaryOp(op)
                 if matches!(op.kind, BinaryOpKind::GeneralEq | BinaryOpKind::ValueEq) =>
             {
-                let (left, right) = (operand(op.left), operand(op.right));
+                let (left, right) = (operand(op.left)?, operand(op.right)?);
                 if is_focus_call(left, FunctionId::Position) {
                     at(right)
                 } else if is_focus_call(right, FunctionId::Position) {
@@ -2685,17 +2690,19 @@ fn is_focus_call(node: &AstNode, which: FunctionId) -> bool {
 /// [`POSITIONAL_WRAPPERS`] of them.
 fn unwrap_operand(arena: &AstArena, mut id: AstNodeId) -> AstNodeId {
     for _ in 0..POSITIONAL_WRAPPERS {
-        id = match arena.get(id) {
-            AstNode::Expr(expr) if expr.items.len() == 1 => expr.items[0],
-            AstNode::PathExpr(path)
+        id = match arena.try_get(id) {
+            Some(AstNode::Expr(expr)) if expr.items.len() == 1 => expr.items[0],
+            Some(AstNode::PathExpr(path))
                 if !path.is_absolute
                     && path.steps.len() == 1
                     && matches!(
-                        arena.get(path.steps[0]),
-                        AstNode::Value(_)
-                            | AstNode::FunctionCall(_)
-                            | AstNode::VarRef(_)
-                            | AstNode::Expr(_)
+                        arena.try_get(path.steps[0]),
+                        Some(
+                            AstNode::Value(_)
+                                | AstNode::FunctionCall(_)
+                                | AstNode::VarRef(_)
+                                | AstNode::Expr(_)
+                        )
                     ) =>
             {
                 path.steps[0]
