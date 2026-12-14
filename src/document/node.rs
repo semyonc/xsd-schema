@@ -78,18 +78,24 @@ pub enum NodeType {
 
 impl From<NodeType> for DomNodeType {
     fn from(nt: NodeType) -> Self {
-        match nt {
-            NodeType::Root => DomNodeType::Root,
-            NodeType::Element => DomNodeType::Element,
-            NodeType::Attribute => DomNodeType::Attribute,
-            NodeType::Text => DomNodeType::Text,
-            NodeType::Whitespace => DomNodeType::Whitespace,
-            NodeType::SignificantWhitespace => DomNodeType::SignificantWhitespace,
-            NodeType::Comment => DomNodeType::Comment,
-            NodeType::ProcessingInstruction => DomNodeType::ProcessingInstruction,
-            NodeType::Nul | NodeType::ChildValue => {
-                unreachable!("Nul and ChildValue have no DomNodeType equivalent")
-            }
+        // Indexed by the discriminant, so that the conversion is one load
+        // wherever it is inlined: as a `match` the compiler lowered it to a
+        // jump table or to a table load depending on the code around it.
+        const DOM: [Option<DomNodeType>; 10] = [
+            None,
+            Some(DomNodeType::Root),
+            Some(DomNodeType::Element),
+            Some(DomNodeType::Attribute),
+            None,
+            Some(DomNodeType::Text),
+            Some(DomNodeType::Whitespace),
+            Some(DomNodeType::SignificantWhitespace),
+            Some(DomNodeType::Comment),
+            Some(DomNodeType::ProcessingInstruction),
+        ];
+        match DOM[nt as usize] {
+            Some(t) => t,
+            None => unreachable!("Nul and ChildValue have no DomNodeType equivalent"),
         }
     }
 }
