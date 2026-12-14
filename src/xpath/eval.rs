@@ -1721,74 +1721,74 @@ fn attr_literal<N: DomNavigator>(
     let Some(attribute) = walk.nav.take() else {
         unreachable!("the walk found an attribute")
     };
+    // The attribute's typed value, asked of the navigator once: the paths
+    // below read it, and the general helpers get it already atomized.
+    let typed = attribute.typed_value();
+    let untyped = matches!(typed, crate::navigator::TypedValue::Untyped);
     // An attribute without a type annotation is xs:untypedAtomic, compared
     // with a string as a string (XPath 2.0 §3.5.2); under the codepoint
     // collation, which is known without resolving one, `=` is equality of the
     // text.
-    if let (BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe, Some((_, ValueNode::String(text)))) =
-        (bin_op.kind, literal_operand(arena, bin_op.right))
+    if let (
+        true,
+        BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe,
+        Some((_, ValueNode::String(text))),
+    ) = (untyped, bin_op.kind, literal_operand(arena, bin_op.right))
     {
-        if ctx.static_context.default_collation_uri().is_none()
-            && matches!(
-                attribute.typed_value(),
-                crate::navigator::TypedValue::Untyped
-            )
-        {
+        if ctx.static_context.default_collation_uri().is_none() {
             let equal = attribute.value_ref() == text.as_str();
             return Ok(Some(equal == (bin_op.kind == BinaryOpKind::GeneralEq)));
         }
     }
     // An untyped attribute against a number: its text cast to xs:double, as
     // the general comparison casts it, then compared.
-    if let Some((literal, ValueNode::Integer(_) | ValueNode::Decimal(_) | ValueNode::Double(_))) =
-        literal_operand(arena, bin_op.right)
+    if let (
+        true,
+        Some((literal, ValueNode::Integer(_) | ValueNode::Decimal(_) | ValueNode::Double(_))),
+    ) = (untyped, literal_operand(arena, bin_op.right))
     {
-        if matches!(
-            attribute.typed_value(),
-            crate::navigator::TypedValue::Untyped
-        ) {
-            // The literal as the double it is promoted to: the text cast as
-            // the general comparison casts it, then the two doubles compared
-            // (NaN: `!=` holds, nothing else does).
-            if let Some(number) = number {
-                let text = attribute.value_ref();
-                let Some(d) = crate::xpath::cast::parse_xsd_double(&text) else {
-                    return Err(XPathError::invalid_cast_value(text.as_ref(), "xs:double"));
-                };
-                return Ok(Some(match bin_op.kind {
-                    BinaryOpKind::GeneralEq => d == number,
-                    BinaryOpKind::GeneralNe => d != number,
-                    BinaryOpKind::GeneralLt => d < number,
-                    BinaryOpKind::GeneralLe => d <= number,
-                    BinaryOpKind::GeneralGt => d > number,
-                    BinaryOpKind::GeneralGe => d >= number,
-                    _ => unreachable!(),
-                }));
-            }
-            let right = eval_node(arena, literal, ctx)?;
-            if let Some(XmlItemRef::Atomic(number)) = crate::xpath::operators::single_item(&right) {
-                let static_context = ctx.static_context;
-                let tz = ctx.effective_implicit_timezone();
-                let deferred = ctx.deferred_default_collation();
-                return crate::xpath::operators::general_compare_untyped_text_with_number(
-                    bin_op.kind,
-                    static_context,
-                    &attribute.value_ref(),
-                    number,
-                    deferred.as_ref(),
-                    tz,
-                )
-                .map(Some);
-            }
-            return Ok(Some(general_compare(
-                bin_op.kind,
-                XPathValue::from_node(attribute),
-                right,
-                ctx,
-            )?));
+        let text = attribute.value_ref();
+        // The literal as the double it is promoted to (NaN: `!=` holds,
+        // nothing else does).
+        if let Some(number) = number {
+            let Some(d) = crate::xpath::cast::parse_xsd_double(&text) else {
+                return Err(XPathError::invalid_cast_value(text.as_ref(), "xs:double"));
+            };
+            return Ok(Some(match bin_op.kind {
+                BinaryOpKind::GeneralEq => d == number,
+                BinaryOpKind::GeneralNe => d != number,
+                BinaryOpKind::GeneralLt => d < number,
+                BinaryOpKind::GeneralLe => d <= number,
+                BinaryOpKind::GeneralGt => d > number,
+                BinaryOpKind::GeneralGe => d >= number,
+                _ => unreachable!(),
+            }));
         }
+        let right = eval_node(arena, literal, ctx)?;
+        let Some(XmlItemRef::Atomic(number)) = crate::xpath::operators::single_item(&right) else {
+            unreachable!("a numeric literal is one number")
+        };
+        let static_context = ctx.static_context;
+        let tz = ctx.effective_implicit_timezone();
+        let deferred = ctx.deferred_default_collation();
+        return crate::xpath::operators::general_compare_untyped_text_with_number(
+            bin_op.kind,
+            static_context,
+            &text,
+            number,
+            deferred.as_ref(),
+            tz,
+        )
+        .map(Some);
     }
-    let left = XPathValue::from_node(attribute);
+    // Every other case: the typed value obtained above, atomized as the
+    // general comparison atomizes the node, and compared by its helpers. No
+    // atomic value (a typed value the navigator reports as nilled): false, as
+    // for the empty sequence.
+    let Some(value) = crate::xpath::atomize::atomize_typed_value(typed, &attribute)? else {
+        return Ok(Some(false));
+    };
+    let left = XPathValue::from_item(XmlItem::Atomic(value));
     let right = eval_node(arena, bin_op.right, ctx)?;
     let result = match bin_op.kind {
         BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe => {
@@ -1804,10 +1804,6 @@ fn attr_literal<N: DomNavigator>(
     Ok(Some(result))
 }
 
-/// The attribute axis of one node under an exact expanded name: the first
-/// attribute of that name, which is the only one, since a node has at most one
-/// attribute of a name (Namespaces in XML 1.0 §6.3). The cursor walks the
-/// attributes and stops there; nothing is collected.
 #[derive(Clone)]
 struct ExactAttributeIterator<'n, N: DomNavigator> {
     /// The node before the first `move_next`; then the attribute found, or

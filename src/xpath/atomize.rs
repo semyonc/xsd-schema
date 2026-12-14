@@ -54,7 +54,16 @@ use crate::types::XmlTypeCode;
 /// instance of my:member` holds for a user-defined member type, as it does
 /// for a built-in one.
 pub fn atomize_node<N: DomNavigator>(nav: &N) -> Result<Option<XmlValue>, XPathError> {
-    match nav.typed_value() {
+    atomize_typed_value(nav.typed_value(), nav)
+}
+
+/// [`atomize_node`] for the typed value `typed` already obtained from `nav`:
+/// it is consumed here, and the navigator is not asked for it again.
+pub(crate) fn atomize_typed_value<N: DomNavigator>(
+    typed: TypedValue,
+    nav: &N,
+) -> Result<Option<XmlValue>, XPathError> {
+    match typed {
         TypedValue::Value(v) => Ok(Some(unwrap_union_owned(v))),
         TypedValue::Untyped => {
             let v = match nav.node_type() {
