@@ -10125,3 +10125,94 @@ fn a_predicate_id_that_names_no_node_leaves_the_step_its_own_errors() {
         assert_eq!(got, code, "{source}");
     }
 }
+
+/// `attribute::QName` from one node walks that node's attributes and stops at
+/// the one of the name: it selects what the general attribute axis selects,
+/// the same nodes, on both navigators and over a buffer document whose name
+/// table is not the expression's. A wildcard keeps the general test, and an
+/// atomic input is still XPTY0019.
+#[test]
+fn an_exact_attribute_step_selects_what_the_general_axis_selects() {
+    use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::namespace::context::NamespaceContextSnapshot;
+
+    const DOC: &str = r#"<r xmlns:p="urn:p" a="1" p:a="2" b="" c=" x "><s a="3"/></r>"#;
+    let names = NameTable::new();
+    let mut namespaces = NamespaceContextSnapshot::default();
+    namespaces
+        .bindings
+        .push((names.add("p"), names.add("urn:p")));
+    let ctx = XPathContext::new(&names).with_namespaces(namespaces);
+    // An exact step, and the same selection through the general axis.
+    let pairs = [
+        ("@a", "@*[local-name() = 'a' and namespace-uri() = '']"),
+        (
+            "@p:a",
+            "@*[local-name() = 'a' and namespace-uri() = 'urn:p']",
+        ),
+        (
+            "attribute::b",
+            "@*[local-name() = 'b' and namespace-uri() = '']",
+        ),
+        ("@c", "@*[local-name() = 'c' and namespace-uri() = '']"),
+        ("@d", "@*[local-name() = 'd']"),
+        (
+            "attribute(a)",
+            "@*[local-name() = 'a' and namespace-uri() = '']",
+        ),
+        ("@*:a", "@*[local-name() = 'a']"),
+        ("s/@a", "s/@*[local-name() = 'a']"),
+    ];
+    let doc_names = NameTable::new();
+    let tree = roxmltree::Document::parse(DOC).unwrap();
+    let arena = bumpalo::Bump::new();
+    let same = BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(DOC.as_bytes())
+        .unwrap();
+    let other =
+        BufferDocumentBuilder::new(&arena, &doc_names, None, BufferDocumentOptions::default())
+            .unwrap()
+            .build_bytes(DOC.as_bytes())
+            .unwrap();
+    fn shown<N: DomNavigator>(result: Result<XPathValue<N>, XPathError>) -> String {
+        match result {
+            Ok(value) => value
+                .into_vec()
+                .iter()
+                .map(|item| format!("{:?}", item.to_owned_string()))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(error) => format!("error {}", error.error_code().unwrap_or("?")),
+        }
+    }
+    let run = |source: &str| -> Vec<String> {
+        let expr = crate::xpath::XPathExpr::compile(source, &ctx).expect(source);
+        let mut out = Vec::new();
+        let mut node = RoXmlNavigator::new(&tree);
+        assert!(node.move_to_first_child());
+        out.push(shown(expr.evaluator(&ctx).run_with_node(node)));
+        for doc in [&same, &other] {
+            let mut node = BufferDocNavigator::new(doc, doc.root());
+            assert!(node.move_to_first_child());
+            out.push(shown(expr.evaluator(&ctx).run_with_node(node)));
+        }
+        out
+    };
+    for (exact, general) in pairs {
+        let show = |e: &str| {
+            format!("string-join(for $n in ({e}) return concat(name($n), '=[', $n, ']'), ',')")
+        };
+        assert_eq!(run(&show(exact)), run(&show(general)), "{exact}");
+        // The same nodes: their union is no larger than either.
+        let same_nodes = format!("string(count(({exact}) | ({general})) = count({exact}))");
+        let got = run(&same_nodes);
+        assert!(got.iter().all(|v| v.contains("true")), "{exact}: {got:?}");
+        // An atomic input.
+        let atomic = run(&format!("(1)/{exact}"));
+        assert!(
+            atomic.iter().all(|v| v.contains("XPTY0019")),
+            "{exact}: {atomic:?}"
+        );
+    }
+}

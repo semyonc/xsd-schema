@@ -47,6 +47,7 @@ use crate::xpath::iterator::{
 use crate::xpath::node_ops::{following_node, get_root, preceding_node, same_node};
 use crate::xpath::node_test::{
     matches_item_type_node, name_test_for_principal_kind, principal_node_kind, NodeTest,
+    ResolvedNameTest,
 };
 use crate::xpath::operators::{
     eval_numeric_binary_10, eval_range, eval_unary, general_eq_iter_collated,
@@ -1625,6 +1626,72 @@ impl<N: DomNavigator> XmlNodeIterator for SliceNodeIterator<'_, N> {
     }
 }
 
+/// The attribute axis of one node under an exact expanded name: the first
+/// attribute of that name, which is the only one, since a node has at most one
+/// attribute of a name (Namespaces in XML 1.0 §6.3). The cursor walks the
+/// attributes and stops there; nothing is collected.
+#[derive(Clone)]
+struct ExactAttributeIterator<'n, N: DomNavigator> {
+    /// The node before the first `move_next`; then the attribute found, or
+    /// `None` when there is none or the iterator is past it.
+    nav: Option<N>,
+    test: ResolvedNameTest<'n>,
+    found: bool,
+}
+
+impl<N: DomNavigator> XmlNodeIterator for ExactAttributeIterator<'_, N> {
+    type Navigator = N;
+
+    fn current(&self) -> Option<XmlItemRef<'_, N>> {
+        match &self.nav {
+            Some(nav) if self.found => Some(XmlItemRef::Node(nav)),
+            _ => None,
+        }
+    }
+
+    fn current_position(&self) -> Option<usize> {
+        self.found.then_some(0)
+    }
+
+    fn move_next(&mut self) -> Result<bool, XPathError> {
+        if !self.found {
+            if let Some(nav) = self.nav.as_mut() {
+                if nav.move_to_first_attribute() {
+                    loop {
+                        if nav.node_type() == DomNodeType::Attribute && self.test.matches(nav) {
+                            self.found = true;
+                            return Ok(true);
+                        }
+                        if !nav.move_to_next_attribute() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.nav = None;
+        self.found = false;
+        Ok(false)
+    }
+}
+
+/// The expanded name of `attribute(QName)` with no type, the node test a step
+/// `attribute::QName` (or `@QName`) gets: the one test the exact attribute walk
+/// replaces. A wildcard, a type or any other test is `None` and keeps its full
+/// test.
+fn exact_attribute_name(test: &NodeTest) -> Option<&crate::types::sequence::NameTest> {
+    match test {
+        NodeTest::Type(sequence) => match &sequence.item_type {
+            ItemType::Attribute {
+                name: Some(name @ crate::types::sequence::NameTest::QName(_)),
+                type_test: None,
+            } => Some(name),
+            _ => None,
+        },
+        NodeTest::Name(_) => None,
+    }
+}
+
 /// What is statically known about the node sequence feeding a path step.
 ///
 /// Used only to decide whether the §3.2 "document order, duplicates removed"
@@ -1868,13 +1935,30 @@ fn run_axis<N: DomNavigator, S: AxisSink<N>>(
     };
 
     // Convert the step's node test to runtime NodeTest
-    let node_test = match arena
-        .kept_step(step_id)
-        .and_then(|kept| kept.node_test.as_ref())
-    {
+    let kept = arena.kept_step(step_id);
+    let node_test = match kept.and_then(|kept| kept.node_test.as_ref()) {
         Some(test) => Some(test.clone()),
         None => step_to_node_test(step, static_context)?,
     };
+    // `attribute::QName` from one node: its one attribute of the name, found
+    // by walking its attributes, without the axis machinery.
+    if let (Some(kept), [XmlItem::Node(node)], Some(name)) = (
+        kept,
+        nodes,
+        node_test.as_ref().and_then(exact_attribute_name),
+    ) {
+        if kept.exact_attribute && axis == Axis::Attribute {
+            if let Some(test) = ResolvedNameTest::resolve(name, static_context.names) {
+                return sink(1)
+                    .drain(&mut ExactAttributeIterator {
+                        nav: Some(node.clone()),
+                        test,
+                        found: false,
+                    })
+                    .map(Some);
+            }
+        }
+    }
 
     // Apply axis iterator. It reads the static context only to test a node:
     // a test that reads nothing of it but the name table gets a context of the
@@ -2757,6 +2841,10 @@ pub(crate) struct KeptStep {
     shapes: PredicateShapes,
     /// A path step's runtime node test, when binding resolved its name test.
     node_test: Option<NodeTest>,
+    /// The step is `attribute::QName` with an exact expanded name and no
+    /// predicate: from one node it selects that node's one attribute of the
+    /// name, or nothing ([`ExactAttributeIterator`]).
+    exact_attribute: bool,
 }
 
 /// Keep, for every path step and filter expression of `arena`, what an
@@ -2780,8 +2868,18 @@ pub(crate) fn keep_steps(arena: &mut AstArena) {
         if predicates.is_empty() && node_test.is_none() {
             continue;
         }
+        let exact_attribute = predicates.is_empty()
+            && matches!(arena.get(id), AstNode::PathStep(step) if step.axis == Axis::Attribute)
+            && node_test.as_ref().and_then(exact_attribute_name).is_some();
         let shapes = PredicateShapes::of(arena, predicates);
-        kept.push((id, KeptStep { shapes, node_test }));
+        kept.push((
+            id,
+            KeptStep {
+                shapes,
+                node_test,
+                exact_attribute,
+            },
+        ));
     }
     arena.set_kept_steps(kept);
 }
