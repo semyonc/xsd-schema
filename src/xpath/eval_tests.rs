@@ -9947,13 +9947,20 @@ mod a_path_from_its_one_starting_node {
 /// any argument. The expression is compiled on another thread, so only
 /// evaluation counts.
 ///
-/// In a release build the thread gets 32 KiB and, per level, the bytes below.
-/// Measured on aarch64-apple-darwin, evaluation needs 71 % to 82 % of that
-/// stack; with the state of the axis step in the frames that recurse, as it
-/// once was, it needed 106 % to 142 % and overflowed. An overflow aborts the
-/// test process. A debug build's frames are twenty to thirty times larger and
-/// do not follow the release layout: it gets 24 MiB, and the test shows only
-/// that the depths evaluate.
+/// The budgets hold where they were measured, an optimized build for
+/// aarch64-apple-darwin: the thread gets 32 KiB and, per level, the bytes
+/// below, of which evaluation needs 71 % to 82 %; with the state of the axis
+/// step in the frames that recurse, as it once was, it needed 106 % to 142 %
+/// and overflowed.
+///
+/// Frames differ on other targets and with other compilers, and a stack that
+/// is too small does not fail an assertion: the overflow aborts the whole test
+/// process. Everywhere else the stack is generous, so that only a gross
+/// regression fails: in an optimized build four times the budget, about five
+/// times what the measured build needs; in a debug build, whose frames are
+/// twenty to thirty times larger and do not follow the optimized layout,
+/// 64 MiB, about six times the 11.2 MiB the deepest of these needs in a debug
+/// build on aarch64-apple-darwin.
 #[test]
 fn nested_expressions_evaluate_on_a_small_thread_stack() {
     use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
@@ -10008,7 +10015,7 @@ fn nested_expressions_evaluate_on_a_small_thread_stack() {
 
     // The innermost expression; one level around `s`; the most levels the
     // parser accepts; the bytes a level may take on a buffer document and on
-    // roxmltree, in a release build.
+    // roxmltree, in an optimized build for aarch64-apple-darwin.
     type Wrap = fn(&str) -> String;
     let nestings: [(&str, Wrap, usize, usize, usize); 6] = [
         ("x", |s| format!("self::node()[{s}]"), 84, 3_200, 4_000),
@@ -10048,10 +10055,13 @@ fn nested_expressions_evaluate_on_a_small_thread_stack() {
             "{deeper:?}"
         );
         for (roxml, per_level) in [(false, on_buffer), (true, on_roxml)] {
+            let budget = (32 << 10) + depth * per_level;
             let stack = if cfg!(debug_assertions) {
-                24 << 20
+                64 << 20
+            } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+                budget
             } else {
-                (32 << 10) + depth * per_level
+                4 * budget
             };
             match evaluate(source.clone(), roxml, stack) {
                 Ok(1) => {}
