@@ -46,6 +46,15 @@ pub(crate) enum Form {
     /// the built-in function evaluator and in plain XPath 2.0, which the
     /// evaluation checks again; otherwise the call is evaluated as any other.
     Call(PathArg),
+    /// A general comparison of an attribute named exactly with a literal that
+    /// cannot raise, as `@sku = 'P0001'` or `@qty > 0`
+    /// (`eval::attr_literal_form`): `step` is the attribute's step, and
+    /// `number` says whether the literal is exactly the `xs:double` the
+    /// comparison promotes it to (the evaluation reads that double from the
+    /// literal the binding kept). It applies from a context node outside
+    /// XPath 1.0 compatibility mode, which the evaluation checks; otherwise
+    /// the comparison is evaluated as any other.
+    AttrLiteral { step: AstNodeId, number: bool },
 }
 
 /// The built-in function a path argument feeds directly.
@@ -303,6 +312,9 @@ fn decide(arena: &AstArena, id: AstNodeId, forms: &[Form]) -> Form {
                 AstNode::ContextItem(_) | AstNode::Value(_) => Form::Forward(target),
                 _ => Form::Plain,
             }
+        }
+        AstNode::BinaryOp(op) => {
+            crate::xpath::eval::attr_literal_form(arena, op).unwrap_or_default()
         }
         _ => Form::Plain,
     }

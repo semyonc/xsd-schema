@@ -455,8 +455,10 @@ pub fn eval_node<N: DomNavigator>(
                 | BinaryOpKind::GeneralLe
                 | BinaryOpKind::GeneralGt
                 | BinaryOpKind::GeneralGe => {
-                    if let Some(result) = attr_literal(arena, id, bin_op, ctx)? {
-                        return Ok(XPathValue::boolean(result));
+                    if let Form::AttrLiteral { step, number } = arena.form(id) {
+                        if let Some(result) = attr_literal(arena, bin_op, step, number, ctx)? {
+                            return Ok(XPathValue::boolean(result));
+                        }
                     }
                     // `=` and `!=` outside XPath 1.0 compatibility mode go
                     // through `compare_cache`, which may reuse the index of an
@@ -1615,12 +1617,18 @@ fn general_compare<N: DomNavigator>(
     })
 }
 
-/// The step of `@QName op literal`: a general comparison whose left operand
+/// The form of `@QName op literal` ([`Form::AttrLiteral`]): a general
+/// comparison whose left operand
 /// is a relative path of one exact attribute step (as [`exact_attribute_name`]
 /// takes it, with no predicate) and whose right operand is a string or numeric
 /// literal that cannot raise when it is evaluated ([`literal_cannot_raise`]),
-/// as in `@sku = 'P0001'` or `@qty > 0`.
-fn attr_literal_step(arena: &AstArena, op: &crate::xpath::ast::BinaryOpNode) -> Option<AstNodeId> {
+/// as in `@sku = 'P0001'` or `@qty > 0`. The form says whether the literal is
+/// exactly the `xs:double` the comparison promotes it to: a double literal, or
+/// an integer literal of at most 2^53 in magnitude.
+pub(crate) fn attr_literal_form(
+    arena: &AstArena,
+    op: &crate::xpath::ast::BinaryOpNode,
+) -> Option<Form> {
     if !matches!(
         op.kind,
         BinaryOpKind::GeneralEq
@@ -1651,9 +1659,22 @@ fn attr_literal_step(arena: &AstArena, op: &crate::xpath::ast::BinaryOpNode) -> 
             ))
             .is_some()
         });
-    let literal =
-        literal_operand(arena, op.right).is_some_and(|(_, value)| literal_cannot_raise(value));
-    (exact && literal).then_some(*step_id)
+    if !exact {
+        return None;
+    }
+    let (_, literal) =
+        literal_operand(arena, op.right).filter(|(_, value)| literal_cannot_raise(value))?;
+    let number = match literal {
+        ValueNode::Double(_) => true,
+        ValueNode::Integer(text) => text
+            .parse::<i64>()
+            .is_ok_and(|n| n.unsigned_abs() <= 1 << 53),
+        _ => false,
+    };
+    Some(Form::AttrLiteral {
+        step: *step_id,
+        number,
+    })
 }
 
 /// Whether evaluating the literal `value` in the XPath 2.0 modes cannot
@@ -1696,7 +1717,7 @@ fn literal_operand(arena: &AstArena, mut id: AstNodeId) -> Option<(AstNodeId, &V
     None
 }
 
-/// `@QName op literal` from the context node ([`attr_literal_step`]): the
+/// `@QName op literal` from the context node ([`Form::AttrLiteral`]): the
 /// attribute is found by the exact walk, and the comparison is made by the
 /// helpers the general comparison uses, without asking the comparison cache
 /// for a plan (an index of one literal costs more than it saves). `None`,
@@ -1706,16 +1727,11 @@ fn literal_operand(arena: &AstArena, mut id: AstNodeId) -> Option<(AstNodeId, &V
 #[inline(never)]
 fn attr_literal<N: DomNavigator>(
     arena: &AstArena,
-    id: AstNodeId,
     bin_op: &crate::xpath::ast::BinaryOpNode,
+    step: AstNodeId,
+    number: bool,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<Option<bool>, XPathError> {
-    let Some((step, number)) = arena
-        .kept_step(id)
-        .and_then(|kept| Some((kept.attr_literal?, kept.attr_number)))
-    else {
-        return Ok(None);
-    };
     if ctx.static_context.xpath10_compatibility() {
         return Ok(None);
     }
@@ -1772,7 +1788,12 @@ fn attr_literal<N: DomNavigator>(
         let text = attribute.value_ref();
         // The literal as the double it is promoted to (NaN: `!=` holds,
         // nothing else does).
-        if let Some(number) = number {
+        let kept = match arena.literal(literal) {
+            Some(NumericLiteral::Double(d)) if number => Some(*d),
+            Some(NumericLiteral::Integer(i)) if number => i64::try_from(i).ok().map(|n| n as f64),
+            _ => None,
+        };
+        if let Some(number) = kept {
             let Some(d) = crate::xpath::cast::parse_xsd_double(&text) else {
                 return Err(XPathError::invalid_cast_value(text.as_ref(), "xs:double"));
             };
@@ -3051,13 +3072,6 @@ pub(crate) struct KeptStep {
     /// predicate: from one node it selects that node's one attribute of the
     /// name, or nothing ([`ExactAttributeIterator`]).
     exact_attribute: bool,
-    /// For a general comparison of an exact attribute with a literal
-    /// ([`attr_literal_step`]): the attribute's step.
-    attr_literal: Option<AstNodeId>,
-    /// The literal of that comparison as the `xs:double` the comparison
-    /// promotes it to, when that is exact: a double literal, or an integer
-    /// literal of at most 2^53 in magnitude.
-    attr_number: Option<f64>,
 }
 
 /// Keep, for every path step and filter expression of `arena`, what an
@@ -3069,31 +3083,6 @@ pub(crate) struct KeptStep {
 pub(crate) fn keep_steps(arena: &mut AstArena, optimized: bool) {
     let mut kept = Vec::new();
     for id in 0..arena.len() as AstNodeId {
-        if let AstNode::BinaryOp(op) = arena.get(id) {
-            if let Some(step) = attr_literal_step(arena, op).filter(|_| optimized) {
-                kept.push((
-                    id,
-                    KeptStep {
-                        shapes: PredicateShapes::of(arena, &[]),
-                        node_test: None,
-                        exact_attribute: false,
-                        attr_literal: Some(step),
-                        attr_number: match literal_operand(arena, op.right) {
-                            Some((_, ValueNode::Double(text))) => {
-                                crate::xpath::cast::parse_xsd_double(text)
-                            }
-                            Some((_, ValueNode::Integer(text))) => text
-                                .parse::<i64>()
-                                .ok()
-                                .filter(|n| n.unsigned_abs() <= 1 << 53)
-                                .map(|n| n as f64),
-                            _ => None,
-                        },
-                    },
-                ));
-            }
-            continue;
-        }
         let (predicates, node_test) = match arena.get(id) {
             AstNode::PathStep(step) => (
                 &step.predicates,
@@ -3120,8 +3109,6 @@ pub(crate) fn keep_steps(arena: &mut AstArena, optimized: bool) {
                 shapes,
                 node_test,
                 exact_attribute,
-                attr_literal: None,
-                attr_number: None,
             },
         ));
     }
