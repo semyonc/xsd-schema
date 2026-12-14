@@ -51,6 +51,7 @@ use crate::xpath::operators::{
     general_ge_iter_collated, general_gt_iter_collated, general_le_iter_collated,
     general_lt_iter_collated, general_ne_iter_collated,
 };
+use crate::xpath::optimize::Form;
 use crate::xpath::schema_cast::{cast_value, resolve_cast_target, CastTarget};
 use crate::xpath::sequence_ops::{
     except_with_tree_order, intersect_with_tree_order, union_with_tree_order,
@@ -92,8 +93,13 @@ pub fn eval_node<N: DomNavigator>(
             }
 
             if expr.items.len() == 1 {
-                // Single item - no concatenation needed
-                return eval_node(arena, expr.items[0], ctx);
+                // Single item - no concatenation needed. Compiling may have
+                // found the node it evaluates to below more wrappers.
+                let target = match arena.form(id) {
+                    Form::Forward(target) => target,
+                    Form::Plain => expr.items[0],
+                };
+                return eval_node(arena, target, ctx);
             }
 
             // XPath 1.0: comma-separated sequences are not allowed

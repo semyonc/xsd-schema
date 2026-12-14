@@ -236,6 +236,7 @@ impl XPathExpr {
         // function-call inventory in a single post-bind walk.
         let deps = analyze(&arena, root, ctx, external_slot_count);
         crate::xpath::eval::keep_steps(&mut arena);
+        crate::xpath::optimize::optimize(&mut arena, root);
 
         Ok(Self {
             source: expr.to_string(),
@@ -246,6 +247,12 @@ impl XPathExpr {
             external_vars,
             deps,
         })
+    }
+
+    /// The id of the node the expression was parsed to.
+    #[cfg(test)]
+    pub(crate) fn root(&self) -> AstNodeId {
+        self.root
     }
 
     /// Get the original source expression.

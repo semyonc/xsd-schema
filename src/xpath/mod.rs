@@ -94,6 +94,9 @@ pub mod eval;
 // `XPathExpr` (re-exported below).
 pub(crate) mod deps;
 
+// What compiling decides about a bound expression: work its handlers can skip.
+pub(crate) mod optimize;
+
 // High-level public API
 pub mod api;
 
