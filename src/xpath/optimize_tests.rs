@@ -2495,6 +2495,89 @@ fn a_host_function_in_a_predicate_sees_the_whole_focus() {
     assert!(compared > 0);
 }
 
+/// Numbers that equal the position of some candidates and not of others, on
+/// elements of every depth, with two namespaces in scope and attributes whose
+/// names are one and two characters long.
+const POSITION_DOC: &str = r#"<r xmlns:a="urn:a" xmlns:bb="urn:b" n="1"><o n="2"><i n="1"/><i n="3"/><i n="3"/><i n="2" m="4"/></o><o n="1" m="2"><i n="2"/><i n="2" m="1"><i n="1"/><i n="2"/></i><a:i n="3"/><i/></o><o/><o n="3"><i n="4"/><i n="1"/><i n="2" xmlns:c="urn:c"/><i n="1"/></o></r>"#;
+
+/// A predicate whose value is a number and that is not a positional shape:
+/// in place, it is compared with the position the axis gives the candidate
+/// (its count in the run, reversed on a reverse axis), where a collected run
+/// gave its index. On every axis a step can have, from one input node and
+/// from several, and through the descendant pair.
+const POSITION_SOURCES: &[&str] = &[
+    // From one input node.
+    "*[count(preceding-sibling::*) + 1]",
+    "*[xs:integer(@n)]",
+    "*[number(@n)]",
+    "child::*[string-length(name())]",
+    "descendant::*[xs:integer(@n)]",
+    "descendant::*[number(@m)]",
+    "descendant-or-self::*[xs:integer(@n)]",
+    "descendant-or-self::node()[count(preceding-sibling::node()) + 1]",
+    "self::*[xs:integer(@n)]",
+    "self::node()[number(@n)]",
+    "@*[xs:integer(.)]",
+    "@*[number(.)]",
+    "@*[string-length(name())]",
+    "namespace::*[string-length(name())]",
+    "namespace::*[count(../namespace::*) - 1]",
+    "parent::*[xs:integer(@n)]",
+    "ancestor::*[xs:integer(@n)]",
+    "ancestor::*[number(@m)]",
+    "ancestor-or-self::*[xs:integer(@n)]",
+    "ancestor-or-self::*[count(ancestor::*) + 1]",
+    "following::*[xs:integer(@n)]",
+    "following-sibling::*[xs:integer(@n)]",
+    "following-sibling::*[count(preceding-sibling::*)]",
+    "preceding::*[xs:integer(@n)]",
+    "preceding::*[number(@m)]",
+    "preceding-sibling::*[xs:integer(@n)]",
+    "preceding-sibling::*[count(following-sibling::*)]",
+    // From several input nodes: the position starts again for each.
+    "o/*[xs:integer(@n)]",
+    "o/*[count(preceding-sibling::*) + 1]",
+    "*/descendant::*[number(@n)]",
+    "*/@*[xs:integer(.)]",
+    "*/namespace::*[string-length(name())]",
+    "*/ancestor::*[xs:integer(@n)]",
+    "*/following-sibling::*[xs:integer(@n)]",
+    "*/preceding-sibling::*[xs:integer(@n)]",
+    "*/following::*[number(@n)]",
+    "*/preceding::*[xs:integer(@n)]",
+    "*/*/parent::*[xs:integer(@n)]",
+    // Through the descendant pair.
+    "//*[xs:integer(@n)]",
+    "//i[number(@n)]",
+    ".//i[xs:integer(@n)]",
+    "//i[count(preceding-sibling::*) + 1]",
+    "//@n[xs:integer(.)]",
+    // A position after it, and the consumers.
+    "*[xs:integer(@n)][1]",
+    "o/*[number(@n)][last()]",
+    "count(//i[xs:integer(@n)])",
+    "exists(preceding::*[xs:integer(@n)])",
+];
+
+#[test]
+fn a_number_in_place_is_compared_with_the_position_the_axis_gives() {
+    // Every source has a step that filters in place: the comparison below is
+    // of that path against the tree evaluated as written.
+    let names = NameTable::new();
+    let ctx = static_context(&names, Mode::XPath20);
+    for source in POSITION_SOURCES {
+        let expr = XPathExpr::compile_with_vars(source, &ctx, &["x"]).unwrap();
+        let arena = expr.arena();
+        assert!(
+            arena
+                .iter()
+                .any(|(id, _)| crate::xpath::eval::filters_in_place(arena, id)),
+            "`{source}`: no step filters in place"
+        );
+    }
+    on_both_navigators(POSITION_DOC, POSITION_SOURCES);
+}
+
 /// Runs that the positions of their survivors do not tell apart: the first
 /// survivor of the second order is at a later position than the last one of
 /// the first. An order without items, and one whose only item survives.
