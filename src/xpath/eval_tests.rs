@@ -4707,6 +4707,42 @@ fn one_node_and_many_nodes_go_through_a_path_alike() {
     ));
 }
 
+/// A relative path with no steps, which no parsed expression gives and only
+/// a tree built by hand holds, is the empty sequence from a node. Without a
+/// node it raises what a path raises: it needs a context node though it
+/// never uses one.
+#[test]
+fn a_relative_path_with_no_steps_is_the_empty_sequence() {
+    use crate::types::XmlValue;
+    use crate::xpath::ast::PathExprNode;
+
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    let mut arena = AstArena::new();
+    let path = arena.add(AstNode::PathExpr(PathExprNode::relative(
+        Vec::new(),
+        SourceSpan::new(0, 0),
+    )));
+    let doc = roxmltree::Document::parse("<r><a/></r>").unwrap();
+    let run = |focus: Option<XmlItem<RoXmlNavigator<'_>>>| {
+        let mut dyn_ctx = DynamicContext::new(&ctx, 0);
+        dyn_ctx.context_item = focus;
+        eval_node(&arena, path, &mut dyn_ctx).map(|value| matches!(value, XPathValue::Empty))
+    };
+    let document = RoXmlNavigator::new(&doc);
+    let mut element = document.clone();
+    assert!(element.move_to_first_child() && element.move_to_first_child());
+    for node in [document, element] {
+        assert_eq!(run(Some(XmlItem::Node(node))).ok(), Some(true));
+    }
+    let code = |focus| run(focus).err().and_then(|e| e.error_code());
+    assert_eq!(code(None), Some("XPDY0002"));
+    assert_eq!(
+        code(Some(XmlItem::Atomic(XmlValue::integer(3.into())))),
+        Some("XPTY0020")
+    );
+}
+
 /// `fn:min` and `fn:max` accept every type that has an ordering, which
 /// includes the date and time types, not only the numeric ones.
 #[test]

@@ -1564,9 +1564,12 @@ fn eval_path<N: DomNavigator, E: PathEnd<N>>(
         step_idx += 1;
     }
 
+    // The node held is the path's value when a step gave it. A relative path
+    // with no steps (only a tree built by hand has one) holds its start and
+    // is the empty sequence, as it always was.
     Ok(E::of_value(match start {
-        Some(node) => XPathValue::from_node(node),
-        None => XPathValue::from_sequence(current_nodes),
+        Some(node) if step_count > 0 => XPathValue::from_node(node),
+        _ => XPathValue::from_sequence(current_nodes),
     }))
 }
 
