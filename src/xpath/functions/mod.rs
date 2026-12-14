@@ -970,7 +970,13 @@ fn eval_empty<N: DomNavigator>(mut args: Vec<XPathValue<N>>) -> Result<XPathValu
         ));
     }
     let arg = args.remove(0);
-    Ok(XPathValue::boolean(arg.is_empty()))
+    Ok(empty_value(!arg.is_empty()))
+}
+
+/// The value of `fn:empty` for a sequence that has an item or none: the one
+/// place it is built, as [`count_value`] is.
+pub(crate) fn empty_value<N: DomNavigator>(has_item: bool) -> XPathValue<N> {
+    XPathValue::boolean(!has_item)
 }
 
 fn eval_exists<N: DomNavigator>(mut args: Vec<XPathValue<N>>) -> Result<XPathValue<N>, XPathError> {
@@ -982,7 +988,13 @@ fn eval_exists<N: DomNavigator>(mut args: Vec<XPathValue<N>>) -> Result<XPathVal
         ));
     }
     let arg = args.remove(0);
-    Ok(XPathValue::boolean(!arg.is_empty()))
+    Ok(exists_value(!arg.is_empty()))
+}
+
+/// The value of `fn:exists` for a sequence that has an item or none: the one
+/// place it is built, as [`count_value`] is.
+pub(crate) fn exists_value<N: DomNavigator>(has_item: bool) -> XPathValue<N> {
+    XPathValue::boolean(has_item)
 }
 
 fn eval_count<N: DomNavigator>(mut args: Vec<XPathValue<N>>) -> Result<XPathValue<N>, XPathError> {

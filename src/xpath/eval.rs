@@ -38,8 +38,8 @@ use crate::xpath::document_order::TreeOrder;
 use crate::xpath::error::XPathError;
 use crate::xpath::functions::{
     atomize_sequence, atomize_to_double, atomize_to_single_opt, count_value,
-    effective_boolean_value, effective_boolean_value_10, string_of_single, FunctionHandle,
-    FunctionId, XPathValue,
+    effective_boolean_value, effective_boolean_value_10, empty_value, exists_value,
+    string_of_single, FunctionHandle, FunctionId, XPathValue,
 };
 use crate::xpath::iterator::{
     DocumentOrderNodeIterator, VecNodeIterator, XmlItem, XmlItemRef, XmlNodeIterator,
@@ -1374,6 +1374,8 @@ fn eval_path_arg<N: DomNavigator>(
     };
     Ok(Some(match consumer {
         PathArg::Count => count_value(eval_path(arena, path, ctx, CountSink)?),
+        PathArg::Exists => exists_value(eval_path(arena, path, ctx, FirstSink)?),
+        PathArg::Empty => empty_value(eval_path(arena, path, ctx, FirstSink)?),
     }))
 }
 
@@ -2313,6 +2315,32 @@ impl<N: DomNavigator> AxisSink<N> for CountSink {
 impl<N: DomNavigator> PathEnd<N> for CountSink {
     fn of_value(value: XPathValue<N>) -> usize {
         value.len()
+    }
+}
+
+/// Whether there is an item: `fn:exists` or `fn:empty` of a path. The axis
+/// stops at its first item.
+///
+/// Every step before the last has run in full, so whatever it could raise
+/// has been raised. What is left is the last step's own axis with no
+/// predicate, whose later moves cannot raise and call no host: its input is
+/// nodes only (an atomic item was refused before the axis started), the
+/// iterator over that input cannot fail, and a [`DomNavigator`] moves and
+/// answers a node test without a `Result`. A later item can only be another
+/// node, which neither function looks at.
+struct FirstSink;
+
+impl<N: DomNavigator> AxisSink<N> for FirstSink {
+    type Output = bool;
+
+    fn drain<I: XmlNodeIterator<Navigator = N>>(self, iter: &mut I) -> Result<bool, XPathError> {
+        Ok(drain_axis(iter, |_, _| Ok(ControlFlow::Break(())))?.is_break())
+    }
+}
+
+impl<N: DomNavigator> PathEnd<N> for FirstSink {
+    fn of_value(value: XPathValue<N>) -> bool {
+        !value.is_empty()
     }
 }
 

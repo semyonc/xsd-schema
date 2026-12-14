@@ -1406,7 +1406,6 @@ fn count_of_anything_else_gets_its_finished_argument() {
             "Path(focus, Call(count, Path(root, DescendantOrSelf(node()), Child(item)[Path(focus, Attribute(sku))])))",
         ),
         // Another function, or the argument of a wider call.
-        ("exists(item)", "Path(focus, Call(exists, Path(focus, Child(item))))"),
         ("sum(item)", "Path(focus, Call(sum, Path(focus, Child(item))))"),
         (
             "count(count(item))",
@@ -1493,7 +1492,8 @@ fn a_count_of_another_namespace_is_its_own_function() {
     );
 }
 
-/// A host evaluator that answers `fn:count` itself, with a value of its own.
+/// A host evaluator that answers `fn:count`, `fn:exists` and `fn:empty`
+/// itself, with values of its own, and records the length of each argument.
 struct CountIntercept<'l> {
     seen: &'l RefCell<Vec<usize>>,
 }
@@ -1505,9 +1505,16 @@ impl<N: DomNavigator> FunctionEvaluator<N> for CountIntercept<'_> {
         ctx: &mut DynamicContext<'_, N>,
         args: Vec<XPathValue<N>>,
     ) -> Result<XPathValue<N>, XPathError> {
-        if handle == FunctionHandle::from(crate::xpath::functions::FunctionId::Count) {
+        use crate::xpath::functions::FunctionId;
+        if handle == FunctionHandle::from(FunctionId::Count) {
             self.seen.borrow_mut().push(args[0].len());
             return Ok(XPathValue::integer(1000 + args[0].len() as i64));
+        }
+        if handle == FunctionHandle::from(FunctionId::Exists)
+            || handle == FunctionHandle::from(FunctionId::Empty)
+        {
+            self.seen.borrow_mut().push(args[0].len());
+            return Ok(XPathValue::string("host"));
         }
         BuiltinEvaluator.eval(handle, ctx, args)
     }
@@ -1700,4 +1707,257 @@ fn a_count_raises_what_its_argument_raises() {
         assert_eq!(a, Some("XPST0017"), "{source}");
         assert_eq!(a, b, "{source}");
     }
+}
+
+// ============================================================================
+// `exists` and `empty` of a path
+// ============================================================================
+
+#[test]
+fn exists_and_empty_of_a_path_whose_last_step_needs_no_sort_stop_at_its_first_item() {
+    for (source, run) in [
+        ("exists(item)", "Path(focus, Call(exists into Exists, Path(focus, Child(item))))"),
+        ("empty(item)", "Path(focus, Call(empty into Empty, Path(focus, Child(item))))"),
+        (
+            "exists(//item)",
+            "Path(focus, Call(exists into Exists, Path(root, Descendant(item))))",
+        ),
+        (
+            "empty(//nothing)",
+            "Path(focus, Call(empty into Empty, Path(root, Descendant(nothing))))",
+        ),
+        ("fn:exists(@sku)", "Path(focus, Call(fn:exists into Exists, Path(focus, Attribute(sku))))"),
+        (
+            "exists(/orders/order/item[2]/@sku)",
+            "Path(focus, Call(exists into Exists, Path(root, Child(orders), Child(order), Child(item)[Integer(2)], Attribute(sku))))",
+        ),
+        (
+            "not(exists(following-sibling::*))",
+            "Path(focus, Call(not, Path(focus, Call(exists into Exists, Path(focus, FollowingSibling(*))))))",
+        ),
+    ] {
+        assert_eq!(effective(source), run, "{source}");
+    }
+}
+
+#[test]
+fn exists_and_empty_of_anything_else_get_their_finished_argument() {
+    for (source, run) in [
+        ("exists($x)", "Path(focus, Call(exists, Path(focus, Var($x))))"),
+        ("empty(1)", "Path(focus, Call(empty, Integer(1)))"),
+        (
+            "exists(//item/..)",
+            "Path(focus, Call(exists, Path(root, Descendant(item), Parent(node()))))",
+        ),
+        (
+            "empty(ancestor::*)",
+            "Path(focus, Call(empty, Path(focus, Ancestor(*))))",
+        ),
+        (
+            "exists(item[1])",
+            "Path(focus, Call(exists, Path(focus, Child(item)[Integer(1)])))",
+        ),
+        (
+            "empty(item | note)",
+            "Path(focus, Call(empty, Union(Path(focus, Child(item)), Path(focus, Child(note)))))",
+        ),
+        (
+            "exists(item/(@sku, 1))",
+            "Path(focus, Call(exists, Path(focus, Child(item), Seq(Path(focus, Attribute(sku)), Integer(1)))))",
+        ),
+    ] {
+        assert_eq!(effective(source), run, "{source}");
+    }
+}
+
+/// `exists` and `empty` over paths that stop at their first item, and over
+/// everything that does not; a step before the last that raises; the first
+/// match as the last node of the document.
+const EXISTS_SOURCES: &[&str] = &[
+    "exists(//item)",
+    "empty(//item)",
+    "exists(//nothing)",
+    "empty(//nothing)",
+    "exists(//a:item)",
+    "exists(//*:item)",
+    "exists(item)",
+    "empty(item)",
+    "exists(*)",
+    "exists(node())",
+    "exists(@*)",
+    "exists(@sku)",
+    "empty(@nothing)",
+    "exists(text())",
+    "exists(comment())",
+    "empty(processing-instruction())",
+    "exists(..)",
+    "exists(self::item)",
+    "exists(/orders/order/item)",
+    "empty(/orders/order/item[2])",
+    "fn:exists(item)",
+    "fn:empty(item)",
+    "exists(item[1]/@sku)",
+    "exists(/orders/order/item[@qty > 1]/@sku)",
+    "empty(/orders/order[@id = 'o2']/item[@qty > 1]/@sku)",
+    "exists(following-sibling::*)",
+    "exists(following::*)",
+    "empty(following::node())",
+    "exists(//last)",
+    "empty(//last)",
+    "exists(/orders/a:order/item)",
+    "exists($x)",
+    "empty($x)",
+    "exists(1)",
+    "empty(())",
+    "exists((1, 'a', item))",
+    "exists(item | note)",
+    "exists(//item/..)",
+    "empty(item/..)",
+    "exists(ancestor::*)",
+    "empty(preceding-sibling::*)",
+    "exists(preceding::*)",
+    "exists($x/item)",
+    "exists(.//item)",
+    "exists(item[1])",
+    "empty(item[@qty > 1])",
+    "exists((1, 2)/item)",
+    "exists(item/(@sku, 1))",
+    "exists(//item/(@sku, 1))",
+    "exists(item) and empty(note)",
+    "empty(item) or exists(@id)",
+    "exists(/)",
+    "exists(.)",
+    "exists(descendant-or-self::node()/item)",
+    "count(/orders/order/item[@qty > 1]/@sku)",
+];
+
+/// [`DOC`] with one more element, `last`, as the last node of the document:
+/// a search for it runs the whole axis before it finds it.
+const LAST_DOC: &str = r#"<orders xmlns:a="urn:a"><order id="o1" date="2026-01-01"><item sku="P1" qty="5" price="10"/><item sku="P2" qty="15" price="200"/><note>first</note></order><order id="o2"><item sku="P1" qty="x" price="300"/><!--c--><?pi data?>text<sub><item sku="P3" qty="1"/><a:item sku="A1"/></sub></order><a:order><a:item sku="A2"/><item sku="P4" qty="2"/><last/></a:order></orders>"#;
+
+#[test]
+fn exists_and_empty_agree_with_and_without_the_decisions() {
+    on_both_navigators(DOC, EXISTS_SOURCES);
+    on_both_navigators(LAST_DOC, EXISTS_SOURCES);
+}
+
+#[test]
+fn exists_and_empty_agree_in_an_assertion_scope_and_below_an_orphan() {
+    let names = NameTable::new();
+    let bump = bumpalo::Bump::new();
+    let doc = BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(LAST_DOC.as_bytes())
+        .unwrap();
+    let ctx = XPathContext::new(&names);
+    let last_order = XPathExpr::compile_unoptimized("/orders/*[3]", &ctx, &[])
+        .unwrap()
+        .evaluator(&ctx)
+        .run_with_node(BufferDocNavigator::new(&doc, doc.root()))
+        .unwrap()
+        .into_vec();
+    let [XmlItem::Node(order)] = &last_order[..] else {
+        panic!("one order");
+    };
+    let at = order.current_ref();
+    for root in [
+        BufferDocNavigator::new_assertion(&doc, at),
+        BufferDocNavigator::new_orphan(&doc, at),
+    ] {
+        assert!(differential(&names, &root, EXISTS_SOURCES) > 0);
+    }
+    let answer = |root: BufferDocNavigator<'_>, source: &str| {
+        let expr = XPathExpr::compile(source, &ctx).unwrap();
+        expr.evaluator(&ctx)
+            .run_with_node(root)
+            .map(|v| v.as_bool())
+            .map_err(|e| e.error_code())
+    };
+    let assertion = || BufferDocNavigator::new_assertion(&doc, at);
+    let orphan = || BufferDocNavigator::new_orphan(&doc, at);
+    assert_eq!(answer(assertion(), "exists(//last)"), Ok(Some(false)));
+    assert_eq!(
+        answer(assertion(), "exists(descendant-or-self::node()/last)"),
+        Ok(Some(true))
+    );
+    assert_eq!(answer(orphan(), "exists(//last)"), Err(Some("XPDY0050")));
+    assert_eq!(answer(orphan(), "empty(//last)"), Err(Some("XPDY0050")));
+    assert_eq!(answer(orphan(), "exists(descendant::last)"), Ok(Some(true)));
+}
+
+#[test]
+fn exists_and_empty_raise_what_their_argument_raises() {
+    let doc = roxmltree::Document::parse(DOC).unwrap();
+    let names = NameTable::new();
+    let ctx = static_context(&names, Mode::XPath20);
+    let root = RoXmlNavigator::new(&doc);
+    let code = |source: &str, focus: Focus<RoXmlNavigator<'_>>| {
+        let expr = XPathExpr::compile_with_vars(source, &ctx, &["x"]).unwrap();
+        observe(&expr, &ctx, &focus, &XPathValue::empty(), Host::Builtin)
+            .value
+            .err()
+            .and_then(|(code, _)| code)
+    };
+    let atomic = Focus::Item(XmlItem::Atomic(XmlValue::integer(3.into())));
+    let node = Focus::Item(XmlItem::Node(root));
+    for function in ["exists", "empty"] {
+        let call = |arg: &str| format!("{function}({arg})");
+        assert_eq!(
+            code(&call("//item/(@sku, 1)"), node.clone()),
+            Some("XPTY0018")
+        );
+        assert_eq!(code(&call("(1, 2)/item"), node.clone()), Some("XPTY0019"));
+        assert_eq!(code(&call("item"), atomic.clone()), Some("XPTY0020"));
+        assert_eq!(code(&call("//item"), atomic.clone()), Some("XPTY0020"));
+        assert_eq!(code(&call("item"), Focus::None), Some("XPDY0002"));
+        // A step before the last raises, though the first order already has
+        // an item that would answer.
+        assert_eq!(
+            code(&call("/orders/order/item[@qty > 1]/@sku"), node.clone()),
+            Some("FORG0001")
+        );
+        for source in [format!("{function}()"), format!("{function}(item, item)")] {
+            let a = XPathExpr::compile(&source, &ctx)
+                .err()
+                .and_then(|e| e.error_code());
+            let b = XPathExpr::compile_unoptimized(&source, &ctx, &[])
+                .err()
+                .and_then(|e| e.error_code());
+            assert_eq!(a, Some("XPST0017"), "{source}");
+            assert_eq!(a, b, "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_host_that_answers_exists_and_empty_gets_the_finished_argument() {
+    let doc = roxmltree::Document::parse(DOC).unwrap();
+    let names = NameTable::new();
+    let ctx = static_context(&names, Mode::XPath20);
+    let expr = XPathExpr::compile("(exists(//item), empty(item), count(//item))", &ctx).unwrap();
+    let shown = shown(expr.arena(), expr.entry());
+    assert!(
+        shown.contains("into Exists") && shown.contains("into Empty"),
+        "{shown}"
+    );
+    let seen = RefCell::new(Vec::new());
+    let host = CountIntercept { seen: &seen };
+    let got = expr
+        .evaluator(&ctx)
+        .run_with(|eval| {
+            eval.context().set_function_evaluator(Some(&host));
+            eval.context().context_item = Some(XmlItem::Node(RoXmlNavigator::new(&doc)));
+        })
+        .unwrap();
+    // Every call reached the host, in order, with its whole argument.
+    assert_eq!(*seen.borrow(), vec![5, 0, 5]);
+    let answers: Vec<String> = got
+        .as_slice()
+        .iter()
+        .map(|item| match item {
+            XmlItem::Atomic(v) => v.to_string_value(),
+            XmlItem::Node(_) => "a node".to_string(),
+        })
+        .collect();
+    assert_eq!(answers, ["host", "host", "1005"]);
 }

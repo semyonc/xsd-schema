@@ -53,6 +53,11 @@ pub(crate) enum Form {
 pub(crate) enum PathArg {
     /// `fn:count`: the number of items, none kept.
     Count,
+    /// `fn:exists`: whether there is an item; the last step stops at its
+    /// first.
+    Exists,
+    /// `fn:empty`: whether there is none; the last step stops at its first.
+    Empty,
 }
 
 /// How a path step runs.
@@ -160,16 +165,23 @@ fn path_arg(call: &FunctionCallNode) -> Option<PathArg> {
         return None;
     }
     let handle = call.function_handle?;
-    (handle == FunctionHandle::from(FunctionId::Count)).then_some(PathArg::Count)
+    [
+        (FunctionId::Count, PathArg::Count),
+        (FunctionId::Exists, PathArg::Exists),
+        (FunctionId::Empty, PathArg::Empty),
+    ]
+    .into_iter()
+    .find_map(|(id, consumer)| (handle == FunctionHandle::from(id)).then_some(consumer))
 }
 
-/// Whether the last step of `path` can drain into a consumer: an axis step
-/// with no predicate, whose result the evaluator's own order rules
+/// Whether the last step of `path` can drain into a consumer, or stop at its
+/// first item for one that needs no more: an axis step with no predicate,
+/// whose result the evaluator's own order rules
 /// (`axis_step_keeps_document_order` over the shape the steps before it
 /// give, a descendant pair as the one step it runs) find in document order
 /// without duplicates. Then the path's value is exactly that step's items, as
 /// the axis gives them: nothing to sort, no duplicate to remove, and nodes
-/// only. Any other path is collected and its value counted.
+/// only. Any other path is collected, and the function gets its value.
 fn last_step_drains(arena: &AstArena, path: &PathExprNode, forms: &[Form]) -> bool {
     let steps = &path.steps;
     let mut shape = SequenceShape::SINGLE_NODE;
