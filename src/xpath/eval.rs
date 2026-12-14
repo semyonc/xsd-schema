@@ -2258,6 +2258,7 @@ fn step_runs<N: DomNavigator>(
         let filter = FilterSink {
             arena,
             predicate,
+            pick: kept.shapes.get(1),
             ctx,
             survivors: KeepAll::default(),
         };
@@ -2413,10 +2414,12 @@ fn filter_into_end<N: DomNavigator, E: PathEnd<N>>(
     end: E,
 ) -> Result<E::Output, XPathError> {
     let predicate = step.predicates[0];
+    let pick = arena.kept_step(step_id).and_then(|kept| kept.shapes.get(1));
     let static_context = ctx.static_context;
     let sink = FilterSink {
         arena,
         predicate,
+        pick,
         ctx,
         survivors: end.survivors(),
     };
@@ -2460,9 +2463,10 @@ fn test_in_place<N: DomNavigator>(
 /// apart, its items moved out of the step's items, not copied; with a
 /// positional first predicate only its one item is.
 ///
-/// Items without run starts are the survivors of the one predicate of a step
-/// evaluated in place ([`step_runs`]), or no items at all: what the step
-/// keeps.
+/// Items without run starts are the survivors of a step whose first
+/// predicate is evaluated in place, and of the predicate that selects from
+/// them by position if there is one ([`step_runs`]), or no items at all: what
+/// the step keeps.
 #[inline(always)]
 fn filter_runs<N: DomNavigator>(
     arena: &AstArena,
@@ -2900,11 +2904,14 @@ impl<N: DomNavigator> AxisSink<N> for RunsSink {
 
 /// The candidates of an axis tested against a step's first predicate as the
 /// axis gives them ([`InPlace`], [`test_in_place`]), the survivors handed to
-/// `survivors`. The focus the step was evaluated with is saved, and put back
-/// before anything is returned: the survivors, an error, or a stop.
+/// `survivors`; with a second predicate that selects by position (`pick`),
+/// only the survivor it selects from each run. The focus the step was
+/// evaluated with is saved, and put back before anything is returned: the
+/// survivors, an error, or a stop.
 struct FilterSink<'s, 'c, N: DomNavigator, T> {
     arena: &'s AstArena,
     predicate: AstNodeId,
+    pick: Option<Positional>,
     ctx: &'s mut DynamicContext<'c, N>,
     survivors: T,
 }
@@ -2919,6 +2926,7 @@ impl<N: DomNavigator, T: Survivors<N>> AxisSink<N> for FilterSink<'_, '_, N, T> 
         let FilterSink {
             arena,
             predicate,
+            pick,
             ctx,
             mut survivors,
         } = self;
@@ -2930,26 +2938,72 @@ impl<N: DomNavigator, T: Survivors<N>> AxisSink<N> for FilterSink<'_, '_, N, T> 
         let static_context = ctx.static_context;
         let plan = AttrLiteralPlan::of_predicate(arena, predicate, static_context);
         let mut previous = 0usize;
-        let drained = drain_axis(iter, |item, position| {
-            debug_assert!(
-                position.is_some(),
-                "an axis iterator must report its per-input-node position"
-            );
-            let position = position.unwrap_or(previous + 1);
-            previous = position;
-            let XmlItemRef::Node(node) = item else {
-                unreachable!("an axis gives nodes")
-            };
-            Ok(
-                if test_in_place(arena, predicate, plan.as_ref(), node, position, ctx)? {
-                    survivors.take(node)
-                } else {
-                    ControlFlow::Continue(())
-                },
-            )
-        });
+        // The last survivor of the run being filtered, for `[last()]`.
+        let mut held: Option<N> = None;
+        let drained = match pick {
+            // Every survivor is kept.
+            None => drain_axis(iter, |item, position| {
+                debug_assert!(
+                    position.is_some(),
+                    "an axis iterator must report its per-input-node position"
+                );
+                let position = position.unwrap_or(previous + 1);
+                previous = position;
+                let XmlItemRef::Node(node) = item else {
+                    unreachable!("an axis gives nodes")
+                };
+                Ok(
+                    if test_in_place(arena, predicate, plan.as_ref(), node, position, ctx)? {
+                        survivors.take(node)
+                    } else {
+                        ControlFlow::Continue(())
+                    },
+                )
+            }),
+            // The survivor of each run that `pick` selects. A run starts where
+            // the position the axis reports does not go up (it counts the
+            // candidates of each input node from 1).
+            Some(pick) => {
+                let mut run_survivors = 0usize;
+                drain_axis(iter, |item, position| {
+                    debug_assert!(
+                        position.is_some(),
+                        "an axis iterator must report its per-input-node position"
+                    );
+                    let position = position.unwrap_or(previous + 1);
+                    if position <= previous {
+                        run_survivors = 0;
+                        if let Some(last) = held.take() {
+                            if survivors.take(&last).is_break() {
+                                return Ok(ControlFlow::Break(()));
+                            }
+                        }
+                    }
+                    previous = position;
+                    let XmlItemRef::Node(node) = item else {
+                        unreachable!("an axis gives nodes")
+                    };
+                    if !test_in_place(arena, predicate, plan.as_ref(), node, position, ctx)? {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    run_survivors += 1;
+                    Ok(match pick {
+                        Positional::At(n) if run_survivors == n => survivors.take(node),
+                        Positional::At(_) => ControlFlow::Continue(()),
+                        Positional::Last => {
+                            held = Some(node.clone());
+                            ControlFlow::Continue(())
+                        }
+                    })
+                })
+            }
+        };
         (ctx.context_item, ctx.context_position, ctx.context_size) = saved;
-        let _drained_or_stopped = drained?;
+        if drained?.is_continue() {
+            if let Some(last) = held {
+                let _taken_or_stopped = survivors.take(&last);
+            }
+        }
         Ok(survivors.finish())
     }
 }
@@ -3575,9 +3629,11 @@ pub(crate) struct KeptStep {
 ///   own: the predicate is evaluated from inside the frames of the axis, and
 ///   so those frames are on a path of nested evaluations at most once.
 ///
-/// Only a step with one predicate is evaluated in place: its survivors are
-/// what the step keeps, and the predicate is evaluated on the candidates in
-/// the order it was over the runs collected.
+/// Only a step with one predicate, or one followed by a predicate that selects
+/// by position (`[n]`, `[last()]`), is evaluated in place: its survivors, or
+/// the one of each run the second predicate selects, are what the step keeps,
+/// and the predicate is evaluated on every candidate in the order it was over
+/// the runs collected.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InPlace {
     /// The predicate holds a function call. A host's function evaluator can
@@ -3656,15 +3712,30 @@ fn in_place_facts(arena: &AstArena, predicates: &[AstNodeId]) -> Option<InPlace>
 /// can be evaluated in place ([`InPlace`]): a consumer can then take the
 /// step's survivors as the axis gives them.
 pub(crate) fn filters_in_place(arena: &AstArena, id: AstNodeId) -> bool {
-    matches!(arena.try_get(id), Some(AstNode::PathStep(step)) if step.predicates.len() == 1)
-        && arena
-            .kept_step(id)
-            .is_some_and(|kept| kept.in_place.is_some())
+    match (arena.try_get(id), arena.kept_step(id)) {
+        (Some(AstNode::PathStep(step)), Some(kept)) => {
+            kept.in_place.is_some() && filtered_in_place(kept, step)
+        }
+        _ => false,
+    }
 }
 
-/// Whether the path's last step `step_id` evaluates its one predicate in
-/// place in this evaluation ([`in_place_applies`]), its survivors then given
-/// to the path's end. Never inlined: a test, out of the frame of
+/// Whether the predicates of the step `step`, kept as `kept`, are what a
+/// predicate evaluated in place can be followed by: nothing, or one that
+/// selects by position (`[n]`, `[last()]`), which picks from the survivors
+/// of each run as the axis gives them.
+fn filtered_in_place(kept: &KeptStep, step: &PathStepNode) -> bool {
+    match step.predicates.len() {
+        1 => true,
+        2 => kept.shapes.get(1).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether the path's last step `step_id` evaluates its first predicate in
+/// place in this evaluation ([`in_place_applies`]), its survivors (or the
+/// ones a second predicate selects by position) then given to the path's
+/// end. Never inlined: a test, out of the frame of
 /// [`eval_path`], which nested evaluations pass through.
 #[inline(never)]
 fn last_step_in_place<N: DomNavigator>(
@@ -3678,15 +3749,16 @@ fn last_step_in_place<N: DomNavigator>(
         .is_some_and(|kept| in_place_applies(kept, step, ctx))
 }
 
-/// Whether the step `step`, kept as `kept`, evaluates its predicate in place
-/// in this evaluation: it has one, compiling proved it can, and a predicate
-/// with a call meets no host's function evaluator.
+/// Whether the step `step`, kept as `kept`, evaluates its first predicate in
+/// place in this evaluation: compiling proved it can, it is the only one or
+/// is followed by one that selects by position ([`filtered_in_place`]), and
+/// a predicate with a call meets no host's function evaluator.
 fn in_place_applies<N: DomNavigator>(
     kept: &KeptStep,
     step: &PathStepNode,
     ctx: &DynamicContext<'_, N>,
 ) -> bool {
-    step.predicates.len() == 1
+    filtered_in_place(kept, step)
         && kept
             .in_place
             .is_some_and(|facts| !facts.calls || !ctx.has_custom_evaluator())

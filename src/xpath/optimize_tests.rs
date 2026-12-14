@@ -2494,3 +2494,33 @@ fn a_host_function_in_a_predicate_sees_the_whole_focus() {
     assert!(items_shown(&count).contains("Integer(1)"));
     assert!(compared > 0);
 }
+
+/// Runs that the positions of their survivors do not tell apart: the first
+/// survivor of the second order is at a later position than the last one of
+/// the first. An order without items, and one whose only item survives.
+const RUNS_DOC: &str = r#"<r><o><i q="1"/><i q="20"/><i q="2"/></o><o><i q="1"/><i q="1"/><i q="1"/><i q="30"/><i q="40"/></o><o/><o><i q="50"/></o></r>"#;
+
+const RUNS_SOURCES: &[&str] = &[
+    "o/i[@q > 10][1]",
+    "o/i[@q > 10][2]",
+    "o/i[@q > 10][last()]",
+    "o/i[@q > 10][0]",
+    "o/i[@q < 10][last()]",
+    "//i[@q > 10][last()]",
+    "o/i[@q > 10][1]/@q",
+    "o/i[@q > 10][1][@q]",
+    "o/i[@q > 10][position() = 1]",
+    "count(o/i[@q > 10][1])",
+    "count(o/i[@q > 10][last()])",
+    "exists(o/i[@q > 10][2])",
+    "empty(o/i[@q > 10][3])",
+    "o[i[@q > 10][2]]",
+    "o/i[last()]/preceding-sibling::i[@q > 0][1]",
+    "o/i[1]/following-sibling::i[@q > 0][last()]",
+    "o/i[. is ../i[2]][1]",
+];
+
+#[test]
+fn positions_select_from_the_survivors_of_each_run() {
+    on_both_navigators(RUNS_DOC, RUNS_SOURCES);
+}
