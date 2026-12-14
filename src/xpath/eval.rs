@@ -22,9 +22,9 @@ use crate::types::{
 };
 use crate::xpath::arena::{AstArena, AstNodeId, NumericLiteral};
 use crate::xpath::ast::{
-    AstNode, Axis, BinaryOpKind, FilterExprNode, ForBinding, ForNode, ItemTypeNode,
-    NodeTest as AstNodeTest, OccurrenceIndicator, PathExprNode, PathStepNode, QuantifiedNode,
-    QuantifierKind, TypeExprKind, TypeExprNode, ValueNode, VarRefNode,
+    AstNode, Axis, BinaryOpKind, FilterExprNode, ForBinding, ForNode, FunctionCallNode,
+    ItemTypeNode, NodeTest as AstNodeTest, OccurrenceIndicator, PathExprNode, PathStepNode,
+    QuantifiedNode, QuantifierKind, TypeExprKind, TypeExprNode, ValueNode, VarRefNode,
 };
 use crate::xpath::axis_iterators::{
     AncestorAxis, AttributeAxis, ChildAxis, DescendantNodeIterator, FollowingNodeIterator,
@@ -36,8 +36,9 @@ use crate::xpath::context::{DynamicContext, XPathContext};
 use crate::xpath::document_order::TreeOrder;
 use crate::xpath::error::XPathError;
 use crate::xpath::functions::{
-    atomize_sequence, atomize_to_double, atomize_to_single_opt, effective_boolean_value,
-    effective_boolean_value_10, string_of_single, FunctionHandle, FunctionId, XPathValue,
+    atomize_sequence, atomize_to_double, atomize_to_single_opt, count_value,
+    effective_boolean_value, effective_boolean_value_10, string_of_single, FunctionHandle,
+    FunctionId, XPathValue,
 };
 use crate::xpath::iterator::{
     DocumentOrderNodeIterator, VecNodeIterator, XmlItem, XmlItemRef, XmlNodeIterator,
@@ -51,7 +52,7 @@ use crate::xpath::operators::{
     general_ge_iter_collated, general_gt_iter_collated, general_le_iter_collated,
     general_lt_iter_collated, general_ne_iter_collated,
 };
-use crate::xpath::optimize::{Finish, Form, StepForm};
+use crate::xpath::optimize::{Finish, Form, PathArg, StepForm};
 use crate::xpath::schema_cast::{cast_value, resolve_cast_target, CastTarget};
 use crate::xpath::sequence_ops::{
     except_with_tree_order, intersect_with_tree_order, union_with_tree_order,
@@ -178,6 +179,18 @@ pub fn eval_node<N: DomNavigator>(
         }
 
         AstNode::FunctionCall(func_call) => {
+            // Compiling found a built-in whose one argument is a path that can
+            // feed it directly. With the built-in evaluator and in plain XPath
+            // 2.0 that is the same call; a host's evaluator, or XPath 1.0
+            // compatibility and its conversions, get the call as any other.
+            if let Form::Call(consumer) = arena.form(id) {
+                if !ctx.has_custom_evaluator() && !ctx.static_context.xpath10_compatibility() {
+                    if let Some(value) = eval_path_arg(arena, func_call, consumer, ctx)? {
+                        return Ok(value);
+                    }
+                }
+            }
+
             // Get the resolved function handle
             let handle = func_call
                 .function_handle
@@ -1334,10 +1347,53 @@ fn eval_path_expr<N: DomNavigator>(
     path_expr: &PathExprNode,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<XPathValue<N>, XPathError> {
+    eval_path(arena, path_expr, ctx, ValueSink)
+}
+
+/// The call compiling marked [`Form::Call`]: its argument, a path, evaluated
+/// into the consumer the function needs, and the call's value built as the
+/// function's handler builds it. `None` when the argument is not such a path,
+/// which a mark that is valid rules out: the call is then evaluated as any
+/// other.
+fn eval_path_arg<N: DomNavigator>(
+    arena: &AstArena,
+    call: &FunctionCallNode,
+    consumer: PathArg,
+    ctx: &mut DynamicContext<'_, N>,
+) -> Result<Option<XPathValue<N>>, XPathError> {
+    let [arg] = call.args[..] else {
+        return Ok(None);
+    };
+    let arg = match arena.form(arg) {
+        Form::Forward(target) => target,
+        _ => arg,
+    };
+    let AstNode::PathExpr(path) = arena.get(arg) else {
+        return Ok(None);
+    };
+    Ok(Some(match consumer {
+        PathArg::Count => count_value(eval_path(arena, path, ctx, CountSink)?),
+    }))
+}
+
+/// Evaluate a path into `end`.
+///
+/// Every step runs as for a value, and so does the last one, unless it is an
+/// axis step without predicates whose result needs no sort: that step drains
+/// straight into `end`, which keeps of its items what it needs (all of them,
+/// for a value). A value the path reaches any other way is handed to `end`
+/// finished ([`PathEnd::of_value`]), so every end sees the same path: the
+/// same steps evaluated in the same order, the same errors.
+fn eval_path<N: DomNavigator, E: PathEnd<N>>(
+    arena: &AstArena,
+    path_expr: &PathExprNode,
+    ctx: &mut DynamicContext<'_, N>,
+    end: E,
+) -> Result<E::Output, XPathError> {
     // Handle root-only path: "/"
     if path_expr.is_absolute && path_expr.steps.is_empty() {
         let root = document_root(ctx.require_context_node()?)?;
-        return Ok(XPathValue::from_node(root));
+        return Ok(E::of_value(XPathValue::from_node(root)));
     }
 
     // Check if the first step is a "primary expression" that doesn't require context nodes.
@@ -1364,10 +1420,12 @@ fn eval_path_expr<N: DomNavigator>(
     // expression: its value as it is, with a sequence of no item or one item
     // given as `from_sequence` gives it, as the loop below would.
     if first_is_primary && !path_expr.is_absolute && path_expr.steps.len() == 1 {
-        return Ok(match eval_node(arena, path_expr.steps[0], ctx)? {
-            XPathValue::Sequence(items) => XPathValue::from_sequence(items),
-            value => value,
-        });
+        return Ok(E::of_value(
+            match eval_node(arena, path_expr.steps[0], ctx)? {
+                XPathValue::Sequence(items) => XPathValue::from_sequence(items),
+                value => value,
+            },
+        ));
     }
 
     // The node the path starts from, held as it is: a first axis step runs
@@ -1443,22 +1501,41 @@ fn eval_path_expr<N: DomNavigator>(
                     Some(node) => StepInput::One(node),
                     None => StepInput::Many(current_nodes),
                 };
-                let stepped = eval_axis_step(arena, step_id, path_step, axis, input, ctx)?;
+                // The last step, with no predicate and a result that needs no
+                // sort, gives its items straight to the path's end.
+                if step_idx + 1 == step_count && path_step.predicates.is_empty() && already_ordered
+                {
+                    return Ok(
+                        match eval_axis_step(arena, step_id, path_step, axis, input, ctx, end)? {
+                            StepOut::Nothing => E::of_value(XPathValue::empty()),
+                            StepOut::Drained(output) => output,
+                            StepOut::Filtered(items) => {
+                                E::of_value(XPathValue::from_sequence(items))
+                            }
+                        },
+                    );
+                }
+                let stepped =
+                    eval_axis_step(arena, step_id, path_step, axis, input, ctx, CollectSink)?;
                 shape = axis_step_result_shape(axis, shape, already_ordered || normalize);
                 match stepped {
-                    Collected::None => return Ok(XPathValue::empty()),
+                    StepOut::Nothing | StepOut::Drained(Collected::None) => {
+                        return Ok(E::of_value(XPathValue::empty()));
+                    }
                     // One node goes on as the node itself, as the start of the
                     // path did: to the next step, or to the caller as the
                     // path's value. One item needs no sort.
-                    Collected::One(XmlItem::Node(node)) => {
+                    StepOut::Drained(Collected::One(XmlItem::Node(node))) => {
                         start = Some(node);
                         Vec::new()
                     }
-                    Collected::One(item) => vec![item],
-                    Collected::Many(items) if normalize && !already_ordered => {
+                    StepOut::Drained(Collected::One(item)) => vec![item],
+                    StepOut::Drained(Collected::Many(items)) | StepOut::Filtered(items)
+                        if normalize && !already_ordered =>
+                    {
                         sort_document_order(items, &mut ctx.tree_order)?
                     }
-                    Collected::Many(items) => items,
+                    StepOut::Drained(Collected::Many(items)) | StepOut::Filtered(items) => items,
                 }
             }
             _ if step_idx == 0 && current_nodes.is_empty() => {
@@ -1479,15 +1556,15 @@ fn eval_path_expr<N: DomNavigator>(
 
         // Early exit if sequence becomes empty
         if start.is_none() && current_nodes.is_empty() {
-            return Ok(XPathValue::empty());
+            return Ok(E::of_value(XPathValue::empty()));
         }
         step_idx += 1;
     }
 
-    Ok(match start {
+    Ok(E::of_value(match start {
         Some(node) => XPathValue::from_node(node),
         None => XPathValue::from_sequence(current_nodes),
-    })
+    }))
 }
 
 /// What an axis step runs over: the one node a path starts from, held as it
@@ -1558,7 +1635,7 @@ impl SequenceShape {
     };
 
     /// Nothing is known (the result of an arbitrary expression).
-    const UNKNOWN: Self = Self {
+    pub(crate) const UNKNOWN: Self = Self {
         ordered: false,
         peers: false,
         single: false,
@@ -1595,7 +1672,11 @@ pub(crate) fn axis_step_keeps_document_order(axis: Axis, input: SequenceShape) -
 /// `normalized` says whether the result is known to be in document order
 /// without duplicates (either because the axis kept that property or because
 /// the step's result was sorted).
-fn axis_step_result_shape(axis: Axis, input: SequenceShape, normalized: bool) -> SequenceShape {
+pub(crate) fn axis_step_result_shape(
+    axis: Axis,
+    input: SequenceShape,
+    normalized: bool,
+) -> SequenceShape {
     // "peers" is a property of the node *set*, independent of its order.
     let peers = match axis {
         // Attributes and namespace nodes have no descendants.
@@ -1670,14 +1751,18 @@ fn combine_expr_step_results<N: DomNavigator>(
 /// `axis` is the axis the step runs: its own, or `descendant` for a pair of
 /// steps that compiling found to be one (see [`StepForm::DescendantPair`]),
 /// whose second step `step` is. Its test and predicates are the step's.
-fn eval_axis_step<N: DomNavigator>(
+///
+/// A step without predicates hands its axis to `sink`; a step with
+/// predicates gathers its runs and gives the items they keep.
+fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
     arena: &AstArena,
     step_id: AstNodeId,
     step: &PathStepNode,
     axis: Axis,
     input: StepInput<N>,
     ctx: &mut DynamicContext<'_, N>,
-) -> Result<Collected<N>, XPathError> {
+    sink: S,
+) -> Result<StepOut<S::Output, N>, XPathError> {
     // The step's test was resolved for the principal node kind of its own
     // axis; the axis it runs has the same one.
     debug_assert_eq!(principal_node_kind(axis), principal_node_kind(step.axis));
@@ -1696,7 +1781,7 @@ fn eval_axis_step<N: DomNavigator>(
                 return Err(XPathError::XPTY0019);
             }
             if items.is_empty() {
-                return Ok(Collected::None);
+                return Ok(StepOut::Nothing);
             }
             many = items;
             &many
@@ -1747,7 +1832,8 @@ fn eval_axis_step<N: DomNavigator>(
         index: None,
     };
     if step.predicates.is_empty() {
-        return apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, CollectSink);
+        return apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, sink)
+            .map(StepOut::Drained);
     }
     let stepped = apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, RunsSink { limit })?;
 
@@ -1793,7 +1879,17 @@ fn eval_axis_step<N: DomNavigator>(
             )?);
         }
     }
-    Ok(Collected::Many(result))
+    Ok(StepOut::Filtered(result))
+}
+
+/// What an axis step gave.
+enum StepOut<T, N: DomNavigator> {
+    /// Its input was empty: the axis did not run.
+    Nothing,
+    /// It had no predicate: what the sink made of the axis's items.
+    Drained(T),
+    /// The items its predicates kept, in axis order.
+    Filtered(Vec<XmlItem<N>>),
 }
 
 /// Evaluate `E1/E2` where E2 is not an axis step, giving every item of E1 an
@@ -2159,6 +2255,59 @@ impl<N: DomNavigator> AxisSink<N> for RunsSink {
             })
         })?;
         Ok(AxisStepItems { items, run_starts })
+    }
+}
+
+/// Where a path's value goes (see [`eval_path`]): the sink the path's last
+/// step drains into when it can, and what the end makes of a value the path
+/// finished another way.
+trait PathEnd<N: DomNavigator>: AxisSink<N> {
+    fn of_value(value: XPathValue<N>) -> Self::Output;
+}
+
+/// The path's value: the collector's items as the canonical `XPathValue`.
+struct ValueSink;
+
+impl<N: DomNavigator> AxisSink<N> for ValueSink {
+    type Output = XPathValue<N>;
+
+    fn drain<I: XmlNodeIterator<Navigator = N>>(
+        self,
+        iter: &mut I,
+    ) -> Result<XPathValue<N>, XPathError> {
+        Ok(match CollectSink.drain(iter)? {
+            Collected::None => XPathValue::empty(),
+            Collected::One(item) => XPathValue::Item(item),
+            Collected::Many(items) => XPathValue::from_sequence(items),
+        })
+    }
+}
+
+impl<N: DomNavigator> PathEnd<N> for ValueSink {
+    fn of_value(value: XPathValue<N>) -> XPathValue<N> {
+        value
+    }
+}
+
+/// How many items: `fn:count` of a path, none of them kept.
+struct CountSink;
+
+impl<N: DomNavigator> AxisSink<N> for CountSink {
+    type Output = usize;
+
+    fn drain<I: XmlNodeIterator<Navigator = N>>(self, iter: &mut I) -> Result<usize, XPathError> {
+        let mut count = 0;
+        let _to_the_end = drain_axis(iter, |_, _| {
+            count += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(count)
+    }
+}
+
+impl<N: DomNavigator> PathEnd<N> for CountSink {
+    fn of_value(value: XPathValue<N>) -> usize {
+        value.len()
     }
 }
 

@@ -994,7 +994,14 @@ fn eval_count<N: DomNavigator>(mut args: Vec<XPathValue<N>>) -> Result<XPathValu
         ));
     }
     let arg = args.remove(0);
-    Ok(XPathValue::integer(arg.len() as i64))
+    Ok(count_value(arg.len()))
+}
+
+/// The value of `fn:count` for a sequence of `len` items: the one place it
+/// is built, for the handler and for a count the evaluator takes from a path
+/// without collecting it.
+pub(crate) fn count_value<N: DomNavigator>(len: usize) -> XPathValue<N> {
+    XPathValue::integer(len as i64)
 }
 
 fn eval_fn_string<N: DomNavigator>(

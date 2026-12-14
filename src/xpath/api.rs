@@ -266,7 +266,7 @@ impl XPathExpr {
         let deps = analyze(&arena, root, ctx, external_slot_count);
         crate::xpath::eval::keep_steps(&mut arena);
         let entry = if optimize {
-            crate::xpath::optimize::optimize(&mut arena, root)
+            crate::xpath::optimize::optimize(&mut arena, root, !ctx.xpath10_compatibility())
         } else {
             root
         };

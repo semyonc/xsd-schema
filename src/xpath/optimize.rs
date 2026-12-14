@@ -18,9 +18,10 @@
 //! [`XPathExpr::arena`]: super::api::XPathExpr::arena
 
 use crate::xpath::arena::{AstArena, AstNodeId, NO_NODE};
-use crate::xpath::ast::{AstNode, Axis, KindTest, NodeTest, PathExprNode};
+use crate::xpath::ast::{AstNode, Axis, FunctionCallNode, KindTest, NodeTest, PathExprNode};
 use crate::xpath::depth::children;
-use crate::xpath::eval::{axis_step_keeps_document_order, SequenceShape};
+use crate::xpath::eval::{axis_step_keeps_document_order, axis_step_result_shape, SequenceShape};
+use crate::xpath::functions::{FunctionHandle, FunctionId};
 
 /// What compiling decided about one node: the work its handler can skip.
 ///
@@ -39,6 +40,19 @@ pub(crate) enum Form {
     /// and what its result needs before the next step or the path's caller
     /// reads it.
     Step { how: StepForm, finish: Finish },
+    /// A call of a built-in function whose one argument is a path whose last
+    /// step can feed it item by item: the path's last step drains into what
+    /// the function needs instead of a collected value. It applies only with
+    /// the built-in function evaluator and in plain XPath 2.0, which the
+    /// evaluation checks again; otherwise the call is evaluated as any other.
+    Call(PathArg),
+}
+
+/// The built-in function a path argument feeds directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathArg {
+    /// `fn:count`: the number of items, none kept.
+    Count,
 }
 
 /// How a path step runs.
@@ -66,19 +80,25 @@ const CHILDREN_DONE: u32 = 1 << 31;
 
 /// Decide what the handlers of the tree under `root` can skip, install it in
 /// `arena`, and return the node an evaluation of the whole expression can
-/// start at: `root`, or the target of its forward.
+/// start at: `root`, or the target of its forward. `plain_xpath20` says that
+/// the expression is compiled as XPath 2.0 without XPath 1.0 compatibility,
+/// the only mode in which a call is marked [`Form::Call`].
 ///
 /// The walk keeps an explicit stack and visits children before their parent,
 /// so neither a deeply nested expression nor a long path recurses here. A node
 /// reached a second time is not walked again; a tree the parser built has no
 /// such node.
-pub(crate) fn optimize(arena: &mut AstArena, root: AstNodeId) -> AstNodeId {
+pub(crate) fn optimize(arena: &mut AstArena, root: AstNodeId, plain_xpath20: bool) -> AstNodeId {
     let len = arena.len();
     let mut forms = vec![Form::Plain; len];
     // How often each node was reached: 0, 1, or 2 for twice or more.
     let mut reached = vec![0u8; len];
     // The first steps of the paths that start with a descendant pair.
     let mut pairs = Vec::new();
+    // The calls a path argument might feed directly, decided once the pairs
+    // are known: whether the argument's last step needs a sort depends on
+    // how the steps before it run.
+    let mut calls = Vec::new();
     let mut stack: Vec<u32> = Vec::with_capacity(16);
     stack.push(root);
     while let Some(entry) = stack.pop() {
@@ -86,8 +106,12 @@ pub(crate) fn optimize(arena: &mut AstArena, root: AstNodeId) -> AstNodeId {
             let id = entry & !CHILDREN_DONE;
             if reached.get(id as usize).is_some_and(|&times| times > 0) {
                 forms[id as usize] = decide(arena, id, &forms);
-                if let AstNode::PathExpr(path) = arena.get(id) {
-                    pairs.extend(descendant_pair(arena, path));
+                match arena.get(id) {
+                    AstNode::PathExpr(path) => pairs.extend(descendant_pair(arena, path)),
+                    AstNode::FunctionCall(call) if plain_xpath20 => {
+                        calls.extend(path_arg(call).map(|consumer| (id, consumer)));
+                    }
+                    _ => {}
                 }
             }
             continue;
@@ -113,9 +137,76 @@ pub(crate) fn optimize(arena: &mut AstArena, root: AstNodeId) -> AstNodeId {
             };
         }
     }
+    for (id, consumer) in calls {
+        let AstNode::FunctionCall(call) = arena.get(id) else {
+            continue;
+        };
+        if let AstNode::PathExpr(path) = arena.get(effective(&forms, call.args[0])) {
+            if forms[id as usize] == Form::Plain && last_step_drains(arena, path, &forms) {
+                forms[id as usize] = Form::Call(consumer);
+            }
+        }
+    }
     let entry = effective(&forms, root);
     arena.set_forms(forms);
     entry
+}
+
+/// The consumer a call of a built-in of one argument can give its argument:
+/// bound by the handle and the number of arguments, so `fn:count` under any
+/// prefix is the call, and a `count` of another namespace is not.
+fn path_arg(call: &FunctionCallNode) -> Option<PathArg> {
+    if call.args.len() != 1 {
+        return None;
+    }
+    let handle = call.function_handle?;
+    (handle == FunctionHandle::from(FunctionId::Count)).then_some(PathArg::Count)
+}
+
+/// Whether the last step of `path` can drain into a consumer: an axis step
+/// with no predicate, whose result the evaluator's own order rules
+/// (`axis_step_keeps_document_order` over the shape the steps before it
+/// give, a descendant pair as the one step it runs) find in document order
+/// without duplicates. Then the path's value is exactly that step's items, as
+/// the axis gives them: nothing to sort, no duplicate to remove, and nodes
+/// only. Any other path is collected and its value counted.
+fn last_step_drains(arena: &AstArena, path: &PathExprNode, forms: &[Form]) -> bool {
+    let steps = &path.steps;
+    let mut shape = SequenceShape::SINGLE_NODE;
+    let mut index = 0;
+    while index < steps.len() {
+        let mut id = steps[index];
+        let mut axis = None;
+        if matches!(
+            forms.get(id as usize),
+            Some(Form::Step {
+                how: StepForm::DescendantPair,
+                ..
+            })
+        ) && index + 1 < steps.len()
+        {
+            index += 1;
+            id = steps[index];
+            axis = Some(Axis::Descendant);
+        }
+        let last = index + 1 == steps.len();
+        let normalize =
+            last || !matches!(arena.try_get(steps[index + 1]), Some(AstNode::PathStep(_)));
+        match arena.try_get(id) {
+            Some(AstNode::PathStep(step)) => {
+                let axis = axis.unwrap_or(step.axis);
+                let ordered = axis_step_keeps_document_order(axis, shape);
+                if last {
+                    return ordered && step.predicates.is_empty();
+                }
+                shape = axis_step_result_shape(axis, shape, ordered || normalize);
+            }
+            _ if last => return false,
+            _ => shape = SequenceShape::UNKNOWN,
+        }
+        index += 1;
+    }
+    false
 }
 
 /// The first step of `path` when the path starts with

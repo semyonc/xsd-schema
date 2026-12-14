@@ -18,7 +18,10 @@ use crate::xpath::ast::{
 };
 use crate::xpath::context::{DynamicContext, XPathContext};
 use crate::xpath::error::XPathError;
-use crate::xpath::functions::{BuiltinEvaluator, FunctionEvaluator, FunctionHandle, XPathValue};
+use crate::xpath::functions::{
+    BuiltinEvaluator, FunctionEvaluator, FunctionHandle, XPath10Catalog, XPath10Evaluator,
+    XPathValue, FN_NAMESPACE,
+};
 use crate::xpath::iterator::XmlItem;
 use crate::xpath::node_ops::same_node;
 use crate::xpath::{
@@ -64,11 +67,14 @@ fn shown(arena: &AstArena, id: AstNodeId) -> String {
         }
         AstNode::PathStep(step) => step_shown(arena, step, step.axis),
         AstNode::FunctionCall(call) => {
-            let name = if call.prefix.is_empty() {
+            let mut name = if call.prefix.is_empty() {
                 call.local_name.clone()
             } else {
                 format!("{}:{}", call.prefix, call.local_name)
             };
+            if let Form::Call(consumer) = arena.form(id) {
+                name = format!("{name} into {consumer:?}");
+            }
             format!(
                 "Call({name}{}{})",
                 if call.args.is_empty() { "" } else { ", " },
@@ -156,7 +162,11 @@ fn predicates(arena: &AstArena, predicates: &[AstNodeId]) -> String {
 
 fn names_with_prefixes(names: &NameTable) -> NamespaceContextSnapshot {
     let mut namespaces = NamespaceContextSnapshot::default();
-    for (prefix, uri) in [("a", "urn:a"), ("xs", "http://www.w3.org/2001/XMLSchema")] {
+    for (prefix, uri) in [
+        ("a", "urn:a"),
+        ("xs", "http://www.w3.org/2001/XMLSchema"),
+        ("fn", FN_NAMESPACE),
+    ] {
         namespaces
             .bindings
             .push((names.add(prefix), names.add(uri)));
@@ -344,12 +354,29 @@ fn recording_collation(ctx: XPathContext<'_>) -> XPathContext<'_> {
         .with_default_collation(RECORDING_COLLATION)
 }
 
-/// A function evaluator that records every call and then answers with the
-/// built-in function, its value given as a vector when `uncanonical` (a host
-/// may return `Sequence([])` or a vector of one item).
+/// The function evaluator an evaluation runs with: none (the built-in
+/// functions, where a path argument may feed its function directly), or a
+/// host's, which records every call and answers with the built-in function,
+/// its value given as a vector when `uncanonical` (a host may return
+/// `Sequence([])` or a vector of one item).
+#[derive(Clone, Copy, Debug)]
+enum Host {
+    Builtin,
+    Recorder { uncanonical: bool },
+}
+
+const HOSTS: [Host; 3] = [
+    Host::Builtin,
+    Host::Recorder { uncanonical: false },
+    Host::Recorder { uncanonical: true },
+];
+
+/// A host's function evaluator (see [`Host`]): in the 1.0 language it answers
+/// as the 1.0 evaluator does.
 struct Recorder<'l> {
     log: &'l RefCell<Vec<String>>,
     uncanonical: bool,
+    xpath10: bool,
 }
 
 impl<N: DomNavigator> FunctionEvaluator<N> for Recorder<'_> {
@@ -363,7 +390,11 @@ impl<N: DomNavigator> FunctionEvaluator<N> for Recorder<'_> {
         self.log
             .borrow_mut()
             .push(format!("{handle:?}({})", shown.join(", ")));
-        let value = BuiltinEvaluator.eval(handle, ctx, args)?;
+        let value = if self.xpath10 {
+            XPath10Evaluator.eval(handle, ctx, args)?
+        } else {
+            BuiltinEvaluator.eval(handle, ctx, args)?
+        };
         Ok(if self.uncanonical {
             XPathValue::Sequence(value.into_vec())
         } else {
@@ -391,7 +422,11 @@ fn static_context<'a>(names: &'a NameTable, mode: Mode) -> XPathContext<'a> {
     match mode {
         Mode::XPath20 => ctx,
         Mode::Compatible => ctx.with_xpath10_compatibility(true),
-        Mode::XPath10 => ctx.with_mode(XPathMode::XPath10),
+        // A host of the 1.0 language resolves its functions in the 1.0
+        // catalog; the recording evaluator then answers with 1.0 results.
+        Mode::XPath10 => ctx
+            .with_mode(XPathMode::XPath10)
+            .with_function_catalog(&XPath10Catalog),
     }
 }
 
@@ -402,12 +437,13 @@ fn observe<'d, N: DomNavigator + 'd>(
     ctx: &XPathContext<'_>,
     focus: &Focus<N>,
     x: &XPathValue<N>,
-    uncanonical: bool,
+    host: Host,
 ) -> Observed<N> {
     let log = RefCell::new(Vec::new());
     let recorder = Recorder {
         log: &log,
-        uncanonical,
+        uncanonical: matches!(host, Host::Recorder { uncanonical: true }),
+        xpath10: ctx.mode() == XPathMode::XPath10,
     };
     let warnings = RefCell::new(Vec::new());
     COLLATIONS.with(|log| log.borrow_mut().clear());
@@ -422,7 +458,9 @@ fn observe<'d, N: DomNavigator + 'd>(
                 dyn_ctx.context_position = 1;
                 dyn_ctx.context_size = 1;
             }
-            dyn_ctx.set_function_evaluator(Some(&recorder));
+            if let Host::Recorder { .. } = host {
+                dyn_ctx.set_function_evaluator(Some(&recorder));
+            }
         })
         .map_err(|e| (e.error_code(), e.to_string()));
     let warnings = warnings
@@ -550,9 +588,9 @@ fn x_values<N: DomNavigator>(root: &N) -> Vec<XPathValue<N>> {
 /// Compile each of `sources` with and without the decisions, in every mode,
 /// with the code point collation and with a host's recording collation as the
 /// default, and evaluate both from every focus of the tree under `root`, with
-/// every value of `$x`, with a function evaluator that answers as the built-in
-/// one and with one that answers with vectors; every pair must agree, host
-/// calls included. Returns how many evaluations were compared.
+/// every value of `$x`, with the built-in functions and with each host
+/// evaluator of [`HOSTS`]; every pair must agree, host calls included. Returns
+/// how many evaluations were compared.
 fn differential<N: DomNavigator>(names: &NameTable, root: &N, sources: &[&str]) -> usize {
     let mut compared = 0;
     let modes = [Mode::XPath20, Mode::Compatible, Mode::XPath10];
@@ -580,9 +618,9 @@ fn differential<N: DomNavigator>(names: &NameTable, root: &N, sources: &[&str]) 
             };
             for focus in &focuses {
                 for x in x_values(root) {
-                    for uncanonical in [false, true] {
-                        let a = observe(&optimized, &ctx, focus, &x, uncanonical);
-                        let b = observe(&plain, &ctx, focus, &x, uncanonical);
+                    for host in HOSTS {
+                        let a = observe(&optimized, &ctx, focus, &x, host);
+                        let b = observe(&plain, &ctx, focus, &x, host);
                         if let Err(difference) = agree(&a, &b) {
                             let at = match focus {
                                 Focus::None => "no focus".to_string(),
@@ -590,7 +628,7 @@ fn differential<N: DomNavigator>(names: &NameTable, root: &N, sources: &[&str]) 
                             };
                             let x = value(&x);
                             panic!(
-                                "{mode:?} (collating {collating}) `{source}` from {at}, $x = {x}: {difference}"
+                                "{mode:?} (collating {collating}) {host:?} `{source}` from {at}, $x = {x}: {difference}"
                             );
                         }
                         compared += 1;
@@ -674,8 +712,8 @@ fn wrappers_whose_value_may_not_be_canonical_are_kept() {
     for (source, run) in [
         ("$x", "Path(focus, Var($x))"),
         (
-            "count(item)",
-            "Path(focus, Call(count, Path(focus, Child(item))))",
+            "count($x)",
+            "Path(focus, Call(count, Path(focus, Var($x))))",
         ),
         ("true()", "Path(focus, Call(true))"),
         (
@@ -827,7 +865,7 @@ fn a_leading_descendant_pair_runs_as_one_descendant_step() {
         ("//a:*", "Path(root, Descendant(a:*))"),
         (
             "count(//*)",
-            "Path(focus, Call(count, Path(root, Descendant(*))))",
+            "Path(focus, Call(count into Count, Path(root, Descendant(*))))",
         ),
         (
             "count(//item/..)",
@@ -969,12 +1007,12 @@ fn a_step_reached_from_two_places_keeps_no_form() {
     shared.steps.push(shared.steps[0]);
     shared.steps.push(shared.steps[1]);
     *arena.get_mut(path) = AstNode::PathExpr(shared.clone());
-    optimize(&mut arena, expr.root());
+    optimize(&mut arena, expr.root(), true);
     assert_eq!(arena.form(shared.steps[0]), Form::Plain);
 
     // The same tree without the second listing gets the pair.
     let mut arena = expr.arena().clone();
-    optimize(&mut arena, expr.root());
+    optimize(&mut arena, expr.root(), true);
     assert!(matches!(arena.form(shared.steps[0]), Form::Step { .. }));
 }
 
@@ -1258,4 +1296,408 @@ fn a_long_path_after_a_pair_and_a_deep_predicate_evaluate_alike() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+// ============================================================================
+// A path that feeds its function directly
+// ============================================================================
+
+/// Compiled in `mode`, with `$x` and the prefix `a`.
+fn compiled_in(source: &str, mode: Mode) -> XPathExpr {
+    let names = NameTable::new();
+    let ctx = static_context(&names, mode);
+    XPathExpr::compile_with_vars(source, &ctx, &["x"]).unwrap_or_else(|e| panic!("{source}: {e}"))
+}
+
+#[test]
+fn count_of_a_path_whose_last_step_needs_no_sort_takes_the_count_from_the_axis() {
+    for (source, run) in [
+        ("count(//*)", "Path(focus, Call(count into Count, Path(root, Descendant(*))))"),
+        ("count(//node())", "Path(focus, Call(count into Count, Path(root, Descendant(node()))))"),
+        ("count(item)", "Path(focus, Call(count into Count, Path(focus, Child(item))))"),
+        (
+            "count(/orders/order/item)",
+            "Path(focus, Call(count into Count, Path(root, Child(orders), Child(order), Child(item))))",
+        ),
+        ("fn:count(item)", "Path(focus, Call(fn:count into Count, Path(focus, Child(item))))"),
+        ("count(@*)", "Path(focus, Call(count into Count, Path(focus, Attribute(*))))"),
+        ("count(text())", "Path(focus, Call(count into Count, Path(focus, Child(text()))))"),
+        ("count(..)", "Path(focus, Call(count into Count, Path(focus, Parent(node()))))"),
+        (
+            "count(item[1]/x)",
+            "Path(focus, Call(count into Count, Path(focus, Child(item)[Integer(1)], Child(x))))",
+        ),
+        ("count(self::item)", "Path(focus, Call(count into Count, Path(focus, SelfAxis(item))))"),
+        (
+            "count(following-sibling::*)",
+            "Path(focus, Call(count into Count, Path(focus, FollowingSibling(*))))",
+        ),
+        (
+            "count(descendant-or-self::node()/item)",
+            "Path(focus, Call(count into Count, Path(focus, Descendant(item))))",
+        ),
+        (
+            "count(item) + 1",
+            "Add(Path(focus, Call(count into Count, Path(focus, Child(item)))), Integer(1))",
+        ),
+    ] {
+        assert_eq!(effective(source), run, "{source}");
+    }
+}
+
+#[test]
+fn count_of_anything_else_gets_its_finished_argument() {
+    for (source, run) in [
+        // Not a path, or a path ending in an expression.
+        ("count($x)", "Path(focus, Call(count, Path(focus, Var($x))))"),
+        ("count(1)", "Path(focus, Call(count, Integer(1)))"),
+        (
+            "count((1, 'a', item))",
+            "Path(focus, Call(count, Path(focus, Seq(Integer(1), String(\"a\"), Path(focus, Child(item))))))",
+        ),
+        (
+            "count(item | x)",
+            "Path(focus, Call(count, Union(Path(focus, Child(item)), Path(focus, Child(x)))))",
+        ),
+        (
+            "count(item/(@sku, 1))",
+            "Path(focus, Call(count, Path(focus, Child(item), Seq(Path(focus, Attribute(sku)), Integer(1)))))",
+        ),
+        ("count(.)", "Path(focus, Call(count, ContextItem))"),
+        (
+            "count((item))",
+            "Path(focus, Call(count, Path(focus, Path(focus, Child(item)))))",
+        ),
+        // The last step's result needs a sort or loses duplicates.
+        (
+            "count(//item/..)",
+            "Path(focus, Call(count, Path(root, Descendant(item), Parent(node()))))",
+        ),
+        ("count(item/..)", "Path(focus, Call(count, Path(focus, Child(item), Parent(node()))))"),
+        (
+            "count(//order/item)",
+            "Path(focus, Call(count, Path(root, Descendant(order), Child(item))))",
+        ),
+        (
+            "count(//item/@sku)",
+            "Path(focus, Call(count, Path(root, Descendant(item), Attribute(sku))))",
+        ),
+        ("count(ancestor::*)", "Path(focus, Call(count, Path(focus, Ancestor(*))))"),
+        (
+            "count(preceding-sibling::*)",
+            "Path(focus, Call(count, Path(focus, PrecedingSibling(*))))",
+        ),
+        (
+            "count(item/following-sibling::*)",
+            "Path(focus, Call(count, Path(focus, Child(item), FollowingSibling(*))))",
+        ),
+        (
+            "count($x/item)",
+            "Path(focus, Call(count, Path(focus, Var($x), Child(item))))",
+        ),
+        (
+            "count(.//item)",
+            "Path(focus, Call(count, Path(focus, ContextItem, DescendantOrSelf(node()), Child(item))))",
+        ),
+        // A predicate on the last step.
+        ("count(item[1])", "Path(focus, Call(count, Path(focus, Child(item)[Integer(1)])))"),
+        (
+            "count(//item[@sku])",
+            "Path(focus, Call(count, Path(root, DescendantOrSelf(node()), Child(item)[Path(focus, Attribute(sku))])))",
+        ),
+        // Another function, or the argument of a wider call.
+        ("exists(item)", "Path(focus, Call(exists, Path(focus, Child(item))))"),
+        ("sum(item)", "Path(focus, Call(sum, Path(focus, Child(item))))"),
+        (
+            "count(count(item))",
+            "Path(focus, Call(count, Path(focus, Call(count into Count, Path(focus, Child(item))))))",
+        ),
+    ] {
+        assert_eq!(effective(source), run, "{source}");
+    }
+}
+
+#[test]
+fn a_count_is_taken_from_the_axis_only_in_plain_xpath_2() {
+    for mode in [Mode::Compatible, Mode::XPath10] {
+        let expr = compiled_in("count(//*) + count(item)", mode);
+        let arena = expr.arena();
+        for id in 0..arena.len() as AstNodeId {
+            assert!(
+                !matches!(arena.form(id), Form::Call(_)),
+                "{mode:?}: node {id} marked"
+            );
+        }
+    }
+    let expr = compiled_in("count(item)", Mode::XPath20);
+    assert!((0..expr.arena().len() as AstNodeId)
+        .any(|id| matches!(expr.arena().form(id), Form::Call(_))));
+
+    // Compiled in plain XPath 2.0 and evaluated with a context in a 1.0 mode:
+    // the evaluation sees the mode and takes the call as any other.
+    let doc = roxmltree::Document::parse(DOC).unwrap();
+    let names = NameTable::new();
+    let expr = XPathExpr::compile("count(//item)", &static_context(&names, Mode::XPath20)).unwrap();
+    for mode in [Mode::XPath20, Mode::Compatible, Mode::XPath10] {
+        let at_run = static_context(&names, mode);
+        let got = expr
+            .evaluator(&at_run)
+            .run_with_node(RoXmlNavigator::new(&doc))
+            .unwrap();
+        assert!(
+            matches!(got, XPathValue::Item(XmlItem::Atomic(ref v)) if v.to_string_value() == "5"),
+            "{mode:?}: {}",
+            value(&got)
+        );
+    }
+}
+
+#[test]
+fn a_count_of_another_namespace_is_its_own_function() {
+    use crate::types::SequenceType;
+    use crate::xpath::functions::{DynamicFunctionSignature, FunctionSet};
+
+    let doc = roxmltree::Document::parse(DOC).unwrap();
+    let mut functions = FunctionSet::<RoXmlNavigator<'_>>::new();
+    functions.register(
+        DynamicFunctionSignature::new(
+            "urn:my",
+            "count",
+            vec![SequenceType::any()],
+            SequenceType::integer(),
+        ),
+        |_ctx, _args| Ok(XPathValue::integer(99)),
+    );
+    let names = NameTable::new();
+    let mut namespaces = names_with_prefixes(&names);
+    namespaces
+        .bindings
+        .push((names.add("my"), names.add("urn:my")));
+    let ctx = XPathContext::new(&names)
+        .with_namespaces(namespaces)
+        .with_function_catalog(&functions);
+    let expr = XPathExpr::compile("my:count(//item)", &ctx).unwrap();
+    assert_eq!(
+        shown(expr.arena(), expr.entry()),
+        "Path(focus, Call(my:count, Path(root, Descendant(item))))"
+    );
+    let value = expr
+        .evaluator(&ctx)
+        .run_with(|eval| {
+            eval.context().set_function_evaluator(Some(&functions));
+            eval.context().context_item = Some(XmlItem::Node(RoXmlNavigator::new(&doc)));
+        })
+        .unwrap();
+    assert!(
+        matches!(value, XPathValue::Item(XmlItem::Atomic(ref v)) if v.to_string_value() == "99")
+    );
+}
+
+/// A host evaluator that answers `fn:count` itself, with a value of its own.
+struct CountIntercept<'l> {
+    seen: &'l RefCell<Vec<usize>>,
+}
+
+impl<N: DomNavigator> FunctionEvaluator<N> for CountIntercept<'_> {
+    fn eval(
+        &self,
+        handle: FunctionHandle,
+        ctx: &mut DynamicContext<'_, N>,
+        args: Vec<XPathValue<N>>,
+    ) -> Result<XPathValue<N>, XPathError> {
+        if handle == FunctionHandle::from(crate::xpath::functions::FunctionId::Count) {
+            self.seen.borrow_mut().push(args[0].len());
+            return Ok(XPathValue::integer(1000 + args[0].len() as i64));
+        }
+        BuiltinEvaluator.eval(handle, ctx, args)
+    }
+}
+
+#[test]
+fn a_host_that_answers_count_gets_the_finished_argument() {
+    let doc = roxmltree::Document::parse(DOC).unwrap();
+    let names = NameTable::new();
+    let ctx = static_context(&names, Mode::XPath20);
+    let expr = XPathExpr::compile("count(//item) + count(item)", &ctx).unwrap();
+    assert!(shown(expr.arena(), expr.entry()).contains("into Count"));
+    let seen = RefCell::new(Vec::new());
+    let host = CountIntercept { seen: &seen };
+    let value = expr
+        .evaluator(&ctx)
+        .run_with(|eval| {
+            eval.context().set_function_evaluator(Some(&host));
+            eval.context().context_item = Some(XmlItem::Node(RoXmlNavigator::new(&doc)));
+        })
+        .unwrap();
+    // Both calls reached the host, in order, with their whole argument.
+    assert_eq!(*seen.borrow(), vec![5, 0]);
+    assert!(
+        matches!(value, XPathValue::Item(XmlItem::Atomic(ref v)) if v.to_string_value() == "2005")
+    );
+}
+
+/// `count` over paths that are taken from the axis, and over everything that
+/// is not, evaluated with and without the decisions.
+const COUNT_SOURCES: &[&str] = &[
+    "count(//*)",
+    "count(//node())",
+    "count(//item)",
+    "count(//a:item)",
+    "count(//*:item)",
+    "count(item)",
+    "count(*)",
+    "count(node())",
+    "count(@*)",
+    "count(@sku)",
+    "count(text())",
+    "count(comment())",
+    "count(processing-instruction())",
+    "count(..)",
+    "count(self::item)",
+    "count(/orders/order/item)",
+    "count(/orders/order/item[2])",
+    "count(//order/item)",
+    "fn:count(item)",
+    "count((item))",
+    "count(item[1]/x)",
+    "count(sub/item)",
+    "count($x)",
+    "count(1)",
+    "count(())",
+    "count((1, 'a', item))",
+    "count(item | note)",
+    "count(//item/..)",
+    "count(item/..)",
+    "count(//item/@sku)",
+    "count(ancestor::*)",
+    "count(ancestor-or-self::node())",
+    "count(preceding-sibling::*)",
+    "count(preceding::*)",
+    "count(following::*)",
+    "count(item/following-sibling::*)",
+    "count($x/item)",
+    "count(.//item)",
+    "count(item[1])",
+    "count(item[@qty > 1])",
+    "count(//item[@sku])",
+    "count(item/(@sku, 1))",
+    "count((1, 2)/item)",
+    "count(item/string(@sku))",
+    "count(//item) + count(item)",
+    "count(count(item))",
+    "count(/)",
+    "count(.)",
+    "count(descendant-or-self::node()/item)",
+    "count(//sub//item)",
+];
+
+#[test]
+fn counts_agree_with_and_without_the_decisions() {
+    on_both_navigators(DOC, COUNT_SOURCES);
+}
+
+#[test]
+fn counts_agree_in_an_assertion_scope_and_below_an_orphan() {
+    let names = NameTable::new();
+    let bump = bumpalo::Bump::new();
+    let doc = BufferDocumentBuilder::new(&bump, &names, None, BufferDocumentOptions::default())
+        .unwrap()
+        .build_bytes(DOC.as_bytes())
+        .unwrap();
+    let ctx = XPathContext::new(&names);
+    let second_order = XPathExpr::compile_unoptimized("/orders/order[2]", &ctx, &[])
+        .unwrap()
+        .evaluator(&ctx)
+        .run_with_node(BufferDocNavigator::new(&doc, doc.root()))
+        .unwrap()
+        .into_vec();
+    let [XmlItem::Node(order)] = &second_order[..] else {
+        panic!("one order");
+    };
+    let at = order.current_ref();
+    for root in [
+        BufferDocNavigator::new_assertion(&doc, at),
+        BufferDocNavigator::new_orphan(&doc, at),
+    ] {
+        assert!(differential(&names, &root, COUNT_SOURCES) > 0);
+    }
+    let count = |root: BufferDocNavigator<'_>, source: &str| {
+        let expr = XPathExpr::compile(source, &ctx).unwrap();
+        expr.evaluator(&ctx)
+            .run_with_node(root)
+            .map(|v| match v {
+                XPathValue::Item(XmlItem::Atomic(v)) => v.to_string_value(),
+                other => format!("{} items", other.len()),
+            })
+            .map_err(|e| e.error_code())
+    };
+    assert_eq!(
+        count(BufferDocNavigator::new_assertion(&doc, at), "count(//item)"),
+        Ok("0".to_string())
+    );
+    assert_eq!(
+        count(
+            BufferDocNavigator::new_assertion(&doc, at),
+            "count(descendant-or-self::node()/item)"
+        ),
+        Ok("2".to_string())
+    );
+    assert_eq!(
+        count(BufferDocNavigator::new_orphan(&doc, at), "count(//item)"),
+        Err(Some("XPDY0050"))
+    );
+    assert_eq!(
+        count(
+            BufferDocNavigator::new_orphan(&doc, at),
+            "count(descendant-or-self::node()/item)"
+        ),
+        Ok("2".to_string())
+    );
+}
+
+#[test]
+fn a_count_raises_what_its_argument_raises() {
+    let doc = roxmltree::Document::parse(DOC).unwrap();
+    let names = NameTable::new();
+    let ctx = static_context(&names, Mode::XPath20);
+    let root = RoXmlNavigator::new(&doc);
+    let item = {
+        let expr = XPathExpr::compile_unoptimized("(//item)[1]", &ctx, &[]).unwrap();
+        expr.evaluator(&ctx)
+            .run_with_node(root.clone())
+            .unwrap()
+            .into_vec()
+            .remove(0)
+    };
+    let code = |source: &str, focus: Focus<RoXmlNavigator<'_>>| {
+        let expr = XPathExpr::compile_with_vars(source, &ctx, &["x"]).unwrap();
+        observe(&expr, &ctx, &focus, &XPathValue::empty(), Host::Builtin)
+            .value
+            .err()
+            .and_then(|(code, _)| code)
+    };
+    let atomic = Focus::Item(XmlItem::Atomic(XmlValue::integer(3.into())));
+    let node = Focus::Item(XmlItem::Node(root.clone()));
+    assert_eq!(
+        code("count(item/(@sku, 1))", Focus::Item(item.clone())),
+        None
+    );
+    assert_eq!(
+        code("count(//item/(@sku, 1))", node.clone()),
+        Some("XPTY0018")
+    );
+    assert_eq!(code("count((1, 2)/item)", node.clone()), Some("XPTY0019"));
+    assert_eq!(code("count(item)", atomic.clone()), Some("XPTY0020"));
+    assert_eq!(code("count(//item)", atomic), Some("XPTY0020"));
+    assert_eq!(code("count(item)", Focus::None), Some("XPDY0002"));
+    for source in ["count()", "count(item, item)", "fn:count()"] {
+        let a = XPathExpr::compile(source, &ctx)
+            .err()
+            .and_then(|e| e.error_code());
+        let b = XPathExpr::compile_unoptimized(source, &ctx, &[])
+            .err()
+            .and_then(|e| e.error_code());
+        assert_eq!(a, Some("XPST0017"), "{source}");
+        assert_eq!(a, b, "{source}");
+    }
 }
