@@ -10216,3 +10216,41 @@ fn an_exact_attribute_step_selects_what_the_general_axis_selects() {
         );
     }
 }
+
+/// A predicate that raises leaves the focus of the context it was evaluated
+/// in as it was: the error goes back to the caller with the caller's context
+/// item, position and size, from a path step and from a filter expression.
+#[test]
+fn a_predicate_that_raises_leaves_the_focus_as_it_was() {
+    let doc = roxmltree::Document::parse(r#"<r><e q="1"/><e q="x"/></r>"#).expect("parse xml");
+    let root = RoXmlNavigator::new(&doc);
+    let names = NameTable::new();
+    let ctx = XPathContext::new(&names);
+    for source in [
+        "r/e[@q + 1 > 0]",
+        "(r/e)[@q + 1 > 0]",
+        "r/e[2][@q + 1 > 0][@q + 1 > 0]",
+    ] {
+        for expr in [
+            crate::xpath::XPathExpr::compile(source, &ctx).expect("compile"),
+            crate::xpath::XPathExpr::compile_unoptimized(source, &ctx, &[]).expect("compile"),
+        ] {
+            let mut dyn_ctx = DynamicContext::new(&ctx, 4)
+                .with_context_item(XmlItem::Node(root.clone()))
+                .with_position(2, 5);
+            let Err(error) = eval_node(expr.arena(), expr.entry(), &mut dyn_ctx) else {
+                panic!("{source}: no error");
+            };
+            assert_eq!(error.error_code(), Some("FORG0001"), "{source}");
+            assert!(
+                matches!(&dyn_ctx.context_item, Some(XmlItem::Node(node)) if node.is_same_position(&root)),
+                "{source}"
+            );
+            assert_eq!(
+                (dyn_ctx.context_position, dyn_ctx.context_size),
+                (2, 5),
+                "{source}"
+            );
+        }
+    }
+}

@@ -2859,8 +2859,17 @@ fn eval_predicates<N: DomNavigator>(
             ctx.context_position = position;
             ctx.context_size = size;
 
-            // Evaluate predicate
-            let pred_result = eval_node(arena, pred_id, ctx)?;
+            // Evaluate predicate; on an error, the context goes back to its
+            // caller as it came.
+            let pred_result = match eval_node(arena, pred_id, ctx) {
+                Ok(value) => value,
+                Err(error) => {
+                    ctx.context_item = saved_item;
+                    ctx.context_position = saved_pos;
+                    ctx.context_size = saved_size;
+                    return Err(error);
+                }
+            };
 
             // Restore context
             ctx.context_item = saved_item;
