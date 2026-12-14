@@ -780,6 +780,15 @@ fn shapes_that_are_not_the_leading_pair_keep_their_steps() {
             "(//a)//b",
             "Path(focus, Path(root, Descendant(a)), DescendantOrSelf(node()), Child(b))",
         ),
+        // After a primary: a call or a union can give many nodes.
+        (
+            "root()//item",
+            "Path(focus, Call(root), DescendantOrSelf(node()), Child(item))",
+        ),
+        (
+            "(order | a:order)//item",
+            "Path(focus, Union(Path(focus, Child(order)), Path(focus, Child(a:order))), DescendantOrSelf(node()), Child(item))",
+        ),
         // The first step is not descendant-or-self::node().
         ("descendant-or-self::*/x", "Path(focus, DescendantOrSelf(*), Child(x))"),
         ("descendant::node()/x", "Path(focus, Descendant(node()), Child(x))"),
@@ -919,6 +928,9 @@ const PAIR_SOURCES: &[&str] = &[
     "item//x",
     "$x//item",
     "(//a:order)//item",
+    "root()//item",
+    "(order | a:order)//item",
+    "(//order | //sub)//item",
     "//item/(@sku)",
     "//item/string(@sku)",
     "//item/(.)",
