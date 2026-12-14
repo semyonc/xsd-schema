@@ -9939,3 +9939,124 @@ mod a_path_from_its_one_starting_node {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
+
+/// Expressions nested in each other as deep as the parser accepts evaluate
+/// on a thread whose stack is small. Evaluation recurses once per level of
+/// nesting, and these are the nestings whose levels take the most stack: a
+/// predicate, `count`, `exists` and `empty` of a path, `not`, and `count` of
+/// any argument. The expression is compiled on another thread, so only
+/// evaluation counts.
+///
+/// In a release build the thread gets 32 KiB and, per level, the bytes below.
+/// Measured on aarch64-apple-darwin, evaluation needs 71 % to 82 % of that
+/// stack; with the state of the axis step in the frames that recurse, as it
+/// once was, it needed 106 % to 142 % and overflowed. An overflow aborts the
+/// test process. A debug build's frames are twenty to thirty times larger and
+/// do not follow the release layout: it gets 24 MiB, and the test shows only
+/// that the depths evaluate.
+#[test]
+fn nested_expressions_evaluate_on_a_small_thread_stack() {
+    use crate::document::{BufferDocNavigator, BufferDocumentBuilder, BufferDocumentOptions};
+    use crate::xpath::XPathExpr;
+
+    const DOC: &str = "<x><x><x/></x></x>";
+
+    /// Evaluates `source` from the document element on a thread of `stack`
+    /// bytes.
+    fn evaluate(source: String, roxml: bool, stack: usize) -> Result<usize, XPathError> {
+        // Compiling recurses too; it is not what is measured.
+        let (names, expr) = std::thread::Builder::new()
+            .stack_size(1 << 28)
+            .spawn(move || {
+                let names = NameTable::new();
+                let expr = XPathExpr::compile(&source, &XPathContext::new(&names));
+                (names, expr)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let expr = expr?;
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                let ctx = XPathContext::new(&names);
+                if roxml {
+                    let doc = roxmltree::Document::parse(DOC).unwrap();
+                    let mut node = RoXmlNavigator::new(&doc);
+                    node.move_to_first_child();
+                    expr.evaluator(&ctx).run_with_node(node).map(|v| v.len())
+                } else {
+                    let arena = bumpalo::Bump::new();
+                    let doc = BufferDocumentBuilder::new(
+                        &arena,
+                        &names,
+                        None,
+                        BufferDocumentOptions::default(),
+                    )
+                    .unwrap()
+                    .build_bytes(DOC.as_bytes())
+                    .unwrap();
+                    let mut node = BufferDocNavigator::new(&doc, doc.root());
+                    node.move_to_first_child();
+                    expr.evaluator(&ctx).run_with_node(node).map(|v| v.len())
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    // The innermost expression; one level around `s`; the most levels the
+    // parser accepts; the bytes a level may take on a buffer document and on
+    // roxmltree, in a release build.
+    type Wrap = fn(&str) -> String;
+    let nestings: [(&str, Wrap, usize, usize, usize); 6] = [
+        ("x", |s| format!("self::node()[{s}]"), 84, 3_200, 4_000),
+        (
+            "count(node())",
+            |s| format!("count(self::node()[{s} ge 0]/node())"),
+            41,
+            8_500,
+            9_800,
+        ),
+        (
+            "exists(node())",
+            |s| format!("exists(self::node()[{s}]/node())"),
+            50,
+            6_400,
+            8_000,
+        ),
+        (
+            "empty(nn)",
+            |s| format!("empty(self::node()[{s}]/nn)"),
+            50,
+            6_400,
+            8_000,
+        ),
+        ("self::node()", |s| format!("not({s})"), 126, 3_300, 4_100),
+        ("x", |s| format!("count({s})"), 126, 3_300, 4_100),
+    ];
+    for (inner, wrap, depth, on_buffer, on_roxml) in nestings {
+        let mut source = inner.to_string();
+        for _ in 0..depth {
+            source = wrap(&source);
+        }
+        // One level more is refused: these are the deepest.
+        let deeper = XPathExpr::compile(&wrap(&source), &XPathContext::new(&NameTable::new()));
+        assert!(
+            matches!(deeper, Err(XPathError::LimitExceeded { .. })),
+            "{deeper:?}"
+        );
+        for (roxml, per_level) in [(false, on_buffer), (true, on_roxml)] {
+            let stack = if cfg!(debug_assertions) {
+                24 << 20
+            } else {
+                (32 << 10) + depth * per_level
+            };
+            match evaluate(source.clone(), roxml, stack) {
+                Ok(1) => {}
+                other => panic!("{} {depth} deep (roxml: {roxml}): {other:?}", wrap("…")),
+            }
+        }
+    }
+}

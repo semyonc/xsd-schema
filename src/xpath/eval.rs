@@ -1356,6 +1356,10 @@ fn eval_path_expr<N: DomNavigator>(
 /// function's handler builds it. `None` when the argument is not such a path,
 /// which a mark that is valid rules out: the call is then evaluated as any
 /// other.
+///
+/// Inlined into [`eval_node`]: it only picks the end, so it takes no frame of
+/// its own between the call and its path.
+#[inline(always)]
 fn eval_path_arg<N: DomNavigator>(
     arena: &AstArena,
     call: &FunctionCallNode,
@@ -1387,6 +1391,10 @@ fn eval_path_arg<N: DomNavigator>(
 /// for a value). A value the path reaches any other way is handed to `end`
 /// finished ([`PathEnd::of_value`]), so every end sees the same path: the
 /// same steps evaluated in the same order, the same errors.
+///
+/// Never inlined: an expression nested in a step recurses through this
+/// frame, so it holds the path's own state and nothing of its callers'.
+#[inline(never)]
 fn eval_path<N: DomNavigator, E: PathEnd<N>>(
     arena: &AstArena,
     path_expr: &PathExprNode,
@@ -1772,6 +1780,71 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
     // The step's test was resolved for the principal node kind of its own
     // axis; the axis it runs has the same one.
     debug_assert_eq!(principal_node_kind(axis), principal_node_kind(step.axis));
+    if step.predicates.is_empty() {
+        return Ok(
+            match run_axis(
+                arena,
+                step_id,
+                step,
+                axis,
+                input,
+                ctx.static_context,
+                |_| sink,
+            )? {
+                Some(output) => StepOut::Drained(output),
+                None => StepOut::Nothing,
+            },
+        );
+    }
+
+    // A first predicate that selects by position keeps one item of each run.
+    // With one context node there is one run, so `[n]` needs only the first
+    // `n` items the axis yields, in axis order: the axis stops there. (It
+    // raises no error a later node could have raised: the only one is
+    // XPTY0019, for an atomic input, refused before the axis runs.)
+    let computed;
+    let shapes = match arena.kept_step(step_id) {
+        Some(kept) => &kept.shapes,
+        None => {
+            computed = PredicateShapes::of(arena, &step.predicates);
+            &computed
+        }
+    };
+    let first = shapes.get(0);
+    let runs = |inputs: usize| RunsSink {
+        limit: match first {
+            Some(Positional::At(n)) if inputs == 1 => Some(n),
+            _ => None,
+        },
+    };
+    Ok(
+        match run_axis(arena, step_id, step, axis, input, ctx.static_context, runs)? {
+            Some(stepped) => {
+                StepOut::Filtered(filter_runs(arena, &step.predicates, shapes, stepped, ctx)?)
+            }
+            None => StepOut::Nothing,
+        },
+    )
+}
+
+/// The axis of a step over its input, drained into the sink `sink` makes from
+/// the number of input nodes; `None` when the input is empty and the axis did
+/// not run.
+///
+/// Never inlined: its frame holds the node test, the context of the axis
+/// iterator and the iterator itself, and it returns before any predicate of
+/// the step runs, so that frame is not on the recursion of an expression
+/// nested in a predicate.
+#[inline(never)]
+fn run_axis<N: DomNavigator, S: AxisSink<N>>(
+    arena: &AstArena,
+    step_id: AstNodeId,
+    step: &PathStepNode,
+    axis: Axis,
+    input: StepInput<N>,
+    static_context: &XPathContext<'_>,
+    sink: impl FnOnce(usize) -> S,
+) -> Result<Option<S::Output>, XPathError> {
     // The nodes the axis runs over, borrowed: the one node a path starts
     // from as an array of one, or the items the previous step gave, which
     // must all be nodes (XPTY0019).
@@ -1787,7 +1860,7 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
                 return Err(XPathError::XPTY0019);
             }
             if items.is_empty() {
-                return Ok(StepOut::Nothing);
+                return Ok(None);
             }
             many = items;
             &many
@@ -1795,29 +1868,12 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
     };
 
     // Convert the step's node test to runtime NodeTest
-    let kept = arena.kept_step(step_id);
-    let node_test = match kept.and_then(|kept| kept.node_test.as_ref()) {
+    let node_test = match arena
+        .kept_step(step_id)
+        .and_then(|kept| kept.node_test.as_ref())
+    {
         Some(test) => Some(test.clone()),
-        None => step_to_node_test(step, ctx.static_context)?,
-    };
-
-    // A first predicate that selects by position keeps one item of each run.
-    // With one context node there is one run, so `[n]` needs only the first
-    // `n` items the axis yields, in axis order: the axis stops there. (It
-    // raises no error a later node could have raised: the only one is
-    // XPTY0019, for an atomic input, refused above.)
-    let computed;
-    let shapes = match kept {
-        Some(kept) => &kept.shapes,
-        None => {
-            computed = PredicateShapes::of(arena, &step.predicates);
-            &computed
-        }
-    };
-    let first = shapes.get(0);
-    let limit = match first {
-        Some(Positional::At(n)) if nodes.len() == 1 => Some(n),
-        _ => None,
+        None => step_to_node_test(step, static_context)?,
     };
 
     // Apply axis iterator. It reads the static context only to test a node:
@@ -1825,26 +1881,33 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
     // name table alone, which allocates nothing, and one that reads the schema
     // set a copy of the whole.
     let xpath_ctx = if node_test.as_ref().is_none_or(NodeTest::reads_only_names) {
-        XPathContext::new(ctx.static_context.names)
+        XPathContext::new(static_context.names)
     } else {
-        ctx.static_context.clone()
+        static_context.clone()
     };
     // The runtime node test carries the whole kind test — for `element(N, T)`
     // and `attribute(N, T)` the TypeName and the nilled clause too (XPath 2.0
-    // §2.5.4.3, §2.5.4.5) — so the predicates below see only the nodes the
-    // whole test selects.
+    // §2.5.4.3, §2.5.4.5) — so the predicates see only the nodes the whole
+    // test selects.
+    let sink = sink(nodes.len());
     let base_iter = SliceNodeIterator {
         items: nodes,
         index: None,
     };
-    if step.predicates.is_empty() {
-        return apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, sink)
-            .map(StepOut::Drained);
-    }
-    let stepped = apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, RunsSink { limit })?;
+    apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, sink).map(Some)
+}
 
-    // Each run is moved out of the step's items, not copied; with a
-    // positional first predicate only its one item is.
+/// The predicates of a step over the runs its axis gave: each run is filtered
+/// apart, its items moved out of the step's items, not copied; with a
+/// positional first predicate only its one item is.
+fn filter_runs<N: DomNavigator>(
+    arena: &AstArena,
+    predicates: &[AstNodeId],
+    shapes: &PredicateShapes,
+    stepped: AxisStepItems<N>,
+    ctx: &mut DynamicContext<'_, N>,
+) -> Result<Vec<XmlItem<N>>, XPathError> {
+    let first = shapes.get(0);
     let AxisStepItems { items, run_starts } = stepped;
     let total = items.len();
     let mut result = Vec::with_capacity(match first {
@@ -1858,7 +1921,7 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
         let Some(shape) = first else {
             result.extend(eval_predicates(
                 arena,
-                &step.predicates,
+                predicates,
                 shapes,
                 0,
                 ctx,
@@ -1872,12 +1935,12 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
         let Some(item) = picked else {
             continue;
         };
-        if step.predicates.len() == 1 {
+        if predicates.len() == 1 {
             result.push(item);
         } else {
             result.extend(eval_predicates(
                 arena,
-                &step.predicates,
+                predicates,
                 shapes,
                 1,
                 ctx,
@@ -1885,7 +1948,7 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
             )?);
         }
     }
-    Ok(StepOut::Filtered(result))
+    Ok(result)
 }
 
 /// What an axis step gave.
