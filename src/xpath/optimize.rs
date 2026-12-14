@@ -41,14 +41,15 @@ pub(crate) enum Form {
 /// would not fit in memory.
 const CHILDREN_DONE: u32 = 1 << 31;
 
-/// Decide what the handlers of the tree under `root` can skip, and install
-/// it in `arena`.
+/// Decide what the handlers of the tree under `root` can skip, install it in
+/// `arena`, and return the node an evaluation of the whole expression can
+/// start at: `root`, or the target of its forward.
 ///
 /// The walk keeps an explicit stack and visits children before their parent,
 /// so neither a deeply nested expression nor a long path recurses here. A node
 /// reached a second time is not walked again; a tree the parser built has no
 /// such node.
-pub(crate) fn optimize(arena: &mut AstArena, root: AstNodeId) {
+pub(crate) fn optimize(arena: &mut AstArena, root: AstNodeId) -> AstNodeId {
     let len = arena.len();
     let mut forms = vec![Form::Plain; len];
     let mut entered = vec![false; len];
@@ -72,7 +73,9 @@ pub(crate) fn optimize(arena: &mut AstArena, root: AstNodeId) {
         stack.push(entry | CHILDREN_DONE);
         children(arena.get(entry), &mut stack);
     }
+    let entry = effective(&forms, root);
     arena.set_forms(forms);
+    entry
 }
 
 /// The node `id` evaluates to: the target of its forward, or itself.
@@ -90,6 +93,20 @@ fn decide(arena: &AstArena, id: AstNodeId, forms: &[Form]) -> Form {
         // mode (only two or more items are refused in XPath 1.0).
         AstNode::Expr(expr) if expr.items.len() == 1 => {
             Form::Forward(effective(forms, expr.items[0]))
+        }
+        // `eval_path_expr` evaluates a relative path of one primary as that
+        // primary, its value made canonical by `XPathValue::from_sequence`.
+        // The context item and a literal are never a `Sequence`, so for them
+        // that is no change, in every mode and context: an atomic context item
+        // is the value of `.`, a missing one raises XPDY0002 in `.` itself. A
+        // variable, a call or a cast can give a vector of one item or none, and
+        // keep the path; so does a bare step, which needs the path's origin.
+        AstNode::PathExpr(path) if !path.is_absolute && path.steps.len() == 1 => {
+            let target = effective(forms, path.steps[0]);
+            match arena.get(target) {
+                AstNode::ContextItem(_) | AstNode::Value(_) => Form::Forward(target),
+                _ => Form::Plain,
+            }
         }
         _ => Form::Plain,
     }

@@ -114,6 +114,11 @@ pub struct XPathExpr {
     arena: AstArena,
     /// Root node ID of the expression
     root: AstNodeId,
+    /// The node an evaluation starts at: the root, or the node it is found to
+    /// evaluate to below wrappers that change nothing (see
+    /// [`super::optimize`]). Valid because the arena of an `XPathExpr` is
+    /// never changed after compiling.
+    entry: AstNodeId,
     /// Source span of the entire expression
     span: SourceSpan,
     /// Total number of variable slots needed
@@ -183,6 +188,30 @@ impl XPathExpr {
         ctx: &XPathContext<'_>,
         vars: &[&str],
     ) -> Result<Self, XPathError> {
+        Self::compile_bound(expr, ctx, vars, true)
+    }
+
+    /// [`compile_with_vars`](Self::compile_with_vars) without deciding what
+    /// the handlers can skip: every node plain, the expression entered at its
+    /// root, as a tree built by hand is evaluated. Tests compare its results
+    /// with the compiled expression's.
+    #[cfg(test)]
+    pub(crate) fn compile_unoptimized(
+        expr: &str,
+        ctx: &XPathContext<'_>,
+        vars: &[&str],
+    ) -> Result<Self, XPathError> {
+        Self::compile_bound(expr, ctx, vars, false)
+    }
+
+    /// Parse, bind and analyze `expr`, then, with `optimize`, decide what the
+    /// handlers of its tree can skip.
+    fn compile_bound(
+        expr: &str,
+        ctx: &XPathContext<'_>,
+        vars: &[&str],
+        optimize: bool,
+    ) -> Result<Self, XPathError> {
         // Parse the expression using the mode from context (ParseError → XPathError via From)
         let parsed = if ctx.mode() == super::XPathMode::XPath20 {
             parse(expr)?
@@ -236,12 +265,17 @@ impl XPathExpr {
         // function-call inventory in a single post-bind walk.
         let deps = analyze(&arena, root, ctx, external_slot_count);
         crate::xpath::eval::keep_steps(&mut arena);
-        crate::xpath::optimize::optimize(&mut arena, root);
+        let entry = if optimize {
+            crate::xpath::optimize::optimize(&mut arena, root)
+        } else {
+            root
+        };
 
         Ok(Self {
             source: expr.to_string(),
             arena,
             root,
+            entry,
             span,
             var_slots,
             external_vars,
@@ -253,6 +287,12 @@ impl XPathExpr {
     #[cfg(test)]
     pub(crate) fn root(&self) -> AstNodeId {
         self.root
+    }
+
+    /// The id of the node an evaluation starts at.
+    #[cfg(test)]
+    pub(crate) fn entry(&self) -> AstNodeId {
+        self.entry
     }
 
     /// Get the original source expression.
@@ -853,7 +893,15 @@ impl<'expr, 'ctx> XPathEvaluator<'expr, 'ctx> {
         setup(dyn_ctx);
 
         // Evaluate the expression
-        let result = eval_node(&self.expr.arena, self.expr.root, dyn_ctx);
+        // The entry is the root, or what compiling found the root evaluates
+        // to; the arena of an `XPathExpr` does not change, so that decision
+        // still holds.
+        debug_assert!(
+            self.expr.entry == self.expr.root
+                || self.expr.arena.form(self.expr.root)
+                    == crate::xpath::optimize::Form::Forward(self.expr.entry)
+        );
+        let result = eval_node(&self.expr.arena, self.expr.entry, dyn_ctx);
         if let Some(warnings) = self.warnings {
             dyn_ctx.move_warnings_to(&mut warnings.borrow_mut());
         }

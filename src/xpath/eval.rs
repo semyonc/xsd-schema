@@ -209,7 +209,11 @@ pub fn eval_node<N: DomNavigator>(
 
         AstNode::Quantified(quant_node) => eval_quantified_expression(arena, quant_node, ctx),
 
-        AstNode::PathExpr(path_expr) => eval_path_expr(arena, path_expr, ctx),
+        AstNode::PathExpr(path_expr) => match arena.form(id) {
+            // A path of one primary whose value is already canonical.
+            Form::Forward(target) => eval_node(arena, target, ctx),
+            Form::Plain => eval_path_expr(arena, path_expr, ctx),
+        },
 
         AstNode::FilterExpr(filter_expr) => eval_filter_expr(arena, id, filter_expr, ctx),
 
