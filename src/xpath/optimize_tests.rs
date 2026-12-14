@@ -2051,9 +2051,7 @@ fn typed_attribute_comparisons_agree_with_and_without_the_decisions() {
             }
         }
     }
-    sources.extend(
-        ["n/@k = 1", "n[@k = 1]", "n[@k = 2]", "count(n[@k > 0])"].map(String::from),
-    );
+    sources.extend(["n/@k = 1", "n[@k = 1]", "n[@k = 2]", "count(n[@k > 0])"].map(String::from));
     let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
     let compared = differential(&schema_set.name_table, &doc.create_navigator(), &sources);
     assert!(compared > 0);
