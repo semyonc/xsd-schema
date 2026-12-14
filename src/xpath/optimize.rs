@@ -185,8 +185,10 @@ fn path_arg(call: &FunctionCallNode) -> Option<PathArg> {
 }
 
 /// Whether the last step of `path` can drain into a consumer, or stop at its
-/// first item for one that needs no more: an axis step with no predicate,
-/// whose result the evaluator's own order rules
+/// first item for one that needs no more: an axis step with no predicate, or
+/// with one that is evaluated on each candidate as the axis gives it
+/// (`eval::filters_in_place`; the consumer then gets the survivors), whose
+/// result the evaluator's own order rules
 /// (`axis_step_keeps_document_order` over the shape the steps before it
 /// give, a descendant pair as the one step it runs) find in document order
 /// without duplicates. Then the path's value is exactly that step's items, as
@@ -219,7 +221,9 @@ fn last_step_drains(arena: &AstArena, path: &PathExprNode, forms: &[Form]) -> bo
                 let axis = axis.unwrap_or(step.axis);
                 let ordered = axis_step_keeps_document_order(axis, shape);
                 if last {
-                    return ordered && step.predicates.is_empty();
+                    return ordered
+                        && (step.predicates.is_empty()
+                            || crate::xpath::eval::filters_in_place(arena, id));
                 }
                 shape = axis_step_result_shape(axis, shape, ordered || normalize);
             }

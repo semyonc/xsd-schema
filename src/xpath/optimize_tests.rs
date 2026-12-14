@@ -2121,7 +2121,23 @@ fn typed_attribute_comparisons_agree_with_and_without_the_decisions() {
             }
         }
     }
-    sources.extend(["n/@k = 1", "n[@k = 1]", "n[@k = 2]", "count(n[@k > 0])"].map(String::from));
+    sources.extend(
+        [
+            "n/@k = 1",
+            "n[@k = 1]",
+            "n[@k = 2]",
+            "count(n[@k > 0])",
+            "n[@k > 1]",
+            "n[. > 2]",
+            "n[@k]",
+            "n[data(.) = 3]",
+            "n[@k = 2][1]",
+            "n[@k > 0][last()]",
+            "exists(n[@k = 2])",
+            "count(n[@k != 1])",
+        ]
+        .map(String::from),
+    );
     let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
     let compared = differential(&schema_set.name_table, &doc.create_navigator(), &sources);
     assert!(compared > 0);
@@ -2221,6 +2237,12 @@ fn duplicate_attributes_agree_with_and_without_the_decisions() {
         sources.push(format!("count(@{name})"));
         sources.push(format!("(@{name})[2]"));
         sources.push(format!("count(e[@{name} = '2'])"));
+        sources.push(format!("e[@{name} = '2']"));
+        sources.push(format!("e[@{name} > 1]"));
+        sources.push(format!("e[@{name} = 2][1]"));
+        sources.push(format!("e[@{name} != 1][last()]"));
+        sources.push(format!("exists(e[@{name} = 1])"));
+        sources.push(format!("empty(e[@{name} = 3])"));
         for op in ["=", "!=", "<", "<=", ">", ">="] {
             for literal in ["'1'", "'2'", "1", "2"] {
                 sources.push(format!("@{name} {op} {literal}"));
@@ -2254,6 +2276,14 @@ fn attribute_comparisons_under_a_collation_with_a_sort_key_agree() {
         "count(//e[@n > 1])",
         "for $i in 1 to 4 return count(//e[@v = 'a'])",
         slots.as_str(),
+        "e[@v = 'a']",
+        "e[@v = 'a' or @v = 'b']",
+        "e[@v = ('a', 'b')]",
+        "e[string(@v) = 'a']",
+        "e[@v = 'a'][1]",
+        "e[@v != 'a'][last()]",
+        "exists(e[@v = 'A'])",
+        "empty(//e[@v = 'c'])",
     ];
     let names = NameTable::new();
     let bump = bumpalo::Bump::new();
@@ -2271,5 +2301,196 @@ fn attribute_comparisons_under_a_collation_with_a_sort_key_agree() {
     assert!(compared > 0);
     let doc = roxmltree::Document::parse(XML).unwrap();
     let compared = differential_under(&names, &RoXmlNavigator::new(&doc), &sources, &collations);
+    assert!(compared > 0);
+}
+
+// ============================================================================
+// Predicates evaluated in place
+// ============================================================================
+
+/// Orders whose quantities raise on the first, a middle and the last item
+/// (`o` 2, 3, 4), nested items, a namespaced item, an order without items.
+const LOCAL_DOC: &str = r#"<r xmlns:a="urn:a"><o id="1"><i q="5" s="P1"/><i q="15" s="P2"/><i q="25" s="P3"/></o><o id="2"><i q="x" s="P1"/><i q="20"/><i q="30" s="P2"/></o><o id="3"><i q="40"/><i q="y"/><i q="2" s="P3"/></o><o id="4"><i q="7"/><i q="8"/><i q="z"/></o><o id="5"><i q="11"><i q="12"/><i q="13" s="P1"/></i><a:i q="14"/></o><o id="6"/></r>"#;
+
+/// Predicates that are evaluated on each candidate as the axis gives it, and
+/// the shapes around them that are not.
+const LOCAL_SOURCES: &[&str] = &[
+    // One local predicate: a comparison of an attribute with a literal,
+    // others, a numeric value (compared with the position), a node test.
+    "i[@q > 10]",
+    "i[@q = '15']",
+    "i[@q != 5]",
+    "i[@s]",
+    "i[not(@s)]",
+    "i[@q > 10 and @s]",
+    "i[@q > 10 or @s = 'P1']",
+    "i[@q - 4]",
+    "i[number(@q) idiv 10]",
+    "i[count(@*)]",
+    "i[string(@s) = 'P1']",
+    "i[contains(@s, '2')]",
+    "i[@s < 'P2']",
+    "i[. is ../i[1]]",
+    "i[$x]",
+    "i[@q > $x]",
+    "i[i]",
+    "i[i/@q > 12]",
+    "@q[. > 10]",
+    "@*[. = 'P1']",
+    "self::*[@q > 10]",
+    // Consumers of a last step with one local predicate.
+    "count(i[@q > 10])",
+    "exists(i[@q > 10])",
+    "empty(i[@q > 10])",
+    "exists(i[@q > 100])",
+    "count(//i[@q > 10])",
+    "exists(//i[@s = 'P2'])",
+    "empty(o/i[@q = 'x'])",
+    "boolean(i[@q > 10])",
+    "not(i[@q > 10])",
+    // Several input nodes, steps after it.
+    "o/i[@q > 10]",
+    "//i[@q > 10]",
+    "//o[@id > 2]/i",
+    "i[@q > 10]/@s",
+    "i[@q > 10]/..",
+    "i[@q > 10]/following-sibling::i[1]",
+    "o[@id > 1]/i[@q > 10]",
+    // Reverse axes.
+    "i[last()]/preceding-sibling::i[@q > 10]",
+    "i[last()]/preceding-sibling::i[@q > 10][1]",
+    "ancestor-or-self::*[@id]",
+    "ancestor::*[@id > 1][1]",
+    "preceding::i[@q > 10]",
+    "preceding::i[@q > 10][1]",
+    // Positional predicates before and after a local one; several.
+    "i[@q > 10][1]",
+    "i[@q > 10][2]",
+    "i[@q > 10][last()]",
+    "i[@q > 10][position() < 3]",
+    "i[@q > 10][@s]",
+    "i[@q > 10][@s][1]",
+    "i[1][@q > 10]",
+    "i[last()][@q > 10]",
+    "o/i[@q > 10][1]",
+    "o/i[@q > 10][last()]",
+    "o/i[@q > 10][@s]",
+    "//i[@q > 10][1]",
+    "count(o/i[@q > 10][1])",
+    "exists(i[@q > 10][1])",
+    // Not in place: the focus read, nested predicates, a filter expression.
+    "i[position() > 1]",
+    "i[last() - 1]",
+    "i[position() = last()]",
+    "o[i[@q > 10]]",
+    "o[count(i[@q > 10]) > 1]",
+    "o[i[@q > 10][1]]",
+    "(o/i)[@q > 10]",
+    "(i)[@q > 10][1]",
+    // Variables and bindings around it.
+    "for $o in o return $o/i[@q > 10]",
+    "some $i in i[@q > 10] satisfies $i/@s",
+    "every $i in i[@q > 10] satisfies $i/@q > 10",
+    "i[@q > 10] | i[@s]",
+];
+
+#[test]
+fn local_predicates_agree_with_and_without_the_decisions() {
+    on_both_navigators(LOCAL_DOC, LOCAL_SOURCES);
+    // A buffer document over another name table: the names are compared by
+    // their text.
+    let names = NameTable::new();
+    let doc_names = NameTable::new();
+    doc_names.add("zzz");
+    let bump = bumpalo::Bump::new();
+    let buffer =
+        BufferDocumentBuilder::new(&bump, &doc_names, None, BufferDocumentOptions::default())
+            .unwrap()
+            .build_bytes(LOCAL_DOC.as_bytes())
+            .unwrap();
+    let compared = differential(
+        &names,
+        &BufferDocNavigator::new(&buffer, buffer.root()),
+        LOCAL_SOURCES,
+    );
+    assert!(compared > 0);
+}
+
+/// A host's function in a predicate can read every field of the focus, the
+/// size of the run included: such a predicate is not evaluated in place,
+/// whether the call is the predicate or inside it, and gives what it gave.
+#[test]
+fn a_host_function_in_a_predicate_sees_the_whole_focus() {
+    use crate::types::sequence::SequenceType;
+    use crate::xpath::functions::{DynamicFunctionSignature, FunctionSet};
+    type Nav = RoXmlNavigator<'static>;
+    const EXT: &str = "urn:x-test:ext";
+
+    let xml: &'static str = LOCAL_DOC;
+    let doc: &'static roxmltree::Document<'static> =
+        Box::leak(Box::new(roxmltree::Document::parse(xml).unwrap()));
+    let mut functions: FunctionSet<Nav> = FunctionSet::with_builtins();
+    functions.register(
+        DynamicFunctionSignature::new(EXT, "focus", vec![], SequenceType::string()),
+        |ctx, _| {
+            Ok(XPathValue::from_atomic(XmlValue::string(format!(
+                "{}/{}",
+                ctx.context_position, ctx.context_size
+            ))))
+        },
+    );
+    let names = NameTable::new();
+    let mut namespaces = NamespaceContextSnapshot::default();
+    namespaces.bindings.push((names.add("ext"), names.add(EXT)));
+    let ctx = XPathContext::new(&names)
+        .with_namespaces(namespaces)
+        .with_function_catalog(&functions);
+    let root = RoXmlNavigator::new(doc);
+    let orders = XPathExpr::compile_unoptimized("//o", &ctx, &[])
+        .unwrap()
+        .evaluator(&ctx)
+        .run_with_node(root.clone())
+        .unwrap()
+        .into_vec();
+    let sources = [
+        "i[ext:focus() = '2/3']",
+        "i[@q > 10 and ext:focus() = '3/3']",
+        "i[ends-with(ext:focus(), '/3')]",
+        "count(i[ext:focus() = '1/3'])",
+        "exists(i[ext:focus() = '3/3'])",
+        "i[ext:focus() = '2/3'][1]",
+    ];
+    let mut compared = 0;
+    for source in sources {
+        let optimized = XPathExpr::compile(source, &ctx).unwrap();
+        let plain = XPathExpr::compile_unoptimized(source, &ctx, &[]).unwrap();
+        for order in orders.iter().chain([&XmlItem::Node(root.clone())]) {
+            let XmlItem::Node(node) = order else {
+                unreachable!()
+            };
+            let run = |expr: &XPathExpr| {
+                expr.evaluator(&ctx)
+                    .run_with_node_and_setup(Some(node.clone()), |eval| {
+                        eval.context().set_function_evaluator(Some(&functions));
+                    })
+                    .map(|value| items_shown(&value))
+                    .map_err(|error| error.to_string())
+            };
+            assert_eq!(run(&optimized), run(&plain), "{source}");
+            compared += 1;
+        }
+    }
+    // The run of `o` 1 has three items: the second is selected by its focus.
+    let first = XPathExpr::compile("count(i[ext:focus() = '2/3'])", &ctx).unwrap();
+    let XmlItem::Node(o1) = &orders[0] else {
+        unreachable!()
+    };
+    let count = first
+        .evaluator(&ctx)
+        .run_with_node_and_setup(Some(o1.clone()), |eval| {
+            eval.context().set_function_evaluator(Some(&functions));
+        })
+        .unwrap();
+    assert!(items_shown(&count).contains("Integer(1)"));
     assert!(compared > 0);
 }

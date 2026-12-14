@@ -1457,6 +1457,15 @@ fn eval_path<N: DomNavigator, E: PathEnd<N>>(
                     Some(node) => StepInput::One(node),
                     None => StepInput::Many(current_nodes),
                 };
+                // The last step, with one predicate evaluated in place and a
+                // result that needs no sort, gives its survivors to the end.
+                if E::SURVIVORS
+                    && step_idx + 1 == step_count
+                    && already_ordered
+                    && last_step_in_place(arena, step_id, path_step, ctx)
+                {
+                    return filter_into_end(arena, step_id, path_step, axis, input, ctx, end);
+                }
                 // The last step, with no predicate and a result that needs no
                 // sort, gives its items straight to the path's end.
                 if step_idx + 1 == step_count && path_step.predicates.is_empty() && already_ordered
@@ -1736,26 +1745,104 @@ fn attr_literal<N: DomNavigator>(
     number: bool,
     ctx: &mut DynamicContext<'_, N>,
 ) -> Result<Option<bool>, XPathError> {
-    if ctx.static_context.xpath10_compatibility()
-        || ctx.static_context.default_collation_uri().is_some()
-    {
+    if !attr_literal_applies(ctx.static_context) {
         return Ok(None);
     }
     let Some(XmlItem::Node(node)) = &ctx.context_item else {
         return Ok(None);
     };
-    let Some(test) = arena
-        .kept_step(step)
-        .filter(|kept| kept.exact_attribute)
-        .and_then(|kept| kept.node_test.as_ref())
-        .and_then(exact_attribute_name)
-        .and_then(|name| ResolvedNameTest::resolve(name, ctx.static_context.names))
-    else {
+    let Some(plan) = AttrLiteralPlan::of(arena, bin_op, step, number, ctx.static_context) else {
         return Ok(None);
     };
+    let node = node.clone();
+    attr_literal_at(arena, &plan, node, ctx)
+}
+
+/// What a [`Form::AttrLiteral`] comparison reads of the tree alone, read once
+/// for an evaluation, or for all the candidates of a step whose predicate it
+/// is: the attribute's name resolved, the literal under its wrappers, and the
+/// double it is promoted to when it is exactly one.
+struct AttrLiteralPlan<'a, 'n> {
+    bin_op: &'a crate::xpath::ast::BinaryOpNode,
+    test: ResolvedNameTest<'n>,
+    literal: Option<(AstNodeId, &'a ValueNode)>,
+    double: Option<f64>,
+}
+
+impl<'a, 'n> AttrLiteralPlan<'a, 'n> {
+    /// The plan of the comparison `bin_op` whose attribute step is `step`, or
+    /// `None` when the name does not resolve in `context`'s name table.
+    fn of(
+        arena: &'a AstArena,
+        bin_op: &'a crate::xpath::ast::BinaryOpNode,
+        step: AstNodeId,
+        number: bool,
+        context: &XPathContext<'n>,
+    ) -> Option<Self> {
+        let test = arena
+            .kept_step(step)
+            .filter(|kept| kept.exact_attribute)
+            .and_then(|kept| kept.node_test.as_ref())
+            .and_then(exact_attribute_name)
+            .and_then(|name| ResolvedNameTest::resolve(name, context.names))?;
+        let literal = literal_operand(arena, bin_op.right);
+        // The literal as the double it is promoted to (NaN: `!=` holds,
+        // nothing else does).
+        let double = match literal.and_then(|(id, _)| arena.literal(id)) {
+            Some(NumericLiteral::Double(d)) if number => Some(*d),
+            Some(NumericLiteral::Integer(i)) if number => i64::try_from(i).ok().map(|n| n as f64),
+            _ => None,
+        };
+        Some(AttrLiteralPlan {
+            bin_op,
+            test,
+            literal,
+            double,
+        })
+    }
+
+    /// The plan of the predicate `predicate` when it is a [`Form::AttrLiteral`]
+    /// comparison that applies in `context` ([`attr_literal_applies`]).
+    fn of_predicate(
+        arena: &'a AstArena,
+        predicate: AstNodeId,
+        context: &XPathContext<'n>,
+    ) -> Option<Self> {
+        let target = match arena.form(predicate) {
+            Form::Forward(target) => target,
+            _ => predicate,
+        };
+        match (arena.form(target), arena.try_get(target)) {
+            (Form::AttrLiteral { step, number }, Some(AstNode::BinaryOp(bin_op)))
+                if attr_literal_applies(context) =>
+            {
+                Self::of(arena, bin_op, step, number, context)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether [`attr_literal`] can apply in `context`: outside XPath 1.0
+/// compatibility mode, under the codepoint default collation.
+fn attr_literal_applies(context: &XPathContext<'_>) -> bool {
+    !context.xpath10_compatibility() && context.default_collation_uri().is_none()
+}
+
+/// [`attr_literal`] from the node `node`, the context checked and the plan
+/// read: the one comparison of an attribute of `node` with the literal, or
+/// `None`, having evaluated nothing.
+#[inline(never)]
+fn attr_literal_at<N: DomNavigator>(
+    arena: &AstArena,
+    plan: &AttrLiteralPlan<'_, '_>,
+    node: N,
+    ctx: &mut DynamicContext<'_, N>,
+) -> Result<Option<bool>, XPathError> {
+    let bin_op = plan.bin_op;
     let mut walk = ExactAttributeIterator {
-        nav: Some(node.clone()),
-        test,
+        nav: Some(node),
+        test: plan.test,
         found: 0,
     };
     // No attribute: the empty sequence, which no general comparison holds for.
@@ -1781,7 +1868,7 @@ fn attr_literal<N: DomNavigator>(
         true,
         BinaryOpKind::GeneralEq | BinaryOpKind::GeneralNe,
         Some((_, ValueNode::String(text))),
-    ) = (untyped, bin_op.kind, literal_operand(arena, bin_op.right))
+    ) = (untyped, bin_op.kind, plan.literal)
     {
         let equal = attribute.value_ref() == text.as_str();
         return Ok(Some(equal == (bin_op.kind == BinaryOpKind::GeneralEq)));
@@ -1791,18 +1878,13 @@ fn attr_literal<N: DomNavigator>(
     if let (
         true,
         Some((literal, ValueNode::Integer(_) | ValueNode::Decimal(_) | ValueNode::Double(_))),
-    ) = (untyped, literal_operand(arena, bin_op.right))
+    ) = (untyped, plan.literal)
     {
         let text = attribute.value_ref();
-        // The literal as the double it is promoted to (NaN: `!=` holds,
-        // nothing else does).
-        let kept = match arena.literal(literal) {
-            Some(NumericLiteral::Double(d)) if number => Some(*d),
-            Some(NumericLiteral::Integer(i)) if number => i64::try_from(i).ok().map(|n| n as f64),
-            _ => None,
-        };
-        if let Some(number) = kept {
-            let Some(d) = crate::xpath::cast::parse_xsd_double(&text) else {
+        if let Some(number) = plan.double {
+            let Some(d) =
+                digits_value(&text).or_else(|| crate::xpath::cast::parse_xsd_double(&text))
+            else {
                 return Err(XPathError::invalid_cast_value(text.as_ref(), "xs:double"));
             };
             return Ok(Some(match bin_op.kind {
@@ -1853,6 +1935,20 @@ fn attr_literal<N: DomNavigator>(
         kind => general_compare(kind, left, right, ctx)?,
     };
     Ok(Some(result))
+}
+
+/// The value of `text` when it is one to fifteen decimal digits and nothing
+/// else: the integer they write, which a double holds exactly, so it is the
+/// value the cast to `xs:double` gives. `None` for any other text.
+fn digits_value(text: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > 15 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let value = bytes
+        .iter()
+        .fold(0u64, |value, digit| value * 10 + u64::from(digit - b'0'));
+    Some(value as f64)
 }
 
 /// The attributes of one node that an exact name test names, in the order the
@@ -2108,19 +2204,100 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
         );
     }
 
-    // A first predicate that selects by position keeps one item of each run.
-    // With one context node there is one run, so `[n]` needs only the first
-    // `n` items the axis yields, in axis order: the axis stops there. (It
-    // raises no error a later node could have raised: the only one is
-    // XPTY0019, for an atomic input, refused before the axis runs.)
-    let computed;
-    let shapes = match arena.kept_step(step_id) {
-        Some(kept) => &kept.shapes,
-        None => {
-            computed = PredicateShapes::of(arena, &step.predicates);
-            &computed
-        }
+    // A step compiling did not keep (a tree edited by hand).
+    let Some(kept) = arena.kept_step(step_id) else {
+        return filter_unkept_step(arena, step_id, step, axis, input, ctx).map(|filtered| {
+            match filtered {
+                Some(items) => StepOut::Filtered(items),
+                None => StepOut::Nothing,
+            }
+        });
     };
+    Ok(
+        match step_runs(arena, step_id, step, axis, input, kept, ctx)? {
+            Some(stepped) => StepOut::Filtered(filter_runs(
+                arena,
+                &step.predicates,
+                &kept.shapes,
+                stepped,
+                ctx,
+            )?),
+            None => StepOut::Nothing,
+        },
+    )
+}
+
+/// The runs of a kept step with predicates over its input, for
+/// [`filter_runs`]; `None` when the input is empty and the axis did not run.
+///
+/// A predicate evaluated in place ([`InPlace`]) gives its survivors, without
+/// run starts: they are what the step keeps. Otherwise the axis's items are
+/// collected with the starts of their runs. A first predicate that selects
+/// by position keeps one item of each run. With one context node there is
+/// one run, so `[n]` needs only the first `n` items the axis yields, in axis
+/// order: the axis stops there. (It raises no error a later node could have
+/// raised: the only one is XPTY0019, for an atomic input, refused before the
+/// axis runs.)
+///
+/// Never inlined: it returns before any predicate but one evaluated in place
+/// runs, so its frame is not on the recursion of an expression nested in a
+/// predicate.
+#[inline(never)]
+fn step_runs<N: DomNavigator>(
+    arena: &AstArena,
+    step_id: AstNodeId,
+    step: &PathStepNode,
+    axis: Axis,
+    input: StepInput<N>,
+    kept: &KeptStep,
+    ctx: &mut DynamicContext<'_, N>,
+) -> Result<Option<AxisStepItems<N>>, XPathError> {
+    if in_place_applies(kept, step, ctx) {
+        let predicate = step.predicates[0];
+        let static_context = ctx.static_context;
+        let filter = FilterSink {
+            arena,
+            predicate,
+            ctx,
+            survivors: KeepAll::default(),
+        };
+        let filter = move |_| filter;
+        return Ok(
+            run_axis(arena, step_id, step, axis, input, static_context, filter)?.map(|kept| {
+                AxisStepItems {
+                    items: kept.into_vec(),
+                    run_starts: Vec::new(),
+                }
+            }),
+        );
+    }
+    let first = kept.shapes.get(0);
+    let runs = |inputs: usize| RunsSink {
+        limit: match first {
+            Some(Positional::At(n)) if inputs == 1 => Some(n),
+            _ => None,
+        },
+    };
+    run_axis(arena, step_id, step, axis, input, ctx.static_context, runs)
+}
+
+/// The items a step with predicates keeps when compiling did not keep the
+/// step (a tree edited by hand): its runs collected, then filtered, its
+/// positional predicates read from the tree here; `None` when the input is
+/// empty and the axis did not run.
+///
+/// Never inlined: out of the frame of [`eval_axis_step`], which nested
+/// evaluations of kept steps pass through.
+#[inline(never)]
+fn filter_unkept_step<N: DomNavigator>(
+    arena: &AstArena,
+    step_id: AstNodeId,
+    step: &PathStepNode,
+    axis: Axis,
+    input: StepInput<N>,
+    ctx: &mut DynamicContext<'_, N>,
+) -> Result<Option<Vec<XmlItem<N>>>, XPathError> {
+    let shapes = PredicateShapes::of(arena, &step.predicates);
     let first = shapes.get(0);
     let runs = |inputs: usize| RunsSink {
         limit: match first {
@@ -2128,14 +2305,10 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
             _ => None,
         },
     };
-    Ok(
-        match run_axis(arena, step_id, step, axis, input, ctx.static_context, runs)? {
-            Some(stepped) => {
-                StepOut::Filtered(filter_runs(arena, &step.predicates, shapes, stepped, ctx)?)
-            }
-            None => StepOut::Nothing,
-        },
-    )
+    match run_axis(arena, step_id, step, axis, input, ctx.static_context, runs)? {
+        Some(stepped) => filter_runs(arena, &step.predicates, &shapes, stepped, ctx).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// The axis of a step over its input, drained into the sink `sink` makes from
@@ -2145,7 +2318,9 @@ fn eval_axis_step<N: DomNavigator, S: AxisSink<N>>(
 /// Never inlined: its frame holds the node test, the context of the axis
 /// iterator and the iterator itself, and it returns before any predicate of
 /// the step runs, so that frame is not on the recursion of an expression
-/// nested in a predicate.
+/// nested in a predicate. (A predicate evaluated in place, [`InPlace`], runs
+/// inside it: such a predicate holds no other predicate, so the frame is on
+/// a path of nested evaluations at most once.)
 #[inline(never)]
 fn run_axis<N: DomNavigator, S: AxisSink<N>>(
     arena: &AstArena,
@@ -2221,9 +2396,74 @@ fn run_axis<N: DomNavigator, S: AxisSink<N>>(
     apply_axis_iterator(axis, node_test, xpath_ctx, base_iter, sink).map(Some)
 }
 
+/// A path's last step whose one predicate is evaluated in place
+/// ([`InPlace`]), its survivors given straight to the path's end `end`, none
+/// collected for a count or a test.
+///
+/// Never inlined: the predicate is evaluated from inside the frames of the
+/// axis, and this frame is the only one between them and the path.
+#[inline(never)]
+fn filter_into_end<N: DomNavigator, E: PathEnd<N>>(
+    arena: &AstArena,
+    step_id: AstNodeId,
+    step: &PathStepNode,
+    axis: Axis,
+    input: StepInput<N>,
+    ctx: &mut DynamicContext<'_, N>,
+    end: E,
+) -> Result<E::Output, XPathError> {
+    let predicate = step.predicates[0];
+    let static_context = ctx.static_context;
+    let sink = FilterSink {
+        arena,
+        predicate,
+        ctx,
+        survivors: end.survivors(),
+    };
+    let sink = move |_| sink;
+    Ok(
+        match run_axis(arena, step_id, step, axis, input, static_context, sink)? {
+            Some(output) => output,
+            None => E::of_value(XPathValue::empty()),
+        },
+    )
+}
+
+/// Whether the candidate `node`, at `position` in its run, passes the
+/// predicate `predicate`, evaluated in place ([`InPlace`]): a comparison of an
+/// attribute with a literal ([`Form::AttrLiteral`], its `plan` read once for
+/// the step) on the candidate itself, any other predicate with the candidate
+/// as the focus. The caller saved the focus, and puts it back.
+fn test_in_place<N: DomNavigator>(
+    arena: &AstArena,
+    predicate: AstNodeId,
+    plan: Option<&AttrLiteralPlan<'_, '_>>,
+    node: &N,
+    position: usize,
+    ctx: &mut DynamicContext<'_, N>,
+) -> Result<bool, XPathError> {
+    if let Some(plan) = plan {
+        if let Some(holds) = attr_literal_at(arena, plan, node.clone(), ctx)? {
+            return Ok(holds);
+        }
+    }
+    ctx.context_item = Some(XmlItem::Node(node.clone()));
+    ctx.context_position = position;
+    // The size of the run is not known yet: compiling proved that the
+    // predicate does not read it ([`InPlace`]).
+    ctx.context_size = 0;
+    let value = eval_node(arena, predicate, ctx)?;
+    predicate_holds(&value, position, ctx.static_context)
+}
+
 /// The predicates of a step over the runs its axis gave: each run is filtered
 /// apart, its items moved out of the step's items, not copied; with a
 /// positional first predicate only its one item is.
+///
+/// Items without run starts are the survivors of the one predicate of a step
+/// evaluated in place ([`step_runs`]), or no items at all: what the step
+/// keeps.
+#[inline(always)]
 fn filter_runs<N: DomNavigator>(
     arena: &AstArena,
     predicates: &[AstNodeId],
@@ -2233,6 +2473,9 @@ fn filter_runs<N: DomNavigator>(
 ) -> Result<Vec<XmlItem<N>>, XPathError> {
     let first = shapes.get(0);
     let AxisStepItems { items, run_starts } = stepped;
+    if run_starts.is_empty() {
+        return Ok(items);
+    }
     let total = items.len();
     let mut result = Vec::with_capacity(match first {
         Some(_) => run_starts.len(),
@@ -2655,11 +2898,189 @@ impl<N: DomNavigator> AxisSink<N> for RunsSink {
     }
 }
 
+/// The candidates of an axis tested against a step's first predicate as the
+/// axis gives them ([`InPlace`], [`test_in_place`]), the survivors handed to
+/// `survivors`. The focus the step was evaluated with is saved, and put back
+/// before anything is returned: the survivors, an error, or a stop.
+struct FilterSink<'s, 'c, N: DomNavigator, T> {
+    arena: &'s AstArena,
+    predicate: AstNodeId,
+    ctx: &'s mut DynamicContext<'c, N>,
+    survivors: T,
+}
+
+impl<N: DomNavigator, T: Survivors<N>> AxisSink<N> for FilterSink<'_, '_, N, T> {
+    type Output = T::Output;
+
+    fn drain<I: XmlNodeIterator<Navigator = N>>(
+        self,
+        iter: &mut I,
+    ) -> Result<T::Output, XPathError> {
+        let FilterSink {
+            arena,
+            predicate,
+            ctx,
+            mut survivors,
+        } = self;
+        let saved = (
+            ctx.context_item.take(),
+            ctx.context_position,
+            ctx.context_size,
+        );
+        let static_context = ctx.static_context;
+        let plan = AttrLiteralPlan::of_predicate(arena, predicate, static_context);
+        let mut previous = 0usize;
+        let drained = drain_axis(iter, |item, position| {
+            debug_assert!(
+                position.is_some(),
+                "an axis iterator must report its per-input-node position"
+            );
+            let position = position.unwrap_or(previous + 1);
+            previous = position;
+            let XmlItemRef::Node(node) = item else {
+                unreachable!("an axis gives nodes")
+            };
+            Ok(
+                if test_in_place(arena, predicate, plan.as_ref(), node, position, ctx)? {
+                    survivors.take(node)
+                } else {
+                    ControlFlow::Continue(())
+                },
+            )
+        });
+        (ctx.context_item, ctx.context_position, ctx.context_size) = saved;
+        let _drained_or_stopped = drained?;
+        Ok(survivors.finish())
+    }
+}
+
+/// What a [`FilterSink`] does with the candidates that pass.
+trait Survivors<N: DomNavigator> {
+    type Output;
+    /// Take a survivor; `Break` when no later one can change the output.
+    fn take(&mut self, node: &N) -> ControlFlow<()>;
+    fn finish(self) -> Self::Output;
+}
+
+/// Every survivor, gathered as [`CollectSink`] gathers items.
+struct KeepAll<N: DomNavigator> {
+    first: Option<XmlItem<N>>,
+    items: Vec<XmlItem<N>>,
+}
+
+impl<N: DomNavigator> Default for KeepAll<N> {
+    fn default() -> Self {
+        KeepAll {
+            first: None,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl<N: DomNavigator> Survivors<N> for KeepAll<N> {
+    type Output = Collected<N>;
+
+    fn take(&mut self, node: &N) -> ControlFlow<()> {
+        let item = XmlItem::Node(node.clone());
+        if !self.items.is_empty() {
+            self.items.push(item);
+        } else if let Some(one) = self.first.take() {
+            self.items.reserve(4);
+            self.items.push(one);
+            self.items.push(item);
+        } else {
+            self.first = Some(item);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn finish(self) -> Collected<N> {
+        match self.first {
+            Some(one) => Collected::One(one),
+            None if self.items.is_empty() => Collected::None,
+            None => Collected::Many(self.items),
+        }
+    }
+}
+
+/// Every survivor, as a path's value (not used: see [`PathEnd::SURVIVORS`]).
+struct KeepValue<N: DomNavigator>(KeepAll<N>);
+
+impl<N: DomNavigator> Survivors<N> for KeepValue<N> {
+    type Output = XPathValue<N>;
+
+    fn take(&mut self, node: &N) -> ControlFlow<()> {
+        self.0.take(node)
+    }
+
+    fn finish(self) -> XPathValue<N> {
+        match self.0.finish() {
+            Collected::None => XPathValue::empty(),
+            Collected::One(item) => XPathValue::Item(item),
+            Collected::Many(items) => XPathValue::from_sequence(items),
+        }
+    }
+}
+
+/// How many survivors, none kept.
+struct CountAll(usize);
+
+impl<N: DomNavigator> Survivors<N> for CountAll {
+    type Output = usize;
+
+    fn take(&mut self, _: &N) -> ControlFlow<()> {
+        self.0 += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn finish(self) -> usize {
+        self.0
+    }
+}
+
+/// Whether there is a survivor. Every candidate is still tested: a later
+/// one's predicate raises what it raises.
+struct AnyOf(bool);
+
+impl<N: DomNavigator> Survivors<N> for AnyOf {
+    type Output = bool;
+
+    fn take(&mut self, _: &N) -> ControlFlow<()> {
+        self.0 = true;
+        ControlFlow::Continue(())
+    }
+
+    fn finish(self) -> bool {
+        self.0
+    }
+}
+
+impl<N: DomNavigator> Collected<N> {
+    /// The items as a vector.
+    fn into_vec(self) -> Vec<XmlItem<N>> {
+        match self {
+            Collected::None => Vec::new(),
+            Collected::One(item) => vec![item],
+            Collected::Many(items) => items,
+        }
+    }
+}
+
 /// Where a path's value goes (see [`eval_path`]): the sink the path's last
-/// step drains into when it can, and what the end makes of a value the path
-/// finished another way.
+/// step drains into when it can, what the end makes of a value the path
+/// finished another way, and what it keeps of the survivors of a last step
+/// whose predicate is evaluated in place ([`filter_into_end`]).
 trait PathEnd<N: DomNavigator>: AxisSink<N> {
+    /// Whether a last step whose predicate is evaluated in place gives this
+    /// end its survivors as the axis gives them; when not, it gives its
+    /// items, collected as any step's. The value of a path does not: the
+    /// frame of [`eval_path`] for it is on every path of nested evaluations
+    /// through a predicate, and the branch that would give it survivors
+    /// makes that frame larger.
+    const SURVIVORS: bool;
+    type Survivors: Survivors<N, Output = Self::Output>;
     fn of_value(value: XPathValue<N>) -> Self::Output;
+    fn survivors(&self) -> Self::Survivors;
 }
 
 /// The path's value: the collector's items as the canonical `XPathValue`.
@@ -2681,8 +3102,15 @@ impl<N: DomNavigator> AxisSink<N> for ValueSink {
 }
 
 impl<N: DomNavigator> PathEnd<N> for ValueSink {
+    const SURVIVORS: bool = false;
+    type Survivors = KeepValue<N>;
+
     fn of_value(value: XPathValue<N>) -> XPathValue<N> {
         value
+    }
+
+    fn survivors(&self) -> KeepValue<N> {
+        KeepValue(KeepAll::default())
     }
 }
 
@@ -2703,8 +3131,15 @@ impl<N: DomNavigator> AxisSink<N> for CountSink {
 }
 
 impl<N: DomNavigator> PathEnd<N> for CountSink {
+    const SURVIVORS: bool = true;
+    type Survivors = CountAll;
+
     fn of_value(value: XPathValue<N>) -> usize {
         value.len()
+    }
+
+    fn survivors(&self) -> CountAll {
+        CountAll(0)
     }
 }
 
@@ -2729,8 +3164,15 @@ impl<N: DomNavigator> AxisSink<N> for FirstSink {
 }
 
 impl<N: DomNavigator> PathEnd<N> for FirstSink {
+    const SURVIVORS: bool = true;
+    type Survivors = AnyOf;
+
     fn of_value(value: XPathValue<N>) -> bool {
         !value.is_empty()
+    }
+
+    fn survivors(&self) -> AnyOf {
+        AnyOf(false)
     }
 }
 
@@ -2906,6 +3348,26 @@ fn eval_predicates<N: DomNavigator>(
     }
 
     Ok(items)
+}
+
+/// Whether an item at `position` passes a predicate whose value is `value`
+/// (XPath 2.0 §3.2.2): a number is compared with the position, any other value
+/// gives its effective boolean value (the XPath 1.0 rules in that language),
+/// as [`eval_predicates`] decides it.
+fn predicate_holds<N: DomNavigator>(
+    value: &XPathValue<N>,
+    position: usize,
+    context: &XPathContext<'_>,
+) -> Result<bool, XPathError> {
+    match value {
+        XPathValue::Item(XmlItem::Atomic(atomic)) if atomic.type_code.is_numeric() => {
+            // XPath 1.0 §2.4 and 2.0: exact comparison, no rounding
+            let num = crate::xpath::atomize::to_number(atomic);
+            Ok(!num.is_nan() && (position as f64) == num)
+        }
+        _ if ebv_is_xpath10(context) => effective_boolean_value_10(value),
+        _ => effective_boolean_value(value),
+    }
 }
 
 /// A predicate that selects by position alone, recognized in the tree so that
@@ -3094,6 +3556,140 @@ pub(crate) struct KeptStep {
     /// predicate: from one node it selects that node's attributes of the name
     /// by walking them ([`ExactAttributeIterator`]).
     exact_attribute: bool,
+    /// The step's first predicate can be evaluated on each candidate as the
+    /// axis gives it ([`InPlace`]); `None` in a tree evaluated as written.
+    in_place: Option<InPlace>,
+}
+
+/// What compiling proved of a path step's first predicate that lets it be
+/// evaluated on each candidate while the axis stands on it, the candidate
+/// kept only if it passes ([`FilterSink`]), instead of over the run of
+/// candidates the axis gave each input node, collected first:
+///
+/// - it is not one of the [`Positional`] shapes, which select from the run;
+/// - in its own focus it calls neither `fn:position()` nor `fn:last()`, nor a
+///   function that is not a built-in (which can read every field of the
+///   focus): the size of the run is not known while the axis runs, and its
+///   position is (a number the predicate gives is compared with it);
+/// - it holds no path step and no filter expression with predicates of their
+///   own: the predicate is evaluated from inside the frames of the axis, and
+///   so those frames are on a path of nested evaluations at most once.
+///
+/// Only a step with one predicate is evaluated in place: its survivors are
+/// what the step keeps, and the predicate is evaluated on the candidates in
+/// the order it was over the runs collected.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InPlace {
+    /// The predicate holds a function call. A host's function evaluator can
+    /// intercept even a built-in and read the context size, which is not known
+    /// in place: with one, the step's runs are collected as before.
+    calls: bool,
+}
+
+/// The [`InPlace`] facts of the first of `predicates`, or `None` when it
+/// cannot be evaluated in place. The walk keeps an explicit stack; a tree that
+/// reaches a node twice (only one built by hand can) gives `None`.
+fn in_place_facts(arena: &AstArena, predicates: &[AstNodeId]) -> Option<InPlace> {
+    let &first = predicates.first()?;
+    if Positional::of(arena, first).is_some() {
+        return None;
+    }
+    let position = FunctionHandle::from(FunctionId::Position);
+    let last = FunctionHandle::from(FunctionId::Last);
+    let mut calls = false;
+    let mut visits = 0;
+    // Each node with whether it is evaluated in the predicate's own focus.
+    let mut stack = vec![(first, true)];
+    while let Some((id, own)) = stack.pop() {
+        visits += 1;
+        if visits > arena.len() {
+            return None;
+        }
+        match arena.try_get(id)? {
+            AstNode::Value(_) | AstNode::ContextItem(_) | AstNode::VarRef(_) => {}
+            AstNode::Expr(expr) => stack.extend(expr.items.iter().map(|&item| (item, own))),
+            AstNode::If(node) => stack.extend([
+                (node.test, own),
+                (node.then_branch, own),
+                (node.else_branch, own),
+            ]),
+            AstNode::For(node) => {
+                stack.extend(node.bindings.iter().map(|binding| (binding.in_expr, own)));
+                stack.push((node.return_expr, own));
+            }
+            AstNode::Quantified(node) => {
+                stack.extend(node.bindings.iter().map(|binding| (binding.in_expr, own)));
+                stack.push((node.satisfies, own));
+            }
+            AstNode::FunctionCall(call) => {
+                let handle = call.function_handle?;
+                let focus = call.args.is_empty() && (handle == position || handle == last);
+                if own && (!handle.is_builtin() || focus) {
+                    return None;
+                }
+                calls = true;
+                stack.extend(call.args.iter().map(|&arg| (arg, own)));
+            }
+            // §3.2: only the first step of a relative path is evaluated in
+            // the focus the path is.
+            AstNode::PathExpr(path) => stack.extend(
+                path.steps
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &step)| (step, own && !path.is_absolute && index == 0)),
+            ),
+            AstNode::PathStep(step) if step.predicates.is_empty() => {}
+            AstNode::FilterExpr(filter) if filter.predicates.is_empty() => {
+                stack.push((filter.base, own));
+            }
+            AstNode::PathStep(_) | AstNode::FilterExpr(_) => return None,
+            AstNode::Range(range) => stack.extend([(range.start, own), (range.end, own)]),
+            AstNode::UnaryOp(op) => stack.push((op.operand, own)),
+            AstNode::BinaryOp(op) => stack.extend([(op.left, own), (op.right, own)]),
+            AstNode::TypeExpr(expr) => stack.push((expr.operand, own)),
+        }
+    }
+    Some(InPlace { calls })
+}
+
+/// Whether the path step `id` has exactly one predicate, which compiling found
+/// can be evaluated in place ([`InPlace`]): a consumer can then take the
+/// step's survivors as the axis gives them.
+pub(crate) fn filters_in_place(arena: &AstArena, id: AstNodeId) -> bool {
+    matches!(arena.try_get(id), Some(AstNode::PathStep(step)) if step.predicates.len() == 1)
+        && arena
+            .kept_step(id)
+            .is_some_and(|kept| kept.in_place.is_some())
+}
+
+/// Whether the path's last step `step_id` evaluates its one predicate in
+/// place in this evaluation ([`in_place_applies`]), its survivors then given
+/// to the path's end. Never inlined: a test, out of the frame of
+/// [`eval_path`], which nested evaluations pass through.
+#[inline(never)]
+fn last_step_in_place<N: DomNavigator>(
+    arena: &AstArena,
+    step_id: AstNodeId,
+    step: &PathStepNode,
+    ctx: &DynamicContext<'_, N>,
+) -> bool {
+    arena
+        .kept_step(step_id)
+        .is_some_and(|kept| in_place_applies(kept, step, ctx))
+}
+
+/// Whether the step `step`, kept as `kept`, evaluates its predicate in place
+/// in this evaluation: it has one, compiling proved it can, and a predicate
+/// with a call meets no host's function evaluator.
+fn in_place_applies<N: DomNavigator>(
+    kept: &KeptStep,
+    step: &PathStepNode,
+    ctx: &DynamicContext<'_, N>,
+) -> bool {
+    step.predicates.len() == 1
+        && kept
+            .in_place
+            .is_some_and(|facts| !facts.calls || !ctx.has_custom_evaluator())
 }
 
 /// Keep, for every path step and filter expression of `arena`, what an
@@ -3125,12 +3721,18 @@ pub(crate) fn keep_steps(arena: &mut AstArena, optimized: bool) {
             && matches!(arena.get(id), AstNode::PathStep(step) if step.axis == Axis::Attribute)
             && node_test.as_ref().and_then(exact_attribute_name).is_some();
         let shapes = PredicateShapes::of(arena, predicates);
+        let in_place = if optimized && matches!(arena.get(id), AstNode::PathStep(_)) {
+            in_place_facts(arena, predicates)
+        } else {
+            None
+        };
         kept.push((
             id,
             KeptStep {
                 shapes,
                 node_test,
                 exact_attribute,
+                in_place,
             },
         ));
     }

@@ -10254,3 +10254,30 @@ fn a_predicate_that_raises_leaves_the_focus_as_it_was() {
         }
     }
 }
+
+/// The short path for an attribute's digits gives the double the cast gives,
+/// and declines every other text.
+#[test]
+fn digits_are_read_as_the_cast_reads_them() {
+    use crate::xpath::cast::parse_xsd_double;
+    for text in ["0", "7", "007", "15", "999999999999999", "000000000000001"] {
+        assert_eq!(digits_value(text), parse_xsd_double(text), "{text}");
+        assert!(digits_value(text).is_some(), "{text}");
+    }
+    for text in [
+        "",
+        " 15",
+        "15 ",
+        "1.5",
+        "-3",
+        "+3",
+        "1e3",
+        "INF",
+        "NaN",
+        "1234567890123456",
+        "\u{663}",
+        "1_000",
+    ] {
+        assert_eq!(digits_value(text), None, "{text}");
+    }
+}
