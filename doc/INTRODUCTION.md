@@ -837,8 +837,60 @@ types raises the F&O error (`FODT0001`, `FODT0002`, …) rather than wrapping;
 [Implementation Limits](IMPLEMENTATION_LIMITS.md#5-dates-times-and-durations)
 has the limits.
 
+### Stopping once the result is decided
+
+By default an expression gives exactly what the full evaluation gives, errors
+included: `exists(i[@q > 15])` reads every `i`, and raises if a later `@q` is
+no number. `XPathContext::with_early_exit(true)` lets the evaluation stop as
+soon as its result is decided — `fn:exists`, `fn:empty`, `fn:boolean` and
+`fn:not` of a path whose last step has a predicate may stop at the first node
+that passes it, and a step `[p][n]` at the `n`th node that passes `p`:
+
+```rust
+# #[cfg(feature = "xsd11")] {
+use xsd_schema::namespace::table::NameTable;
+use xsd_schema::xpath::{DomNavigator, RoXmlNavigator, XPathContext, XPathExpr};
+
+let names = NameTable::new();
+let doc = roxmltree::Document::parse(r#"<r><i q="20"/><i q="x"/></r>"#)?;
+let mut r = RoXmlNavigator::new(&doc);
+r.move_to_first_child();
+let test = "exists(i[@q > 15])";
+
+// Off (the default): the second `q` is read, and is no number (FORG0001).
+let off = XPathContext::new(&names);
+let expr = XPathExpr::compile(test, &off)?;
+assert!(expr.evaluator(&off).run_with_node(r.clone()).is_err());
+
+// On: the first `q` decides.
+let on = XPathContext::new(&names).with_early_exit(true);
+let expr = XPathExpr::compile(test, &on)?;
+let value = expr.evaluator(&on).run_with_node(r)?;
+assert_eq!(value.len(), 1);
+assert!(!off.early_exit() && on.early_exit());
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Only errors are skipped. An evaluation that raises no error with the switch
+off gives the same value, warnings and host calls with it on; one that does
+raise may, with it on, raise the same error, return a value, or raise a later
+error (XPath 2.0 §2.3.4 permits the stop, §2.3.1 the choice of error). The
+expression must be compiled and evaluated with the switch on, and the stop is
+taken only in plain XPath 2.0 with the built-in function evaluator and the
+codepoint default collation, at a predicate with no arithmetic and no call but
+a few built-ins that neither warn nor call a host; anywhere else the switch
+changes nothing. `XPathContext::early_exit()` reads it.
+
+Schema validation never turns it on: an error in an XSD 1.1 assertion makes
+the assertion false (Structures §3.13.4.1), so skipping one could change a
+validation outcome. Use it for your own queries where a skipped error is
+acceptable.
+
 ### Common extensions
 
+- `XPathContext::with_early_exit(true)` to let an evaluation stop once its result is
+  decided (see above); off by default
 - `XPathContext::with_mode(...)` to switch between XPath 1.0 and 2.0 parsing
 - `XPathContext::with_namespaces(...)` for prefix bindings
 - `XPathContext::with_schema_set(...)` for schema-aware evaluation
