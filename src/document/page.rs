@@ -2,8 +2,10 @@ use std::cell::Cell;
 
 use bumpalo::Bump;
 
+use super::buffer::DOCUMENT_NODE;
 use super::error::BufferDocumentError;
-use super::node::{page_of, slot_of, Node, PAGE_SIZE};
+use super::node::{page_of, slot_of, Node, NULL, PAGE_SIZE};
+use super::DocumentKind;
 
 /// Page-based flat node array using `Cell<Node>` for interior mutability.
 ///
@@ -54,9 +56,7 @@ impl<'a> NodePages<'a> {
     /// Reads the node at the given flat index.
     #[inline]
     pub fn get(&self, node_ref: u32) -> Node {
-        let page = page_of(node_ref) as usize;
-        let slot = slot_of(node_ref) as usize;
-        self.pages[page][slot].get()
+        self.view().get(node_ref)
     }
 
     /// Writes a node at the given flat index (interior mutability via `Cell`).
@@ -70,11 +70,7 @@ impl<'a> NodePages<'a> {
     /// Read-modify-write a node at the given flat index.
     #[inline]
     pub fn update<F: FnOnce(&mut Node)>(&self, node_ref: u32, f: F) {
-        let page = page_of(node_ref) as usize;
-        let slot = slot_of(node_ref) as usize;
-        let mut node = self.pages[page][slot].get();
-        f(&mut node);
-        self.pages[page][slot].set(node);
+        self.view().update(node_ref, f);
     }
 
     /// Returns the total number of allocated nodes.
@@ -89,6 +85,23 @@ impl<'a> NodePages<'a> {
         self.len == 0
     }
 
+    /// The nodes as they stand.
+    #[inline]
+    pub(crate) fn view(&self) -> NodesView<'_> {
+        NodesView {
+            pages: &self.pages,
+            len: self.len,
+        }
+    }
+
+    /// The nodes of a finished document, the page list in the arena too.
+    pub(crate) fn finish(self) -> NodesView<'a> {
+        NodesView {
+            pages: self.arena.alloc_slice_copy(&self.pages),
+            len: self.len,
+        }
+    }
+
     /// Allocates a new page in the arena and appends it.
     fn allocate_page(&mut self) {
         let page = Self::make_page(self.arena);
@@ -98,6 +111,73 @@ impl<'a> NodePages<'a> {
     /// Arena-allocates a single page of `Cell<Node>`.
     fn make_page(arena: &Bump) -> &[Cell<Node>] {
         arena.alloc_slice_fill_with(PAGE_SIZE as usize, |_| Cell::new(Node::default()))
+    }
+}
+
+/// The nodes of a document: lent by [`NodePages`] while it is built, kept by
+/// the finished one.
+#[derive(Clone, Copy)]
+pub(crate) struct NodesView<'a> {
+    pages: &'a [&'a [Cell<Node>]],
+    len: u32,
+}
+
+impl NodesView<'_> {
+    /// See [`NodePages::get`].
+    #[inline]
+    pub(crate) fn get(self, node_ref: u32) -> Node {
+        let page = page_of(node_ref) as usize;
+        let slot = slot_of(node_ref) as usize;
+        self.pages[page][slot].get()
+    }
+
+    /// See [`NodePages::update`].
+    #[inline]
+    pub(crate) fn update<F: FnOnce(&mut Node)>(self, node_ref: u32, f: F) {
+        let page = page_of(node_ref) as usize;
+        let slot = slot_of(node_ref) as usize;
+        let mut node = self.pages[page][slot].get();
+        f(&mut node);
+        self.pages[page][slot].set(node);
+    }
+
+    /// See [`NodePages::len`].
+    #[inline]
+    pub(crate) fn len(self) -> u32 {
+        self.len
+    }
+
+    /// See [`BufferDocument::subtree_end`](super::BufferDocument::subtree_end).
+    pub(crate) fn subtree_end(self, elem: u32) -> u32 {
+        let mut cursor = elem;
+        loop {
+            let node = self.get(cursor);
+            if node.next_sibling != NULL {
+                return node.next_sibling;
+            }
+            if node.parent == NULL {
+                return self.len();
+            }
+            cursor = node.parent;
+        }
+    }
+
+    /// See [`BufferDocument::tree_root_of`](super::BufferDocument::tree_root_of).
+    pub(crate) fn tree_root_of(self, kind: DocumentKind, node: u32) -> u32 {
+        if kind == DocumentKind::Full {
+            // Nothing re-roots a `Full` document — `set_cta_fragment` turns
+            // the document into a `Fragment` — so every node descends from the
+            // document node.
+            return DOCUMENT_NODE;
+        }
+        let mut cursor = node;
+        loop {
+            let parent = self.get(cursor).parent;
+            if parent == NULL || parent == DOCUMENT_NODE {
+                return cursor;
+            }
+            cursor = parent;
+        }
     }
 }
 

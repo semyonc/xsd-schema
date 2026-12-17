@@ -24,15 +24,14 @@ use crate::xml::reader::{AttrKind, NextEvent, SliceWfReader, WfError, WfReader};
 use crate::xml_entity::resolve_general_ref;
 
 use super::buffer::{
-    file_id_claim, id_index_key, next_document_serial, withdraw_id_claim, BufferDocument, IdClaim,
-    IdSlot,
+    file_id_claim, id_index_key, withdraw_id_claim, BufferDocument, IdClaim, IdSlot,
 };
+use super::draft::DraftDocument;
 use super::error::BufferDocumentError;
-use super::namespace::{prefix_bit, NamespaceScopes};
+use super::namespace::prefix_bit;
 use super::{
-    BindingRemapTable, BufferDocumentOptions, DocumentKind, NamespaceNode, NamespacePageFactory,
-    Node, NodePages, NodeSchemaBinding, NodeSourceSpans, NodeType, NsRef, QNameAtom, QNameTable,
-    StringStore, NULL,
+    BufferDocumentOptions, DocumentKind, NamespaceNode, Node, NodeSchemaBinding, NodeType, NsRef,
+    QNameAtom, NULL,
 };
 
 // ── ElementBuildState ─────────────────────────────────────────────────
@@ -80,7 +79,7 @@ fn attribute_after_content(local_name: &str, prefix: &str) -> BufferDocumentErro
 
 /// Builds a [`BufferDocument`] incrementally via a push API.
 pub struct BufferDocumentBuilder<'a> {
-    doc: BufferDocument<'a>,
+    doc: DraftDocument<'a>,
     parent: u32,
     last_sibling: u32,
     last_attr: u32,
@@ -203,10 +202,6 @@ macro_rules! element_tail {
             $self.doc.nodes.update(elem_ref, |n| {
                 n.set_flag(Node::HAS_NMSP_DECLS);
             });
-            $self
-                .doc
-                .element_namespaces
-                .insert(elem_ref, $self.current_namespace);
             $self.doc.ns_scopes.declared(
                 &$self.doc.namespace_pages,
                 elem_ref,
@@ -378,53 +373,31 @@ impl<'a> BufferDocumentBuilder<'a> {
             .map(|ss| &ss.name_table as &'a NameTable)
             .unwrap_or(names);
 
-        // Namespace pages + implicit xml: binding at slot 0
-        let mut namespace_pages = NamespacePageFactory::new(arena);
-        let xml_ns_ref = namespace_pages
+        let mut doc = DraftDocument::new(arena, effective_names, schema_set, options);
+
+        // Implicit xml: binding at namespace slot 0
+        let xml_ns_ref = doc
+            .namespace_pages
             .alloc()
             .ok_or(BufferDocumentError::Overflow)?;
         let xml_prefix_id = effective_names.add("xml");
         let xml_uri_id = effective_names.add(XML_NAMESPACE);
-        namespace_pages.set(
+        doc.namespace_pages.set(
             xml_ns_ref,
             NamespaceNode::new(xml_prefix_id, xml_uri_id, NsRef::NULL),
         );
 
-        // Node pages + root node at index 0
-        let mut nodes = NodePages::new(arena);
-        let root_ref = nodes.alloc()?;
+        doc.ns_scopes.allocated(xml_ns_ref, NsRef::NULL);
+        doc.xml_namespace = xml_ns_ref;
+
+        // Root node at index 0
+        let root_ref = doc.nodes.alloc()?;
         let mut root_node = Node::default();
         root_node.set_node_type(NodeType::Root);
         root_node.parent = NULL;
         root_node.next_sibling = NULL;
-        nodes.set(root_ref, root_node);
-
-        let mut ns_scopes = NamespaceScopes::default();
-        ns_scopes.allocated(xml_ns_ref, NsRef::NULL);
-
-        let doc = BufferDocument {
-            arena,
-            serial: next_document_serial(),
-            kind: options.kind,
-            names: effective_names,
-            nodes,
-            qname_table: QNameTable::new(),
-            strings: StringStore::new(arena),
-            binding_remap: BindingRemapTable::new(),
-            has_type_annotations: false,
-            root: root_ref,
-            options,
-            namespace_pages,
-            xml_namespace: xml_ns_ref,
-            element_namespaces: HashMap::new(),
-            ns_scopes,
-            source_spans: NodeSourceSpans::new(),
-            id_elements: HashMap::new(),
-            idrefs: HashMap::new(),
-            schema_set,
-            fragment_base_uri: None,
-            xml_declaration: None,
-        };
+        doc.nodes.set(root_ref, root_node);
+        doc.root = root_ref;
 
         Ok(Self {
             doc,
@@ -1015,6 +988,9 @@ impl<'a> BufferDocumentBuilder<'a> {
     }
 
     /// Finalizes the document, appending the Nul sentinel.
+    ///
+    /// The tables that grew with the build are copied into the arena, each at
+    /// its final length, so the document holds no other memory.
     pub fn finalize(mut self) -> Result<BufferDocument<'a>, BufferDocumentError> {
         self.flush_text()?;
 
@@ -1023,11 +999,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         let nul_node = Node::default(); // NodeType::Nul by default
         self.doc.nodes.set(nul_ref, nul_node);
 
-        // No more strings will be added — return the index vector's
-        // geometric-growth slack to the allocator.
-        self.doc.strings.shrink_to_fit();
-
-        Ok(self.doc)
+        Ok(self.doc.finish())
     }
 
     /// Sets the schema binding on a node, returning `true` if the type is complex.
@@ -1219,7 +1191,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             attr: NULL,
         };
         match self.doc.id_elements.get_mut(key.as_ref()) {
-            Some(slot) => match slot.in_tree(tree) {
+            Some(slot) => match slot.claims().in_tree(tree) {
                 Some(first) if first != elem_ref => {
                     Err(BufferDocumentError::DuplicateId(key.into_owned()))
                 }
@@ -1410,9 +1382,6 @@ impl<'a> BufferDocumentBuilder<'a> {
                 n.set_flag(Node::HAS_NMSP_DECLS);
             });
         }
-        self.doc
-            .element_namespaces
-            .insert(elem_ref, self.current_namespace);
         // The chain in scope at the parent, which the element's own
         // declarations run into.
         let outer = match self.namespace_stack.last() {
@@ -2493,7 +2462,7 @@ fn typed_is_idrefs(
 /// QNames) can fail where validation accepted it, and a later `xs:ID` /
 /// `xs:IDREF` member win.
 struct InScope<'d, 'a> {
-    doc: &'d BufferDocument<'a>,
+    doc: &'d DraftDocument<'a>,
     /// The chain of the nearest element at or above the node that declares
     /// namespaces.
     head: NsRef,
@@ -2501,7 +2470,7 @@ struct InScope<'d, 'a> {
 
 impl<'d, 'a> InScope<'d, 'a> {
     /// The bindings in scope at `node` (an attribute's are its element's).
-    fn at(doc: &'d BufferDocument<'a>, node: u32) -> Self {
+    fn at(doc: &'d DraftDocument<'a>, node: u32) -> Self {
         Self {
             doc,
             head: doc.namespace_scope(node),
@@ -2846,7 +2815,7 @@ mod tests {
 
         let elem = doc.nodes.get(1);
         assert!(elem.has_flag(Node::HAS_NMSP_DECLS));
-        assert!(doc.element_namespaces.contains_key(&1));
+        assert!(!doc.namespace_scope(1).is_null());
     }
 
     #[test]
@@ -2913,7 +2882,7 @@ mod tests {
             &names,
         )
         .unwrap();
-        let c_head = doc.element_namespaces[&3];
+        let c_head = doc.namespace_scope(3);
         assert_eq!(
             doc.ns_scopes.changes_for_test(),
             &[(3, c_head), (7, NsRef::NULL)],
@@ -2945,7 +2914,7 @@ mod tests {
             text.push_str("</e>");
         }
         let doc = BufferDocument::from_reader_default(text.as_bytes(), &arena, &names).unwrap();
-        let innermost = doc.element_namespaces[&101];
+        let innermost = doc.namespace_scope(101);
         let walked: Vec<(String, String)> = doc
             .scope_walk(innermost)
             .map(|(_, ns)| {
@@ -3040,64 +3009,78 @@ mod tests {
         builder.build(xml.as_bytes()).unwrap()
     }
 
-    /// Arena bytes a fresh arena reserves for one document, with the page
-    /// payload those documents need. Pages were 4,096 slots before (64 KB of
+    /// Arena bytes one document takes: its pages and its tables, without the
+    /// rest of the arena's last chunk. Pages were 4,096 slots before (64 KB of
     /// nodes + 48 KB of namespace bindings per document, whatever its size);
     /// these bounds hold only with the small pages and would fail on the old
-    /// sizes, chunk rounding included.
-    fn arena_for(xml: &str) -> (usize, u32) {
-        let arena = Bump::new();
+    /// sizes.
+    ///
+    /// The first figure is that of the default options, the second that with
+    /// source spans.
+    fn arena_for(xml: &str) -> ([usize; 2], u32) {
         let names = NameTable::new();
-        let doc = BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::full())
-            .unwrap()
-            .build(xml.as_bytes())
-            .unwrap();
-        (arena.allocated_bytes(), doc.nodes.len())
+        let mut nodes = 0;
+        let used = [
+            BufferDocumentOptions::default(),
+            BufferDocumentOptions::full(),
+        ]
+        .map(|options| {
+            let mut arena = Bump::new();
+            let doc = BufferDocument::from_reader(xml.as_bytes(), &arena, &names, options, None);
+            let doc = doc.unwrap();
+            assert_eq!(doc.has_source_spans(), options.track_source_locations);
+            nodes = doc.nodes.len();
+            arena.iter_allocated_chunks().map(|chunk| chunk.len()).sum()
+        });
+        (used, nodes)
     }
 
     #[test]
-    fn small_document_reserves_little_arena() {
-        let (bytes, nodes) = arena_for(r#"<r xmlns:a="urn:a"><e a="1">text</e><e>more</e></r>"#);
+    fn small_document_takes_little_arena() {
+        let ([bytes, with_spans], nodes) =
+            arena_for(r#"<r xmlns:a="urn:a"><e a="1">text</e><e>more</e></r>"#);
         assert_eq!(nodes, 9); // root, r, e, a, value, text, e, text, nul
         assert!(
-            bytes < 16 * 1024,
-            "small document reserved {bytes} bytes of arena"
+            bytes < 8 * 1024 && with_spans < 8 * 1024,
+            "small document took {bytes} bytes of arena, {with_spans} with spans"
         );
     }
 
     #[test]
-    fn medium_document_reserves_proportional_arena() {
+    fn medium_document_takes_proportional_arena() {
         // 2,049 children: 2,052 nodes = 9 node pages (36 KB). Before: 64 KB of
-        // nodes + 48 KB of namespace bindings before chunk rounding.
+        // nodes + 48 KB of namespace bindings. The spans: 33 pages (34 KB).
         let mut xml = String::from("<r>");
         for _ in 0..2049 {
             xml.push_str("<e/>");
         }
         xml.push_str("</r>");
-        let (bytes, nodes) = arena_for(&xml);
+        let ([bytes, with_spans], nodes) = arena_for(&xml);
         assert_eq!(nodes, 2052);
         assert!(
-            bytes < 96 * 1024,
-            "2,049-element document reserved {bytes} bytes"
+            bytes < 48 * 1024 && with_spans < 80 * 1024,
+            "2,049-element document took {bytes} bytes, {with_spans} with spans"
         );
     }
 
     #[test]
-    fn repeated_namespace_declarations_reserve_proportional_arena() {
+    fn repeated_namespace_declarations_take_proportional_arena() {
         // One binding per declaration (the builder does not dedup against the
         // parent), so 3,001 bindings = 47 namespace pages (35 KB) plus 3,003
-        // nodes = 12 node pages (47 KB). Before: a 48 KB namespace page plus
-        // 64 KB of nodes for the same document.
+        // nodes = 12 node pages (47 KB), and the scope table: 4 bytes per
+        // binding, 8 per change of scope (35 KB). Before: a 48 KB namespace
+        // page plus 64 KB of nodes for the same document, and the scope table.
+        // The spans: 47 pages (48 KB).
         let mut xml = String::from("<r>");
         for _ in 0..3000 {
             xml.push_str("<e xmlns:p='urn:p'/>");
         }
         xml.push_str("</r>");
-        let (bytes, nodes) = arena_for(&xml);
+        let ([bytes, with_spans], nodes) = arena_for(&xml);
         assert_eq!(nodes, 3003);
         assert!(
-            bytes < 160 * 1024,
-            "3,000 repeated declarations reserved {bytes} bytes"
+            bytes < 128 * 1024 && with_spans < 176 * 1024,
+            "3,000 repeated declarations took {bytes} bytes, {with_spans} with spans"
         );
     }
 
@@ -3580,7 +3563,7 @@ mod tests {
         let arena = Bump::new();
         let names = NameTable::new();
         let mut builder = make_builder_full(&arena, &names);
-        assert_eq!(builder.doc.kind(), DocumentKind::Full);
+        assert_eq!(builder.doc.kind, DocumentKind::Full);
 
         builder.start_element("a", "", "", &[]).unwrap();
         builder.end_of_attributes();

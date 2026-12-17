@@ -18,7 +18,11 @@
 //! during XPath function evaluation).
 
 use crate::ids::NameId;
+#[cfg(feature = "xsd11")]
+use crate::xml::{reader::XmlDeclRef, XmlDeclaration};
 use ahash::RandomState;
+#[cfg(feature = "xsd11")]
+use std::cell::OnceCell;
 use std::cell::{Cell, RefCell};
 
 /// Entry in the name table
@@ -71,6 +75,19 @@ pub struct NameTable {
     hasher: RandomState,
     /// Bytes of interned text, for [`heap_bytes`](Self::heap_bytes).
     text_bytes: Cell<usize>,
+    /// See [`keep_declaration`](Self::keep_declaration).
+    #[cfg(feature = "xsd11")]
+    declarations: OnceCell<Box<KeptDeclaration>>,
+}
+
+/// An XML declaration kept for the hosts that asked for it, in a search tree by
+/// the bits of its hash, two a level. Nodes are only ever added, below those
+/// that are there, so a reference to one stays good while others are added.
+#[cfg(feature = "xsd11")]
+#[derive(Debug)]
+struct KeptDeclaration {
+    declaration: XmlDeclaration,
+    below: [OnceCell<Box<KeptDeclaration>>; 4],
 }
 
 impl NameTable {
@@ -84,6 +101,8 @@ impl NameTable {
             buckets: RefCell::new(vec![-1; Self::INITIAL_BUCKETS]),
             hasher: RandomState::new(),
             text_bytes: Cell::new(0),
+            #[cfg(feature = "xsd11")]
+            declarations: OnceCell::new(),
         };
 
         // Pre-seed standard values
@@ -193,12 +212,14 @@ impl NameTable {
     }
 
     /// The heap memory the table holds, in bytes, in constant time: the
-    /// interned text, the entry and bucket arrays (their capacity), and one
-    /// heap block per entry's text. An estimate of what the table costs —
-    /// the allocator adds its own rounding — so that a host that validates
-    /// documents against a long-lived schema set can watch how much the
-    /// names of those documents grow it (every distinct name is interned for
-    /// good) and rebuild the set past a budget.
+    /// interned text, the entry and bucket arrays (their capacity), one
+    /// heap block per entry's text, and one copy of each different XML
+    /// declaration a host has asked a document for
+    /// (`BufferDocument::xml_declaration`). An estimate of what the table
+    /// costs — the allocator adds its own rounding — so that a host that
+    /// validates documents against a long-lived schema set can watch how much
+    /// the names of those documents grow it (every distinct name is interned
+    /// for good) and rebuild the set past a budget.
     ///
     /// ```
     /// use xsd_schema::namespace::NameTable;
@@ -214,6 +235,36 @@ impl NameTable {
         self.text_bytes.get()
             + entries * std::mem::size_of::<Entry>()
             + buckets * std::mem::size_of::<i32>()
+    }
+
+    /// This table's copy of `declaration`, made the first time it is asked
+    /// for and kept as long as the table, as a name is.
+    ///
+    /// What `BufferDocument::xml_declaration` lends: [`XmlDeclaration`] holds
+    /// `String`s, and a document owns no memory outside its arena. Only that
+    /// accessor may call this. The text comes from the document, so reading a
+    /// document must not: a peer could grow the table with every document,
+    /// refused ones too, and no parse limit covers a declaration.
+    #[cfg(feature = "xsd11")]
+    pub(crate) fn keep_declaration(&self, declaration: XmlDeclRef<'_>) -> &XmlDeclaration {
+        let mut hash = self.hasher.hash_one(declaration);
+        let mut place = &self.declarations;
+        loop {
+            let kept = place.get_or_init(|| {
+                let text = declaration.version.len() + declaration.encoding.map_or(0, str::len);
+                let bytes = std::mem::size_of::<KeptDeclaration>() + text;
+                self.text_bytes.set(self.text_bytes.get() + bytes);
+                Box::new(KeptDeclaration {
+                    declaration: declaration.to_declaration(),
+                    below: Default::default(),
+                })
+            });
+            if XmlDeclRef::from(&kept.declaration) == declaration {
+                return &kept.declaration;
+            }
+            place = &kept.below[(hash & 3) as usize];
+            hash = hash.rotate_right(2);
+        }
     }
 
     /// Check if the table is empty
@@ -353,6 +404,41 @@ pub mod well_known {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "xsd11")]
+    #[test]
+    fn a_declaration_is_kept_once() {
+        let table = NameTable::new();
+        let declaration = |encoding, standalone| XmlDeclaration {
+            version: "1.0".to_string(),
+            encoding,
+            standalone,
+        };
+        let before = table.heap_bytes();
+        let bare = declaration(None, None);
+        let first = table.keep_declaration((&bare).into());
+        let after = table.heap_bytes();
+        assert!(after > before);
+
+        // Enough to go several levels down; `first` stays good meanwhile.
+        let many: Vec<_> = (0..500)
+            .flat_map(|i| {
+                [None, Some(true), Some(false)].map(|s| declaration(Some(format!("e{i}")), s))
+            })
+            .collect();
+        let kept: Vec<_> = many
+            .iter()
+            .map(|d| table.keep_declaration(d.into()))
+            .collect();
+        let full = table.heap_bytes();
+        for (d, kept) in many.iter().zip(&kept) {
+            assert_eq!(d, *kept);
+            assert!(std::ptr::eq(*kept, table.keep_declaration(d.into())));
+        }
+        assert!(std::ptr::eq(first, table.keep_declaration((&bare).into())));
+        assert_eq!(table.heap_bytes(), full, "asking again keeps nothing more");
+        assert_eq!(table.len(), NameTable::new().len(), "it is not a name");
+    }
 
     #[test]
     fn test_empty_string_is_id_zero() {

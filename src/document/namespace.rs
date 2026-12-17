@@ -139,9 +139,7 @@ impl<'a> NamespacePageFactory<'a> {
     /// Reads the namespace node at the given reference.
     #[inline]
     pub fn get(&self, ns_ref: NsRef) -> NamespaceNode {
-        let page = page_of(ns_ref) as usize;
-        let slot = slot_of(ns_ref) as usize;
-        self.pages[page][slot].get()
+        self.view().get(ns_ref)
     }
 
     /// Writes a namespace node at the given reference (interior mutability).
@@ -164,16 +162,23 @@ impl<'a> NamespacePageFactory<'a> {
         self.len == 0
     }
 
-    /// Returns an iterator over the chain starting at `head` (the raw chain,
-    /// hidden bindings included; tests compare readers with it).
-    ///
-    /// Yields `(prefix, namespace_uri)` pairs.  An [`NsRef::NULL`] head
-    /// produces an empty iterator.
+    /// See [`NamespacesView::iter_chain`].
     #[cfg(test)]
-    pub fn iter_chain(&self, head: NsRef) -> NamespaceChain<'_, 'a> {
-        NamespaceChain {
-            factory: self,
-            cursor: head,
+    pub fn iter_chain(&self, head: NsRef) -> NamespaceChain<'_> {
+        self.view().iter_chain(head)
+    }
+
+    /// The namespace nodes as they stand.
+    #[inline]
+    pub(crate) fn view(&self) -> NamespacesView<'_> {
+        NamespacesView { pages: &self.pages }
+    }
+
+    /// The namespace nodes of a finished document, the page list in the arena
+    /// too.
+    pub(crate) fn finish(self) -> NamespacesView<'a> {
+        NamespacesView {
+            pages: self.arena.alloc_slice_copy(&self.pages),
         }
     }
 
@@ -189,24 +194,54 @@ impl<'a> NamespacePageFactory<'a> {
     }
 }
 
+/// The namespace nodes of a document: lent by [`NamespacePageFactory`] while it
+/// is built, kept by the finished one.
+#[derive(Clone, Copy)]
+pub(crate) struct NamespacesView<'a> {
+    pages: &'a [&'a [Cell<NamespaceNode>]],
+}
+
+impl<'a> NamespacesView<'a> {
+    /// See [`NamespacePageFactory::get`].
+    #[inline]
+    pub(crate) fn get(self, ns_ref: NsRef) -> NamespaceNode {
+        let page = page_of(ns_ref) as usize;
+        let slot = slot_of(ns_ref) as usize;
+        self.pages[page][slot].get()
+    }
+
+    /// Returns an iterator over the chain starting at `head` (the raw chain,
+    /// hidden bindings included; tests compare readers with it).
+    ///
+    /// Yields `(prefix, namespace_uri)` pairs.  An [`NsRef::NULL`] head
+    /// produces an empty iterator.
+    #[cfg(test)]
+    pub(crate) fn iter_chain(self, head: NsRef) -> NamespaceChain<'a> {
+        NamespaceChain {
+            pages: self,
+            cursor: head,
+        }
+    }
+}
+
 // ── NamespaceChain iterator ───────────────────────────────────────────
 
 /// Iterator over a linked chain of namespace bindings.
 #[cfg(test)]
-pub struct NamespaceChain<'f, 'a> {
-    factory: &'f NamespacePageFactory<'a>,
+pub struct NamespaceChain<'a> {
+    pages: NamespacesView<'a>,
     cursor: NsRef,
 }
 
 #[cfg(test)]
-impl Iterator for NamespaceChain<'_, '_> {
+impl Iterator for NamespaceChain<'_> {
     type Item = (NameId, NameId);
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.cursor.is_null() {
             return None;
         }
-        let node = self.factory.get(self.cursor);
+        let node = self.pages.get(self.cursor);
         self.cursor = node.next;
         Some((node.prefix, node.namespace_uri))
     }
@@ -258,21 +293,21 @@ impl NamespaceScopes {
         self.walk_next.push(next);
     }
 
-    /// The head of the chain in scope at `node`, or [`NsRef::NULL`] when no
-    /// declaration is in scope there. An attribute, a text node and anything
-    /// else inside an element share the element's scope.
+    /// The table as it stands.
     #[inline]
-    pub(crate) fn scope_at(&self, node: u32) -> NsRef {
-        match self.changes.partition_point(|&(from, _)| from <= node) {
-            0 => NsRef::NULL,
-            i => self.changes[i - 1].1,
+    pub(crate) fn view(&self) -> ScopesView<'_> {
+        ScopesView {
+            changes: &self.changes,
+            walk_next: &self.walk_next,
         }
     }
 
-    /// The node a walk of the bindings in scope visits after `ns_ref`.
-    #[inline]
-    pub(crate) fn walk_next(&self, ns_ref: NsRef) -> NsRef {
-        self.walk_next[ns_ref.0 as usize]
+    /// The table of a finished document.
+    pub(crate) fn finish(self, arena: &Bump) -> ScopesView<'_> {
+        ScopesView {
+            changes: arena.alloc_slice_copy(&self.changes),
+            walk_next: arena.alloc_slice_copy(&self.walk_next),
+        }
     }
 
     /// From node `from` on, the chain in scope starts at `head`.
@@ -373,16 +408,44 @@ impl NamespaceScopes {
                     .collect(),
                 );
             }
-            skip = self.walk_next(skip);
+            skip = self.walk_next[skip.0 as usize];
         }
         self.walk_next[last.0 as usize] = skip;
         self.set_scope(elem, head);
+    }
+}
+
+/// The scope table of a document (see [`NamespaceScopes`]): lent while it is
+/// built, kept by the finished one.
+#[derive(Clone, Copy)]
+pub(crate) struct ScopesView<'a> {
+    changes: &'a [(u32, NsRef)],
+    walk_next: &'a [NsRef],
+}
+
+impl ScopesView<'_> {
+    /// The head of the chain in scope at `node`, or [`NsRef::NULL`] when no
+    /// declaration is in scope there. An attribute, a text node and anything
+    /// else inside an element share the element's scope; an element that
+    /// declares namespaces is in the scope of its own chain.
+    #[inline]
+    pub(crate) fn scope_at(self, node: u32) -> NsRef {
+        match self.changes.partition_point(|&(from, _)| from <= node) {
+            0 => NsRef::NULL,
+            i => self.changes[i - 1].1,
+        }
+    }
+
+    /// The node a walk of the bindings in scope visits after `ns_ref`.
+    #[inline]
+    pub(crate) fn walk_next(self, ns_ref: NsRef) -> NsRef {
+        self.walk_next[ns_ref.0 as usize]
     }
 
     /// The recorded scope changes.
     #[cfg(test)]
     pub(crate) fn changes_for_test(&self) -> &[(u32, NsRef)] {
-        &self.changes
+        self.changes
     }
 }
 
@@ -396,18 +459,14 @@ pub(crate) fn prefix_bit(prefix: NameId) -> u64 {
 /// The bindings in scope from a chain head, in walk order (see
 /// [`NamespaceScopes`]): each prefix's binding in force comes before any other
 /// node of that prefix, and some of those others are not visited at all.
-pub(crate) struct ScopeWalk<'d, 'a> {
-    pages: &'d NamespacePageFactory<'a>,
-    scopes: &'d NamespaceScopes,
+pub(crate) struct ScopeWalk<'d> {
+    pages: NamespacesView<'d>,
+    scopes: ScopesView<'d>,
     cursor: NsRef,
 }
 
-impl<'d, 'a> ScopeWalk<'d, 'a> {
-    pub(crate) fn new(
-        pages: &'d NamespacePageFactory<'a>,
-        scopes: &'d NamespaceScopes,
-        head: NsRef,
-    ) -> Self {
+impl<'d> ScopeWalk<'d> {
+    pub(crate) fn new(pages: NamespacesView<'d>, scopes: ScopesView<'d>, head: NsRef) -> Self {
         Self {
             pages,
             scopes,
@@ -416,7 +475,7 @@ impl<'d, 'a> ScopeWalk<'d, 'a> {
     }
 }
 
-impl Iterator for ScopeWalk<'_, '_> {
+impl Iterator for ScopeWalk<'_> {
     type Item = (NsRef, NamespaceNode);
 
     #[inline]
@@ -577,7 +636,7 @@ mod tests {
     #[test]
     fn scope_changes_coalesce() {
         let mut scopes = NamespaceScopes::default();
-        assert!(scopes.scope_at(0).is_null());
+        assert!(scopes.view().scope_at(0).is_null());
         scopes.set_scope(5, NsRef(1));
         scopes.set_scope(9, NsRef::NULL);
         // An element that starts where another one ended.
@@ -585,11 +644,11 @@ mod tests {
         // Back to the chain already in scope.
         scopes.set_scope(12, NsRef(2));
         assert_eq!(scopes.changes, [(5, NsRef(1)), (9, NsRef(2))]);
-        assert!(scopes.scope_at(4).is_null());
-        assert_eq!(scopes.scope_at(5), NsRef(1));
-        assert_eq!(scopes.scope_at(8), NsRef(1));
-        assert_eq!(scopes.scope_at(9), NsRef(2));
-        assert_eq!(scopes.scope_at(1000), NsRef(2));
+        assert!(scopes.view().scope_at(4).is_null());
+        assert_eq!(scopes.view().scope_at(5), NsRef(1));
+        assert_eq!(scopes.view().scope_at(8), NsRef(1));
+        assert_eq!(scopes.view().scope_at(9), NsRef(2));
+        assert_eq!(scopes.view().scope_at(1000), NsRef(2));
         scopes.set_scope(20, NsRef(1));
         scopes.set_scope(20, NsRef(2));
         assert_eq!(scopes.changes.len(), 2);

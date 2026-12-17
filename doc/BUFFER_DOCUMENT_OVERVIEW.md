@@ -208,12 +208,31 @@ Kept off the main node array because their access patterns differ:
 | --- | --- | --- |
 | `NamespacePageFactory` | always | In-scope namespace chains (namespace axis has different semantics) |
 | `NamespaceScopes` | always | Which chain is in scope at each node, and how to walk it (below) |
-| `NodeSourceSpans` | tracking enabled (`track_source_locations`) | Line/column for error reporting |
+| `NodeSourceSpans` | tracking enabled (`track_source_locations`) | Byte range of each element in the source, for error reporting |
 | id index (`id_elements`) | always | `xs:ID` → element node, for `fn:id` and `find_element_by_id`: an element whose typed value is a single `xs:ID` (simple type or simple content), the owner of an ID-typed attribute, or a node a host registered (`register_xml_id`) |
 | idrefs index | always | each IDREF token → the element and attribute nodes with the is-idrefs property, for `fn:idref` and `find_nodes_by_idref` |
 
 The shared `NameTable` (from `src/namespace/`) and a per-document
 `QNameTable` / `StringStore` carry the actual string data.
+
+**Where the tables are.** While a document is built its tables grow, as vectors
+and hash maps of the builder (`DraftDocument`, `src/document/draft.rs`).
+`finalize` copies each into the arena at its final length and frees the growing
+one: a list becomes a slice, the id and idrefs maps become a hash table of
+slices (`ArenaIndex`), the source spans stay in pages of 64 nodes, which then
+hold the recorded spans only.
+The text of the XML declaration goes into the arena too. `XmlDeclaration` has
+`String` fields, which an arena cannot hold, so `BufferDocument::xml_declaration`
+lends a copy from the `NameTable`, which makes one per different declaration it
+is asked for and keeps it. Only that call adds to the table, never a build: the
+text is the peer's, also in a document that is refused, and no parse limit
+covers it.
+A finished document therefore owns nothing outside its arena and has no
+destructor, which a constant assertion in `src/document/buffer.rs` checks. A
+host may move it into the arena (`arena.alloc(doc)`, as `compose::Composer`
+does), although a `Bump` runs no destructors: resetting or dropping the arena
+frees all of it. Up to 0.4.0 the tables of such a document stayed allocated
+until the process ended.
 
 `document::ElementIndex`, an index of elements by a hash of their local name,
 is not one of them: up to 0.4.0 the builder filed every element of a `Full`

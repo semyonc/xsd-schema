@@ -399,6 +399,25 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   element's other attributes: the element did not have it, and navigation
   found it where the element's content starts. It is now the element's last
   attribute, as `copy_attribute` already made it.
+- A `BufferDocument` (`xsd11`) moved into an arena leaked part of its memory.
+  Its nodes and short strings were in the arena, its tables (the lists of its
+  pages, strings and names, the long strings, the schema bindings, the
+  namespace scopes, the source spans, the ids and idrefs, the XML
+  declaration) on the heap, where only the document's destructor freed them,
+  and a `bumpalo::Bump` runs no destructors. A `compose::Composer` moves every
+  document it loads or builds into its arena, so the smallest kept about 2 KB
+  and a larger one 1 to 5 times the length of its text, until the process
+  ended; a host that calls `arena.alloc(doc)` itself lost the same. Since
+  0.2.0. Finishing a document now moves every table into the arena, and the
+  document has no destructor: all of it goes when the arena is reset or
+  dropped. A document dropped as a value was never affected, nor was
+  validation. No signature changed. The arena of a document now also holds
+  what was on the heap, which counts towards a limit set with
+  `Bump::set_allocation_limit`; arena and heap together, a document takes less
+  than before (up to 36 % in eight shapes measured).
+  `BufferDocument::xml_declaration` now lends a copy that the `NameTable`
+  makes when it is first asked for a declaration and keeps, as it keeps names;
+  `NameTable::heap_bytes` counts it. Building a document adds none.
 - XPath (`xsd11`): `fn:id` over a `RoXmlNavigator` document selected no
   element: the navigator kept the default `DomNavigator::find_element_by_id`,
   which finds none. `RoXmlNavigator::find_element_by_id` now answers the

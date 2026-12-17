@@ -519,10 +519,8 @@ impl<'a> BufferDocNavigator<'a> {
                 if !node.has_flag(Node::HAS_NMSP_DECLS) {
                     return Vec::new();
                 }
-                let head = match self.doc.element_namespaces.get(&elem) {
-                    Some(&h) => h,
-                    None => return Vec::new(),
-                };
+                // A declaring element is in the scope of its own chain.
+                let head = self.doc.namespace_scope(elem);
                 let boundary = self.find_local_ns_boundary(elem);
                 let mut result = Vec::new();
                 let mut ns_ref = head;

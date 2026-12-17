@@ -142,6 +142,11 @@ path = "tests/multi_document.rs"
 required-features = ["xsd11"]
 
 [[test]]
+name = "document_memory"
+path = "tests/document_memory.rs"
+required-features = ["xsd11"]
+
+[[test]]
 name = "compose_public_api"
 path = "tests/compose_public_api.rs"
 required-features = ["compose"]

@@ -9,11 +9,14 @@ use bumpalo::Bump;
 use crate::namespace::NameTable;
 use crate::schema::SchemaSet;
 
-use super::namespace::{NamespaceScopes, ScopeWalk};
-use super::{
-    BindingRemapTable, BufferDocumentOptions, DocumentKind, NamespacePageFactory, Node, NodePages,
-    NodeSourceSpans, NodeType, NsRef, QNameTable, StringStore, NULL,
-};
+use super::arena_index::ArenaIndex;
+use super::namespace::{NamespacesView, ScopeWalk, ScopesView};
+use super::page::NodesView;
+use super::qname::QNamesView;
+use super::source_spans::SpansView;
+use super::strings::StringsView;
+use super::type_remap::BindingsView;
+use super::{BufferDocumentOptions, DocumentKind, Node, NodeType, NsRef, NULL};
 
 /// Monotonic source of [`BufferDocument::serial`] values.
 ///
@@ -128,49 +131,18 @@ pub(crate) enum IdSlot {
 }
 
 impl IdSlot {
-    fn claims(&self) -> &[IdClaim] {
-        match self {
+    pub(crate) fn claims(&self) -> IdClaims<'_> {
+        IdClaims(match self {
             IdSlot::One(claim) => std::slice::from_ref(claim),
             IdSlot::Many(claims) => claims,
-        }
-    }
-
-    /// The first element in document order with this value inside `tree`.
-    pub(crate) fn in_tree(&self, tree: u32) -> Option<u32> {
-        match self {
-            IdSlot::One(claim) => (claim.tree == tree).then_some(claim.elem),
-            IdSlot::Many(claims) => claims
-                .iter()
-                .filter(|claim| claim.tree == tree)
-                .map(|claim| claim.elem)
-                .min(),
-        }
-    }
-
-    /// The first element in document order among the claimants that lie in
-    /// the node range `[start, end)` — a subtree, for
-    /// [`BufferDocument::element_by_id_in_subtree`].
-    pub(crate) fn in_range(&self, start: u32, end: u32) -> Option<u32> {
-        self.claims()
-            .iter()
-            .map(|claim| claim.elem)
-            .filter(|&elem| elem >= start && elem < end)
-            .min()
-    }
-
-    /// The first element in document order, across every tree of the buffer.
-    fn first(&self) -> u32 {
-        self.claims()
-            .iter()
-            .map(|claim| claim.elem)
-            .min()
-            .unwrap_or(NULL)
+        })
     }
 
     /// Whether `elem` of `tree` holds a claim of the given kind: made by an
     /// attribute (`manual == false`) or by `register_xml_id` (`manual`).
     pub(crate) fn has_claim(&self, tree: u32, elem: u32, manual: bool) -> bool {
         self.claims()
+            .0
             .iter()
             .any(|claim| claim.tree == tree && claim.elem == elem && (claim.attr == NULL) == manual)
     }
@@ -181,6 +153,7 @@ impl IdSlot {
     pub(crate) fn add(&mut self, claim: IdClaim) -> bool {
         let contested = self
             .claims()
+            .0
             .iter()
             .any(|held| held.tree == claim.tree && held.elem != claim.elem);
         match self {
@@ -202,6 +175,38 @@ impl IdSlot {
     /// Whether no claim is left, so the key can go.
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self, IdSlot::Many(claims) if claims.is_empty())
+    }
+}
+
+/// The claims on one id value, as a lookup reads them: those of an [`IdSlot`],
+/// or of an entry of a finished document's index.
+#[derive(Clone, Copy)]
+pub(crate) struct IdClaims<'c>(pub(crate) &'c [IdClaim]);
+
+impl IdClaims<'_> {
+    /// The first element in document order with this value inside `tree`.
+    pub(crate) fn in_tree(self, tree: u32) -> Option<u32> {
+        self.0
+            .iter()
+            .filter(|claim| claim.tree == tree)
+            .map(|claim| claim.elem)
+            .min()
+    }
+
+    /// The first element in document order among the claimants that lie in
+    /// the node range `[start, end)` — a subtree, for
+    /// [`BufferDocument::element_by_id_in_subtree`].
+    fn in_range(self, start: u32, end: u32) -> Option<u32> {
+        self.0
+            .iter()
+            .map(|claim| claim.elem)
+            .filter(|&elem| elem >= start && elem < end)
+            .min()
+    }
+
+    /// The first element in document order, across every tree of the buffer.
+    pub(crate) fn first(self) -> u32 {
+        self.0.iter().map(|claim| claim.elem).min().unwrap_or(NULL)
     }
 }
 
@@ -241,19 +246,22 @@ pub(crate) fn withdraw_id_claim(index: &mut HashMap<Box<str>, IdSlot>, key: &str
 /// Compact, cache-friendly XML document representation.
 ///
 /// Built on a flat array of 16-byte [`Node`] structs with power-of-2
-/// page addressing.  All string data lives in the arena or in the
-/// [`StringStore`]; qualified names are deduplicated via [`QNameTable`].
-#[allow(dead_code)] // fields used by builder/navigator in later steps
+/// page addressing, with its strings and its deduplicated qualified names in
+/// tables beside it.
+///
+/// Everything a document holds is in the arena it was built in: a document has
+/// no destructor, and dropping it frees nothing. It can be moved into that
+/// arena (`arena.alloc(doc)`), which runs no destructors, and goes when the
+/// arena is reset or dropped.
 pub struct BufferDocument<'a> {
-    pub(crate) arena: &'a Bump,
     /// Creation ordinal, unique within the process — see [`Self::serial`].
     pub(crate) serial: u64,
     pub(crate) kind: DocumentKind,
     pub(crate) names: &'a NameTable,
-    pub(crate) nodes: NodePages<'a>,
-    pub(crate) qname_table: QNameTable,
-    pub(crate) strings: StringStore<'a>,
-    pub(crate) binding_remap: BindingRemapTable,
+    pub(crate) nodes: NodesView<'a>,
+    pub(crate) qname_table: QNamesView<'a>,
+    pub(crate) strings: StringsView<'a>,
+    pub(crate) binding_remap: BindingsView<'a>,
     /// Whether any element or attribute node of this document carries a schema
     /// type annotation — see [`BufferDocument::has_type_annotations`].
     ///
@@ -267,25 +275,25 @@ pub struct BufferDocument<'a> {
     pub(crate) root: u32,
     pub(crate) options: BufferDocumentOptions,
     // Side tables
-    pub(crate) namespace_pages: NamespacePageFactory<'a>,
+    pub(crate) namespace_pages: NamespacesView<'a>,
     pub(crate) xml_namespace: NsRef,
-    pub(crate) element_namespaces: HashMap<u32, NsRef>,
     /// Which namespace chain is in scope at each node, and how to walk it
-    /// (see [`NamespaceScopes`]); maintained by the builder.
-    pub(crate) ns_scopes: NamespaceScopes,
-    pub(crate) source_spans: NodeSourceSpans,
+    /// (see [`NamespaceScopes`](super::namespace::NamespaceScopes));
+    /// maintained by the builder.
+    pub(crate) ns_scopes: ScopesView<'a>,
+    pub(crate) source_spans: SpansView<'a>,
     /// The id index: every element that answers to an id value — through an
     /// `xml:id`, an attribute whose typed value is an `xs:ID`, its own typed
     /// value, or `register_xml_id` — keyed by the normalized value; see
     /// [`id_index_key`] for the key and [`IdSlot`] for the claims and the tree
     /// scope.
-    pub(crate) id_elements: HashMap<Box<str>, IdSlot>,
+    pub(crate) id_elements: ArenaIndex<'a, IdClaim>,
     /// The idrefs index: for each IDREF value, the element and attribute
     /// nodes with the is-idrefs property ([`Node::IS_IDREFS`]) whose string
     /// value has it as a token (F&O 1.0 §15.5.3) — each node once per value,
     /// in filing order (see
     /// [`nodes_by_idref`](Self::nodes_by_idref)).
-    pub(crate) idrefs: HashMap<Box<str>, Vec<u32>>,
+    pub(crate) idrefs: ArenaIndex<'a, u32>,
     pub(crate) schema_set: Option<&'a SchemaSet>,
     /// Document-level base URI surfaced by `BufferDocNavigator::base_uri()`
     /// when no `xml:base` is found and the cursor reaches the document root.
@@ -296,15 +304,29 @@ pub struct BufferDocument<'a> {
     /// the document came from.
     pub(crate) fragment_base_uri: Option<&'a str>,
     /// The XML declaration of a document read from text.
-    pub(crate) xml_declaration: Option<crate::xml::XmlDeclaration>,
+    pub(crate) xml_declaration: Option<crate::xml::reader::XmlDeclRef<'a>>,
 }
+
+// A field with a destructor would be memory that a document moved into an
+// arena never gives back.
+const _: () = assert!(!std::mem::needs_drop::<BufferDocument<'static>>());
 
 impl<'a> BufferDocument<'a> {
     /// The XML declaration of a document read from text (by
     /// `BufferDocument::from_reader`, `BufferDocumentBuilder::build` or the
     /// typed build), if it had one.
+    ///
+    /// What is lent belongs to the document's [`NameTable`], which makes one
+    /// copy of each different declaration it is asked for and keeps it as long
+    /// as it lives, as it keeps names
+    /// ([`NameTable::heap_bytes`] counts it). Building a document does not add
+    /// one, only this call does. A host that keeps a table for documents it
+    /// does not trust can look at the declaration in
+    /// `ValidationEventHandler::on_xml_declaration` instead, which keeps
+    /// nothing.
     pub fn xml_declaration(&self) -> Option<&crate::xml::XmlDeclaration> {
-        self.xml_declaration.as_ref()
+        self.xml_declaration
+            .map(|declaration| self.names.keep_declaration(declaration))
     }
 
     // ── Namespace scope ────────────────────────────────────────────────
@@ -321,8 +343,8 @@ impl<'a> BufferDocument<'a> {
     /// binding in force before any other node of that prefix, which the walk
     /// may leave out. Readers keep the first node of each prefix.
     #[inline]
-    pub(crate) fn scope_walk(&self, head: NsRef) -> ScopeWalk<'_, 'a> {
-        ScopeWalk::new(&self.namespace_pages, &self.ns_scopes, head)
+    pub(crate) fn scope_walk(&self, head: NsRef) -> ScopeWalk<'a> {
+        ScopeWalk::new(self.namespace_pages, self.ns_scopes, head)
     }
 
     // ── Accessors ──────────────────────────────────────────────────────
@@ -546,17 +568,7 @@ impl<'a> BufferDocument<'a> {
     /// returns that sibling.  If the root is reached without finding a
     /// sibling, returns `self.nodes.len()` (end of document).
     pub fn subtree_end(&self, elem: u32) -> u32 {
-        let mut cursor = elem;
-        loop {
-            let node = self.nodes.get(cursor);
-            if node.next_sibling != NULL {
-                return node.next_sibling;
-            }
-            if node.parent == NULL {
-                return self.nodes.len();
-            }
-            cursor = node.parent;
-        }
+        self.nodes.subtree_end(elem)
     }
 
     /// The root of the tree `node` belongs to — the node the id index files a
@@ -580,20 +592,7 @@ impl<'a> BufferDocument<'a> {
     /// [`BufferDocNavigator::new_orphan`]: super::navigator::BufferDocNavigator::new_orphan
     /// [`BufferDocNavigator::new_assertion`]: super::navigator::BufferDocNavigator::new_assertion
     pub(crate) fn tree_root_of(&self, node: u32) -> u32 {
-        if self.kind == DocumentKind::Full {
-            // Nothing re-roots a `Full` document — `set_cta_fragment` turns
-            // the document into a `Fragment` — so every node descends from the
-            // document node.
-            return DOCUMENT_NODE;
-        }
-        let mut cursor = node;
-        loop {
-            let parent = self.nodes.get(cursor).parent;
-            if parent == NULL || parent == DOCUMENT_NODE {
-                return cursor;
-            }
-            cursor = parent;
-        }
+        self.nodes.tree_root_of(self.kind, node)
     }
 
     /// Whether `node_ref` is a node of this document.
@@ -617,8 +616,13 @@ impl<'a> BufferDocument<'a> {
     /// this looks across all of them. Use `get_element_by_id_in_tree` to stay
     /// inside one tree.
     pub fn get_element_by_id(&self, id: &str) -> Option<u32> {
+        Some(self.id_claims(id)?.first())
+    }
+
+    /// The claims on the id value `id`, normalized as the index keys are.
+    fn id_claims(&self, id: &str) -> Option<IdClaims<'a>> {
         let key = id_index_key(id)?;
-        self.id_elements.get(key.as_ref()).map(IdSlot::first)
+        self.id_elements.get(key.as_ref()).map(IdClaims)
     }
 
     /// Looks up an element node by its id **within one tree**, answering with
@@ -650,13 +654,12 @@ impl<'a> BufferDocument<'a> {
         if !self.has_node(node) {
             return None;
         }
-        let key = id_index_key(id)?;
-        let slot = self.id_elements.get(key.as_ref())?;
+        let claims = self.id_claims(id)?;
         let tree = self.tree_root_of(node);
         if tree == DOCUMENT_NODE {
-            Some(slot.first())
+            Some(claims.first())
         } else {
-            slot.in_tree(tree)
+            claims.in_tree(tree)
         }
     }
 
@@ -684,9 +687,7 @@ impl<'a> BufferDocument<'a> {
         ) {
             return None;
         }
-        let key = id_index_key(id)?;
-        let slot = self.id_elements.get(key.as_ref())?;
-        slot.in_range(root, self.subtree_end(root))
+        self.id_claims(id)?.in_range(root, self.subtree_end(root))
     }
 
     /// The element and attribute nodes with the is-idrefs property whose
@@ -704,7 +705,7 @@ impl<'a> BufferDocument<'a> {
                 .copied()
                 .filter(|&n| n >= start && n < end)
                 .collect(),
-            None => nodes.clone(),
+            None => nodes.to_vec(),
         };
         found.sort_unstable();
         found
@@ -789,37 +790,16 @@ impl<'a> BufferDocument<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::draft::DraftDocument;
     use crate::document::{Node, NodeType, NULL};
 
-    /// Helper: builds a minimal `BufferDocument` for testing.
-    fn make_doc<'a>(arena: &'a Bump, names: &'a NameTable) -> BufferDocument<'a> {
-        BufferDocument {
-            arena,
-            serial: next_document_serial(),
-            kind: DocumentKind::default(),
-            names,
-            nodes: NodePages::new(arena),
-            qname_table: QNameTable::new(),
-            strings: StringStore::new(arena),
-            binding_remap: BindingRemapTable::new(),
-            has_type_annotations: false,
-            root: 0,
-            options: BufferDocumentOptions::default(),
-            namespace_pages: NamespacePageFactory::new(arena),
-            xml_namespace: NsRef::NULL,
-            element_namespaces: HashMap::new(),
-            ns_scopes: NamespaceScopes::default(),
-            source_spans: NodeSourceSpans::new(),
-            id_elements: HashMap::new(),
-            idrefs: HashMap::new(),
-            schema_set: None,
-            fragment_base_uri: None,
-            xml_declaration: None,
-        }
+    /// Helper: a minimal document to push nodes into.
+    fn draft<'a>(arena: &'a Bump, names: &'a NameTable) -> DraftDocument<'a> {
+        DraftDocument::new(arena, names, None, BufferDocumentOptions::default())
     }
 
     /// Helper: allocate a node and write it.
-    fn push_node(doc: &mut BufferDocument<'_>, node: Node) -> u32 {
+    fn push_node(doc: &mut DraftDocument<'_>, node: Node) -> u32 {
         let idx = doc.nodes.alloc().unwrap();
         doc.nodes.set(idx, node);
         idx
@@ -839,7 +819,7 @@ mod tests {
     fn first_child_of() {
         let arena = Bump::new();
         let names = NameTable::new();
-        let doc = make_doc(&arena, &names);
+        let doc = draft(&arena, &names).finish();
         assert_eq!(doc.first_child_of(0), 1);
         assert_eq!(doc.first_child_of(5), 6);
         assert_eq!(doc.first_child_of(100), 101);
@@ -849,12 +829,13 @@ mod tests {
     fn first_content_child_of_no_children() {
         let arena = Bump::new();
         let names = NameTable::new();
-        let mut doc = make_doc(&arena, &names);
+        let mut doc = draft(&arena, &names);
 
         // Element without HAS_CHILDREN
         let elem = make_node(NodeType::Element, NULL, NULL, 0);
         push_node(&mut doc, elem);
 
+        let doc = doc.finish();
         assert_eq!(doc.first_content_child_of(0), None);
     }
 
@@ -862,7 +843,7 @@ mod tests {
     fn first_content_child_of_no_attrs() {
         let arena = Bump::new();
         let names = NameTable::new();
-        let mut doc = make_doc(&arena, &names);
+        let mut doc = draft(&arena, &names);
 
         // Element with children but no attributes
         let elem = make_node(NodeType::Element, NULL, NULL, Node::HAS_CHILDREN);
@@ -872,6 +853,7 @@ mod tests {
         let text = make_node(NodeType::Text, 0, NULL, 0);
         push_node(&mut doc, text); // 1
 
+        let doc = doc.finish();
         assert_eq!(doc.first_content_child_of(0), Some(1));
     }
 
@@ -879,7 +861,7 @@ mod tests {
     fn first_content_child_of_with_attrs() {
         let arena = Bump::new();
         let names = NameTable::new();
-        let mut doc = make_doc(&arena, &names);
+        let mut doc = draft(&arena, &names);
 
         // Element with both attributes and children
         let elem = make_node(
@@ -910,6 +892,7 @@ mod tests {
         let text = make_node(NodeType::Text, 0, NULL, 0);
         push_node(&mut doc, text); // 5
 
+        let doc = doc.finish();
         // first_content_child_of should skip both attribute pairs → index 5
         assert_eq!(doc.first_content_child_of(0), Some(5));
     }
@@ -918,7 +901,7 @@ mod tests {
     fn subtree_end_with_sibling() {
         let arena = Bump::new();
         let names = NameTable::new();
-        let mut doc = make_doc(&arena, &names);
+        let mut doc = draft(&arena, &names);
 
         // Root at 0
         let root = make_node(NodeType::Root, NULL, NULL, Node::HAS_CHILDREN);
@@ -932,6 +915,7 @@ mod tests {
         let sib = make_node(NodeType::Element, 0, NULL, 0);
         push_node(&mut doc, sib); // 2
 
+        let doc = doc.finish();
         assert_eq!(doc.subtree_end(1), 2);
     }
 
@@ -939,7 +923,7 @@ mod tests {
     fn subtree_end_walks_ancestors() {
         let arena = Bump::new();
         let names = NameTable::new();
-        let mut doc = make_doc(&arena, &names);
+        let mut doc = draft(&arena, &names);
 
         // Root at 0, has sibling at 5 (hypothetical)
         let root = make_node(NodeType::Root, NULL, NULL, Node::HAS_CHILDREN);
@@ -961,6 +945,7 @@ mod tests {
         let uncle = make_node(NodeType::Element, 0, NULL, 0);
         push_node(&mut doc, uncle); // 4
 
+        let doc = doc.finish();
         // child(2) has no sibling → walk to parent(1) which has sibling 4
         assert_eq!(doc.subtree_end(2), 4);
     }
@@ -969,7 +954,7 @@ mod tests {
     fn subtree_end_at_document_end() {
         let arena = Bump::new();
         let names = NameTable::new();
-        let mut doc = make_doc(&arena, &names);
+        let mut doc = draft(&arena, &names);
 
         // Root at 0, no sibling, parent = NULL
         let root = make_node(NodeType::Root, NULL, NULL, Node::HAS_CHILDREN);
@@ -979,6 +964,7 @@ mod tests {
         let elem = make_node(NodeType::Element, 0, NULL, 0);
         push_node(&mut doc, elem); // 1
 
+        let doc = doc.finish();
         // elem(1) has no sibling → walk to root(0) which has parent = NULL → nodes.len()
         assert_eq!(doc.subtree_end(1), doc.nodes.len());
         assert_eq!(doc.subtree_end(1), 2);
@@ -988,7 +974,7 @@ mod tests {
     fn get_element_by_id_found() {
         let arena = Bump::new();
         let names = NameTable::new();
-        let mut doc = make_doc(&arena, &names);
+        let mut doc = draft(&arena, &names);
         doc.id_elements.insert(
             "foo".into(),
             IdSlot::One(IdClaim {
@@ -998,6 +984,7 @@ mod tests {
             }),
         );
 
+        let doc = doc.finish();
         assert_eq!(doc.get_element_by_id("foo"), Some(42));
         // The lookup normalizes its argument the way the key was normalized.
         assert_eq!(doc.get_element_by_id("  foo\n"), Some(42));
@@ -1026,11 +1013,11 @@ mod tests {
     fn an_id_slot_answers_with_the_first_element_of_each_tree() {
         let mut slot = IdSlot::One(claim(1, 1, 2));
         assert!(slot.add(claim(1, 9, 10)), "the tree already has one");
-        assert_eq!(slot.in_tree(1), Some(1));
+        assert_eq!(slot.claims().in_tree(1), Some(1));
         assert!(!slot.add(claim(5, 5, 6)), "another tree gets its own entry");
-        assert_eq!(slot.in_tree(5), Some(5));
-        assert_eq!(slot.in_tree(7), None);
-        assert_eq!(slot.first(), 1, "first in document order");
+        assert_eq!(slot.claims().in_tree(5), Some(5));
+        assert_eq!(slot.claims().in_tree(7), None);
+        assert_eq!(slot.claims().first(), 1, "first in document order");
         // A second claim of the same element is not a duplicate.
         let mut own = IdSlot::One(claim(1, 1, 2));
         assert!(!own.add(claim(1, 1, NULL)));
@@ -1043,11 +1030,11 @@ mod tests {
         slot.add(claim(1, 9, 10));
         slot.add(claim(1, 7, 8));
         slot.withdraw(4);
-        assert_eq!(slot.in_tree(1), Some(7), "next in document order");
+        assert_eq!(slot.claims().in_tree(1), Some(7), "next in document order");
         slot.withdraw(8);
-        assert_eq!(slot.in_tree(1), Some(9));
+        assert_eq!(slot.claims().in_tree(1), Some(9));
         slot.withdraw(99); // no such claim: nothing changes
-        assert_eq!(slot.in_tree(1), Some(9));
+        assert_eq!(slot.claims().in_tree(1), Some(9));
         slot.withdraw(10);
         assert!(slot.is_empty());
 
@@ -1064,7 +1051,10 @@ mod tests {
         assert!(!file_id_claim(&mut index, "k", claim(1, 3, 4)));
         assert!(file_id_claim(&mut index, "k", claim(1, 5, 6)));
         withdraw_id_claim(&mut index, "k", 4);
-        assert_eq!(index.get("k").and_then(|slot| slot.in_tree(1)), Some(5));
+        assert_eq!(
+            index.get("k").and_then(|slot| slot.claims().in_tree(1)),
+            Some(5)
+        );
         withdraw_id_claim(&mut index, "k", 6);
         assert!(index.is_empty());
         withdraw_id_claim(&mut index, "absent", 6); // harmless
@@ -1074,7 +1064,7 @@ mod tests {
     fn get_element_by_id_not_found() {
         let arena = Bump::new();
         let names = NameTable::new();
-        let doc = make_doc(&arena, &names);
+        let doc = draft(&arena, &names).finish();
 
         assert_eq!(doc.get_element_by_id("nonexistent"), None);
     }
