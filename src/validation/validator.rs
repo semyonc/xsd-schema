@@ -207,8 +207,24 @@ impl<'a> SchemaValidator<'a> {
     /// validation and is evaluated either way. The flag is never dropped;
     /// only `new_main_document`, which selects a different assertion mode,
     /// removes it.
+    ///
+    /// `schema_set` is a compiled set. For a set whose processing returned
+    /// an error (one kept after a failed
+    /// [`load_and_process_schema`](crate::pipeline::load_and_process_schema)),
+    /// whose components may be left half processed, nothing is prepared:
+    /// [`content_model_failures`](Self::content_model_failures) names every
+    /// complex type, [`describe_content_model`](Self::describe_content_model)
+    /// answers `None`, and every run stops at its first element with the
+    /// operational failure `validation-preparation-failed`, which
+    /// [`end_validation`](ValidationRuntime::end_validation) returns.
     pub fn new(schema_set: &'a SchemaSet, flags: ValidationFlags) -> Self {
-        let subst_groups = build_substitution_group_map(schema_set);
+        // A set whose processing failed is not walked: its types may be
+        // derived from themselves.
+        let subst_groups = if schema_set.processing_failed() {
+            SubstitutionGroupMap::default()
+        } else {
+            build_substitution_group_map(schema_set)
+        };
         let content_models = build_content_models(schema_set);
         SchemaValidator {
             schema_set,
@@ -267,8 +283,12 @@ impl<'a> SchemaValidator<'a> {
     /// so.
     ///
     /// Returns `None` when `ct_key` does not belong to this validator's schema
-    /// set.
+    /// set, and for a set whose processing returned an error (see
+    /// [`new`](Self::new)).
     pub fn describe_content_model(&self, ct_key: ComplexTypeKey) -> Option<ContentModelReport> {
+        if self.schema_set.processing_failed() {
+            return None;
+        }
         report_from_prepared(
             self.schema_set,
             ct_key,

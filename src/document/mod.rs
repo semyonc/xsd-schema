@@ -8,9 +8,11 @@
 //!
 //! The entire module is compiled only when the `xsd11` feature is enabled.
 
+pub(crate) mod arena_index;
 pub mod buffer;
 pub mod builder;
 pub mod copy;
+pub(crate) mod draft;
 pub mod element_index;
 pub mod error;
 pub(crate) mod namespace;

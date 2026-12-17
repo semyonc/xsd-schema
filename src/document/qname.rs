@@ -6,6 +6,7 @@
 
 use crate::ids::NameId;
 use ahash::RandomState;
+use bumpalo::Bump;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 /// Atomized qualified name — 20 bytes, `Copy`.
@@ -28,6 +29,9 @@ pub struct QNameAtom {
     pub local_name: NameId,
     pub namespace_uri: NameId,
     pub prefix: NameId,
+    /// A hash of the local name, the key of an
+    /// [`ElementIndex`](super::ElementIndex); part of the atom's identity.
+    /// The document builder sets it to 0 for every name.
     pub local_name_hash: u32,
     /// Index into the per-document `StringStore` (not `NameTable`).
     /// Excluded from `PartialEq` / `hash_atom` — see struct doc.
@@ -170,7 +174,18 @@ impl QNameTable {
     /// Panics if `idx` is out of range.
     #[inline]
     pub fn get(&self, idx: u32) -> QNameAtom {
-        self.atoms[idx as usize]
+        self.view().get(idx)
+    }
+
+    /// The atoms as they stand.
+    #[inline]
+    pub(crate) fn view(&self) -> QNamesView<'_> {
+        QNamesView(&self.atoms)
+    }
+
+    /// The atoms of a finished document.
+    pub(crate) fn finish(self, arena: &Bump) -> QNamesView<'_> {
+        QNamesView(arena.alloc_slice_copy(&self.atoms))
     }
 
     // ── Internal helpers ──────────────────────────────────────────────
@@ -209,6 +224,19 @@ impl QNameTable {
             self.nexts[idx] = self.buckets[bucket_idx];
             self.buckets[bucket_idx] = idx as i32;
         }
+    }
+}
+
+/// The names of a document by index (see [`QNameTable`]): all a reader needs
+/// of the table. Finding the index of a name is the builder's business.
+#[derive(Clone, Copy)]
+pub(crate) struct QNamesView<'a>(&'a [QNameAtom]);
+
+impl QNamesView<'_> {
+    /// See [`QNameTable::get`].
+    #[inline]
+    pub(crate) fn get(self, idx: u32) -> QNameAtom {
+        self.0[idx as usize]
     }
 }
 

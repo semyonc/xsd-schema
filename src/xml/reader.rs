@@ -655,7 +655,7 @@ struct DeclSeen {
 
 /// The XML declaration of the document being read, borrowed from the reader:
 /// an [`XmlDeclaration`] without its strings.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct XmlDeclRef<'r> {
     /// The `version` pseudo-attribute, e.g. `"1.0"`.
     pub(crate) version: &'r str,
@@ -672,6 +672,16 @@ impl XmlDeclRef<'_> {
             version: self.version.to_string(),
             encoding: self.encoding.map(str::to_string),
             standalone: self.standalone,
+        }
+    }
+}
+
+impl<'r> From<&'r XmlDeclaration> for XmlDeclRef<'r> {
+    fn from(declaration: &'r XmlDeclaration) -> Self {
+        Self {
+            version: &declaration.version,
+            encoding: declaration.encoding.as_deref(),
+            standalone: declaration.standalone,
         }
     }
 }

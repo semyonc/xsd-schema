@@ -1138,10 +1138,13 @@ fn facet_derivation_compares_values() {
                     subset("xs:double", &["0"], "-0"),
                     true,
                 ),
+                // Datatypes §4.1.5, Applicable Facets: boolean takes
+                // "pattern, whiteSpace, assertions", no enumeration
+                // (§3.3.2.3; XSD 1.0 alike).
                 (
                     "enumeration 1 under {true} of boolean",
                     subset("xs:boolean", &["true"], "1"),
-                    true,
+                    false,
                 ),
                 (
                     "enumeration 0a under {0A} of hexBinary",

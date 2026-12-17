@@ -662,6 +662,39 @@ equality, facets, `VALIDATOR_REGISTRY`). They should not depend on a concrete
 DOM implementation, and they should not reimplement type machinery — see the
 *One datatype layer for both engines* invariant below.
 
+#### Compile-time optimization
+
+There is one AST and one evaluator. `XPathExpr::compile` binds the tree and
+then runs a pass over the bound tree (`src/xpath/optimize.rs`) that decides,
+once per expression, which cheaper form each node may take, and records the
+decision as a mark on the node. The evaluator reads the marks; a node without
+one is evaluated the general way. The marks cover the shapes that dominate
+real expressions:
+
+- **Paths read without a collected sequence.** `count`, `exists`, `empty`,
+  `boolean` and `not` of a path take its nodes as the steps produce them. A
+  path whose steps cannot give duplicates or leave document order skips the
+  sort and the duplicate removal, and a leading `//name` is one scan of the
+  descendants.
+- **Attribute steps and comparisons.** `@name` goes to the attributes of that
+  name rather than through the general axis iterator, and `@name op literal`
+  compares the attribute's value with the literal directly when the result is
+  the same as the general comparison (not in XPath 1.0 compatibility mode, not
+  under a default collation other than the codepoint one).
+- **Predicates in place.** A predicate that reads only its own node — not
+  positional, no `position()` or `last()`, only built-in calls — is tested on
+  each candidate as the step produces it instead of over a buffered sequence;
+  `[p][n]`, `[p][last()]` and `[p][position() = n]` pick their node the same
+  way.
+
+A mark is set only where the form gives what the general evaluation gives:
+the same value, the same error, the same warnings and the same calls of a
+host's functions and collations. The one exception is opt-in:
+`XPathContext::with_early_exit(true)` lets an evaluation stop once its result
+is decided, which can skip an error a later node would have raised (the
+Introduction, §3, has the contract). The schema validator never turns it on,
+so assertions and type alternatives keep their outcome.
+
 ---
 
 ## Module Map

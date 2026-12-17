@@ -47,6 +47,9 @@ pub mod context;
 pub mod error;
 pub mod item_set;
 pub mod iterator;
+// The document-order sort of the engine, which also orders the trees a
+// navigator cannot order against each other. Internal.
+pub(crate) mod document_order;
 // Indexed evaluation of the general comparison operators. Internal: it only
 // ever changes how fast `operators` answers a comparison, never the answer.
 pub(crate) mod general_compare;
@@ -91,6 +94,9 @@ pub mod eval;
 // `XPathExpr` (re-exported below).
 pub(crate) mod deps;
 
+// What compiling decides about a bound expression: work its handlers can skip.
+pub(crate) mod optimize;
+
 // High-level public API
 pub mod api;
 
@@ -108,7 +114,9 @@ pub use crate::navigator::{
 };
 
 // High-level API re-exports
-pub use self::api::{EvalValue, ExternalVar, TypedEvaluator, XPathEvaluator, XPathExpr};
+pub use self::api::{
+    EvalValue, ExternalVar, TypedEvaluator, XPathEvaluator, XPathExpr, XPathSession,
+};
 
 // Re-export key parser types
 pub use self::arena::{AstArena, AstNodeId, SourceSpan};

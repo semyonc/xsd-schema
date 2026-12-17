@@ -174,6 +174,7 @@ fn validate_applicable_facets(
                 check(facets.length.is_some(), FacetKind::Length);
                 check(facets.min_length.is_some(), FacetKind::MinLength);
                 check(facets.max_length.is_some(), FacetKind::MaxLength);
+                check(facets.enumeration.is_some(), FacetKind::Enumeration);
                 check(facets.whitespace.is_some(), FacetKind::Whitespace);
                 check(facets.min_inclusive.is_some(), FacetKind::MinInclusive);
                 check(facets.max_inclusive.is_some(), FacetKind::MaxInclusive);
@@ -1326,7 +1327,13 @@ pub(super) fn validate_simple_content_restriction_facets(
     if !atomic {
         facets.enumeration = None;
     }
-    sc.facets.merge_with_base(&facets, datatype).map_err(|e| {
+    // In the year count of the schema's version, as a simple type restriction
+    // merges (XML Schema 1.0 Part 2 §3.2.7: "There is no year 0 … '-0001' is
+    // the lexical representation of the year 1 Before Common Era").
+    let merged = sc
+        .facets
+        .merge_with_base_in(&facets, datatype, schema_set.is_xsd10());
+    merged.map_err(|e| {
         SchemaError::structural(
             "cos-st-restricts",
             format!(
@@ -1429,6 +1436,7 @@ fn inapplicable_facets(
         (facets.length.is_some(), FacetKind::Length),
         (facets.min_length.is_some(), FacetKind::MinLength),
         (facets.max_length.is_some(), FacetKind::MaxLength),
+        (facets.enumeration.is_some(), FacetKind::Enumeration),
         (facets.whitespace.is_some(), FacetKind::Whitespace),
         (facets.min_inclusive.is_some(), FacetKind::MinInclusive),
         (facets.max_inclusive.is_some(), FacetKind::MaxInclusive),
@@ -1450,9 +1458,10 @@ fn inapplicable_facets(
                 FacetKind::Length
                     | FacetKind::MinLength
                     | FacetKind::MaxLength
+                    | FacetKind::Enumeration
                     | FacetKind::Whitespace
             ),
-            SimpleTypeVariety::Union => true,
+            SimpleTypeVariety::Union => *kind != FacetKind::Enumeration,
             SimpleTypeVariety::Atomic => {
                 datatype != crate::types::XmlTypeCode::AnySimpleType
                     && matches!(

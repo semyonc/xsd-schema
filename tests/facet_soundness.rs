@@ -1421,14 +1421,14 @@ fn enumeration_values_are_values_of_the_base_type() {
     assert_no_failures(&failures);
 }
 
-/// Every primitive datatype (and the string types whose own whiteSpace is
-/// not `collapse` is covered above): an enumeration value written with
+/// Every primitive datatype that takes an enumeration (`xs:boolean` takes
+/// none, Datatypes §4.1.5; and the string types whose own whiteSpace is not
+/// `collapse` are covered above): an enumeration value written with
 /// surrounding spaces is the value its base type's lexical mapping gives
 /// after whiteSpace collapse.
 #[test]
 fn padded_enumeration_values_of_every_primitive() {
     let mut types = vec![
-        ("pBool", "xs:boolean", " true ", "1"),
         ("pDec", "xs:decimal", " 1.5 ", "1.50"),
         ("pInt", "xs:integer", " 7 ", "7"),
         ("pFloat", "xs:float", " 0.5 ", "0.5"),

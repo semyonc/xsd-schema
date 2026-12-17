@@ -579,6 +579,14 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     /// attribute, invalid by XSD 1.1 §3.2.4.1 clause 5, is not reported a
     /// second time.
     xsi_type_unresolved_reported: Option<u64>,
+    /// Set when an attribute is handed to identity-constraint field matching
+    /// ([`post_process_attribute`](Self::post_process_attribute) or
+    /// [`count_skipped_attribute_ic_matches`](Self::count_skipped_attribute_ic_matches)).
+    /// [`validate_xsi_attribute_on_element`](Self::validate_xsi_attribute_on_element)
+    /// clears it before it validates an `xsi:` attribute, so that it feeds
+    /// one the validation has not fed already: an attribute is one node to a
+    /// field (Structures §3.11.4, Identity-constraint Satisfied clause 3).
+    attribute_fed_to_fields: bool,
     /// `!Send + !Sync` marker
     _not_thread_safe: PhantomData<*const ()>,
 }
@@ -600,6 +608,15 @@ pub(crate) struct PreparedSchemaFacts {
 #[cfg(feature = "xsd11")]
 impl PreparedSchemaFacts {
     pub(crate) fn of(schema_set: &SchemaSet) -> Self {
+        if schema_set.processing_failed() {
+            // Not scanned, and nothing skipped: no run gets past its first
+            // element.
+            return PreparedSchemaFacts {
+                has_inheritable_attributes: true,
+                has_xpath_expressions: true,
+                has_clock_reading_facets: true,
+            };
+        }
         PreparedSchemaFacts {
             has_inheritable_attributes: schema_has_inheritable_attributes(schema_set),
             has_xpath_expressions: schema_has_xpath_expressions(schema_set),
@@ -945,12 +962,66 @@ enum EndOfAttributesOutcome {
 pub(crate) struct PreparedContentModels {
     pub(crate) models: ContentModelMap,
     pub(crate) failures: HashMap<ComplexTypeKey, String, BuildHasherDefault<AHasher>>,
+    /// XSD 1.1: the substitution groups with their abstract members, which
+    /// the local bindings of a content model read
+    /// ([`collect_local_bindings`](crate::schema::edc::collect_local_bindings))
+    /// and content-model matching does not; built at the first need
+    /// ([`Self::binding_substitution_groups`]).
+    #[cfg(feature = "xsd11")]
+    binding_subst_groups: std::cell::OnceCell<Option<SubstitutionGroupMap>>,
+}
+
+impl PreparedContentModels {
+    /// XSD 1.1: the substitution groups the local bindings of a content
+    /// model read: with their abstract members, which content-model matching
+    /// leaves out (an abstract declaration matches no element). A content
+    /// model contains a member ·implicitly· whether or not it is abstract —
+    /// Structures 1.1 §3.8.6.3: "A list of particles implicitly contains an
+    /// element declaration if and only if a member of the list contains that
+    /// element declaration in its ·substitution group·", and §3.3.6.4: "An
+    /// element declaration is in the substitution group of HEAD if and only
+    /// if it is ·substitutable· for HEAD" (Substitution Group OK
+    /// (Transitive), §3.3.6.3, has no {abstract} condition) — so an abstract
+    /// member has its own declared type as its ·locally declared type·
+    /// (§3.4.4.1 clause 2).
+    ///
+    /// Built once per validator, at the first call; `None` for an XSD 1.0
+    /// set (which has no locally declared type) and where no group has a
+    /// member.
+    #[cfg(feature = "xsd11")]
+    pub(crate) fn binding_substitution_groups(
+        &self,
+        schema_set: &SchemaSet,
+    ) -> Option<&SubstitutionGroupMap> {
+        self.binding_subst_groups
+            .get_or_init(|| {
+                if !schema_set.is_xsd11() {
+                    return None;
+                }
+                let map = crate::compiler::build_substitution_group_map_with_abstract(schema_set);
+                (!map.is_empty()).then_some(map)
+            })
+            .as_ref()
+    }
 }
 
 pub(crate) fn build_content_models(schema_set: &SchemaSet) -> PreparedContentModels {
     let mut models = ContentModelMap::default();
     let mut failures: HashMap<ComplexTypeKey, String, BuildHasherDefault<AHasher>> =
         HashMap::default();
+    if schema_set.processing_failed() {
+        // Not walked: its types may be derived from themselves. No run gets
+        // past its first element (`check_element_start_preconditions`).
+        for ct_key in schema_set.arenas.complex_types.keys() {
+            failures.insert(ct_key, PROCESSING_FAILED.to_string());
+        }
+        return PreparedContentModels {
+            models,
+            failures,
+            #[cfg(feature = "xsd11")]
+            binding_subst_groups: std::cell::OnceCell::new(),
+        };
+    }
     for (ct_key, ct_data) in schema_set.arenas.complex_types.iter() {
         if matches!(
             determine_content_type(schema_set, ct_data),
@@ -971,8 +1042,18 @@ pub(crate) fn build_content_models(schema_set: &SchemaSet) -> PreparedContentMod
             }
         }
     }
-    PreparedContentModels { models, failures }
+    PreparedContentModels {
+        models,
+        failures,
+        #[cfg(feature = "xsd11")]
+        binding_subst_groups: std::cell::OnceCell::new(),
+    }
 }
+
+/// Why nothing is prepared for a set whose processing returned an error
+/// (`SchemaSet::processing_failed`).
+const PROCESSING_FAILED: &str =
+    "the processing of the schema set returned an error: it is not a compiled set";
 
 /// Determine the [`ContentType`] of a complex type from its `ComplexTypeDefData`.
 ///
@@ -1195,6 +1276,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             has_clock_reading_facets: facts.has_clock_reading_facets,
             run_clock: crate::clock::SharedClock::new(),
             xsi_type_unresolved_reported: None,
+            attribute_fed_to_fields: false,
             _not_thread_safe: PhantomData,
         }
     }
@@ -2217,12 +2299,22 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     }
 
     /// Element-start step 1: entry preconditions — a terminal operational
-    /// failure short-circuits the run, the state machine must allow an element
+    /// failure short-circuits the run, a set whose processing returned an
+    /// error raises one, the state machine must allow an element
     /// start, and (XSD 1.1) the root element asserts the `PROCESS_ASSERTIONS` ↔
     /// [`AssertionSource`] invariant. Returns `false` when the caller must
     /// abandon the start with [`ElementStartOutcome::Invalid`].
     fn check_element_start_preconditions(&mut self) -> bool {
         if self.operational_failure.is_some() {
+            return false;
+        }
+        if self.schema_set.processing_failed() {
+            self.fail_operational(
+                "validation-preparation-failed",
+                "The processing of the schema set returned an error: it is not a compiled \
+                 set; assessment aborted"
+                    .to_string(),
+            );
             return false;
         }
         // The parent's attributes are behind; none of them is this element's.
@@ -2654,6 +2746,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// The local bindings of the content model of `ct` (and its base
     /// types), collected once per run and type: both the locally declared
     /// type and the dynamic EDC read them for every element a wildcard takes.
+    /// Substitution groups count with their abstract members
+    /// ([`PreparedContentModels::binding_substitution_groups`]).
     #[cfg(feature = "xsd11")]
     fn local_bindings(&self, ct: ComplexTypeKey) -> std::rc::Rc<crate::schema::edc::LocalBindings> {
         if let Some(b) = self.local_bindings.borrow().get(&ct) {
@@ -2661,7 +2755,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         }
         let b = std::rc::Rc::new(crate::schema::edc::collect_local_bindings(
             self.schema_set,
-            self.subst_groups.as_ref(),
+            self.content_models
+                .binding_substitution_groups(self.schema_set),
             ct,
         ));
         self.local_bindings
@@ -3756,8 +3851,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// fold the result into the owning element: record it in `seen_attributes`
     /// (so a user-declared `use="required"` attribute use targeting `xsi:type` /
     /// `xsi:nil` / `xsi:schemaLocation` / `xsi:noNamespaceSchemaLocation` is
-    /// satisfied by the instance attribute), slice off its error codes, and
-    /// track attribute `[validation attempted]` on the parent (§3.3.5.1).
+    /// satisfied by the instance attribute), slice off its error codes,
+    /// track attribute `[validation attempted]` on the parent (§3.3.5.1), and
+    /// hand it to identity-constraint field matching unless the validation
+    /// did so already.
     fn validate_xsi_attribute_on_element(
         &mut self,
         local_name: NameId,
@@ -3770,6 +3867,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             .last()
             .map(|ev| ev.error_codes.len())
             .unwrap_or(0);
+        self.attribute_fed_to_fields = false;
         let mut result = self.validate_xsi_attribute(local_name, value);
         if let Some(ev) = self.validation_stack.last_mut() {
             // Record xsi:* attributes in seen_attributes so user-declared
@@ -3802,7 +3900,17 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // Feed xsi: attributes to IC field matching so that a field selecting
         // @* on an element with both schema and xsi: attributes correctly
         // detects the multi-node condition (cvc-identity-constraint.4.2.1).
-        self.post_process_attribute(local_name, namespace, value, &result);
+        // Once: an `xsi:` name other than the four built-in ones is assessed
+        // as any other attribute is, and the attribute wildcard or declaration
+        // that takes it has fed it already. Structures §3.11.4,
+        // Identity-constraint Satisfied clause 3: F "evaluates … to a sequence
+        // of nodes S. S contains zero or more ·skipped· nodes, at most one
+        // node whose ·governing· type definition is either a simple type
+        // definition or a complex type definition with {variety} simple, and
+        // no other nodes."
+        if !self.attribute_fed_to_fields {
+            self.post_process_attribute(local_name, namespace, value, &result);
+        }
         result
     }
 
@@ -8003,17 +8111,27 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     }
 
     /// Count a skip-processed attribute toward identity-constraint field
-    /// multi-node detection (cvc-identity-constraint.4.2.1).
+    /// multi-node detection (cvc-identity-constraint.4.2.1), under XSD 1.0.
     ///
     /// Skip-processed attributes cannot contribute a typed value to an IC field
     /// (§3.11.4), so the field slot stays absent — `xs:key` will report a
-    /// missing-field violation. However, the attribute IS still selected by the
-    /// field XPath, so it must count toward multi-node detection.
+    /// missing-field violation. Under XSD 1.0 the attribute is still a node the
+    /// field selects, so it counts toward multi-node detection. Under XSD 1.1
+    /// it does not: Identity-constraint Satisfied clause 3, F "evaluates … to
+    /// a sequence of nodes S. S contains zero or more ·skipped· nodes, at most
+    /// one node whose ·governing· type definition is either a simple type
+    /// definition or a complex type definition with {variety} simple, and no
+    /// other nodes" (§3.11.4), and an attribute ·attributed· to a skip
+    /// wildcard is ·skipped· (§3.10.4.1).
     fn count_skipped_attribute_ic_matches(
         &mut self,
         local_name: NameId,
         namespace: Option<NameId>,
     ) {
+        self.attribute_fed_to_fields = true;
+        if self.schema_set.is_xsd11() {
+            return;
+        }
         let ns = namespace.unwrap_or(NameId(0));
         let mut multi_node_ic: Vec<(NameId, usize, usize)> = Vec::new();
         for cs in &mut self.active_constraints {
@@ -8175,6 +8293,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         result: &SchemaInfo,
     ) {
         let ns = namespace.unwrap_or(NameId(0));
+        self.attribute_fed_to_fields = true;
 
         // Identity constraint: check field attribute matches. The whole block
         // — including the QName re-resolution and the typed-value clone it

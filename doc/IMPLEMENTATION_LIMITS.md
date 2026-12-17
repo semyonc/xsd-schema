@@ -118,7 +118,11 @@ refuses the schema components that need it (`xs:assert`, `xs:assertion`,
 `xs:alternative`, `xs:explicitTimezone`, `xs:openContent`,
 `xs:defaultOpenContent`, `xs:override`, `xpathDefaultNamespace`, `notNamespace`
 and `notQName` on `xs:any` and `xs:anyAttribute`, and an `xs:all` extension of
-an `xs:all`). One difference is silent there: it does not give an element a
+an `xs:all`). It also refuses an `xs:all` that holds an
+`<xs:group ref>` to a named `xs:all` group, which Structures 1.1 §3.8.6.2 (All
+Group Limited, clause 1.3) allows, with `cos-nonambig` and the message "xs:all
+group can only contain element particles in XSD 1.0". One difference is silent
+there: it does not give an element a
 wildcard takes its ·locally declared type· (Structures 1.1 §3.4.4.1) nor
 check it against a declaration of its name in the content model (§3.4.4.2
 clause 5): with a local `a` of `xs:int` followed by a lax wildcard,

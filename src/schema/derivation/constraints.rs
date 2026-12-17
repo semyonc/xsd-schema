@@ -7,7 +7,7 @@ use super::attributes::{resolve_single_attribute_use, EffectiveAttributeUse};
 use super::complex::effective_simple_content_type_key;
 use super::format_type_name;
 use crate::error::{SchemaError, SchemaResult};
-use crate::ids::{AttributeGroupKey, AttributeKey, ComplexTypeKey, ElementKey, NameId, TypeKey};
+use crate::ids::{AttributeGroupKey, ComplexTypeKey, ElementKey, NameId, TypeKey};
 use crate::parser::frames::{AttributeUseKind, DerivationMethod};
 use crate::parser::location::SourceRef;
 use crate::schema::SchemaSet;
@@ -654,28 +654,30 @@ fn simple_content_ancestor(
 /// `(target_namespace, name)`. Two distinct attribute declarations with the
 /// same expanded name are forbidden by both XSD 1.0 and XSD 1.1.
 ///
-/// The check is keyed by *declaration identity*, not by `(name, namespace)`,
-/// so reaching the same declaration along multiple paths (including XSD 1.1
-/// circular attribute groups) does not produce a false positive — only
-/// genuinely distinct declarations that happen to share an expanded name
-/// are flagged. The W3C `attQ011` fixture exercises the cross-attribute-
-/// group case where attribute "foo" appears once via a global
-/// `<attribute ref="x:foo"/>` reference and once via a redefined
+/// The uses are collected by *attribute use identity* — where the
+/// `<xs:attribute>` is written — for a reference as for a local declaration:
+/// an `<xs:attribute ref>` "maps to an Attribute Use component" of its own
+/// (§3.2.2), so two references to one global declaration are two uses with
+/// one expanded name, and refused. One attribute group reached along several
+/// paths (a diamond, the same group in a base type and its extension, XSD 1.1
+/// circular attribute groups) contributes its uses once: {attribute uses} is
+/// a union of sets (§3.4.2.4). The set includes the uses inherited from every
+/// base type, through restrictions as through extensions, except those a
+/// restriction keeps out by stating or prohibiting their name (§3.4.2.4
+/// clause 3.2). The W3C `attQ011` fixture exercises the
+/// cross-attribute-group case where attribute "foo" appears once via a
+/// global `<attribute ref="x:foo"/>` reference and once via a redefined
 /// `<attributeGroup ref="x:red"/>` whose members include a local
 /// `<attribute name="foo"/>`.
 pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> SchemaResult<()> {
     use std::collections::{HashMap, HashSet};
 
-    // Stable identity of an attribute declaration. Variants:
-    // - `GlobalRef(k)`        — `<xs:attribute ref="...">` resolving to
-    //                            global attribute key `k`.
-    // - `InlineGroup(g, i)`   — i-th inline `<xs:attribute>` in
-    //                            attribute group `g`.
-    // - `InlineComplex(c, i)` — i-th inline `<xs:attribute>` in
-    //                            complex type `c`.
+    // Stable identity of an attribute use: where its `<xs:attribute>` is
+    // written, a local declaration or a `ref` alike. Variants:
+    // - `InlineGroup(g, i)`   — i-th `<xs:attribute>` in attribute group `g`.
+    // - `InlineComplex(c, i)` — i-th `<xs:attribute>` in complex type `c`.
     #[derive(Hash, PartialEq, Eq, Clone, Copy)]
-    enum AttrDeclId {
-        GlobalRef(AttributeKey),
+    enum AttrUseId {
         InlineGroup(AttributeGroupKey, usize),
         InlineComplex(ComplexTypeKey, usize),
     }
@@ -684,7 +686,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
         schema_set: &SchemaSet,
         ag_key: AttributeGroupKey,
         visiting_groups: &mut HashSet<AttributeGroupKey>,
-        seen: &mut HashSet<AttrDeclId>,
+        seen: &mut HashSet<AttrUseId>,
         out: &mut Vec<EffectiveAttributeUse>,
     ) {
         if !visiting_groups.insert(ag_key) {
@@ -702,12 +704,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
 
         for (i, attr_use) in ag.attributes.iter().enumerate() {
             let resolved = ag.resolved_attributes.get(i);
-            let decl_id = if let Some(global_key) = resolved.and_then(|r| r.resolved_ref) {
-                AttrDeclId::GlobalRef(global_key)
-            } else {
-                AttrDeclId::InlineGroup(ag_key, i)
-            };
-            if seen.insert(decl_id) {
+            if seen.insert(AttrUseId::InlineGroup(ag_key, i)) {
                 if let Some(eau) = resolve_single_attribute_use(schema_set, attr_use, resolved) {
                     out.push(eau);
                 }
@@ -720,60 +717,87 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
         visiting_groups.remove(&ag_key);
     }
 
+    /// The {attribute uses} of the complex type `ct_key` (§3.4.2.4), its own
+    /// and those it inherits, level by level down the base chain: an
+    /// extension inherits all of its base's (clause 3.1), a restriction all
+    /// but those whose name it states itself, by an `<xs:attribute>` or an
+    /// attribute group (clause 3.2.1), or prohibits (clause 3.2.2). A name a
+    /// restriction keeps out stays out of every level below it.
     fn collect_with_dedup(
         schema_set: &SchemaSet,
-        type_def: &crate::arenas::ComplexTypeDefData,
         ct_key: ComplexTypeKey,
-        depth: usize,
         visiting_groups: &mut HashSet<AttributeGroupKey>,
-        seen: &mut HashSet<AttrDeclId>,
+        seen: &mut HashSet<AttrUseId>,
+        not_inherited: &mut Vec<(Option<NameId>, NameId)>,
+        level_uses: &mut Vec<EffectiveAttributeUse>,
         out: &mut Vec<EffectiveAttributeUse>,
     ) {
-        if depth > schema_set.recursion_bound(50) {
-            return;
-        }
-        for (i, attr_use) in type_def.attributes.iter().enumerate() {
-            let resolved = type_def.resolved_attributes.get(i);
-            let decl_id = if let Some(global_key) = resolved.and_then(|r| r.resolved_ref) {
-                AttrDeclId::GlobalRef(global_key)
-            } else {
-                AttrDeclId::InlineComplex(ct_key, i)
+        let any_type = schema_set.any_type_key();
+        not_inherited.clear();
+        let mut level = schema_set
+            .arenas
+            .complex_types
+            .get(ct_key)
+            .map(|def| (ct_key, def));
+        let mut depth = 0;
+        while let Some((key, def)) = level {
+            if depth > schema_set.recursion_bound(50) {
+                break;
+            }
+            level_uses.clear();
+            for (i, attr_use) in def.attributes.iter().enumerate() {
+                let resolved = def.resolved_attributes.get(i);
+                if seen.insert(AttrUseId::InlineComplex(key, i)) {
+                    if let Some(eau) = resolve_single_attribute_use(schema_set, attr_use, resolved)
+                    {
+                        level_uses.push(eau);
+                    }
+                }
+            }
+            // The first `children` entries are the `<xs:attribute>` children;
+            // the rest come from attribute groups.
+            let children = level_uses.len();
+            for &ag_key in &def.resolved_attribute_groups {
+                visiting_groups.clear();
+                walk_attribute_group(schema_set, ag_key, visiting_groups, seen, level_uses);
+            }
+            let restriction = def.derivation_method != Some(DerivationMethod::Extension);
+            let kept_out_above = not_inherited.len();
+            for (i, eau) in level_uses.drain(..).enumerate() {
+                let name = (eau.target_namespace, eau.name);
+                if not_inherited[..kept_out_above].contains(&name) {
+                    continue;
+                }
+                // A prohibited `<xs:attribute>` child of a restriction keeps
+                // the name out (3.2.2); a prohibited use in a group is none.
+                let prohibited = eau.use_kind == AttributeUseKind::Prohibited;
+                if restriction && (i < children || !prohibited) {
+                    not_inherited.push(name);
+                }
+                out.push(eau);
+            }
+            level = match def.resolved_base_type {
+                Some(TypeKey::Complex(base_key)) if base_key != any_type => schema_set
+                    .arenas
+                    .complex_types
+                    .get(base_key)
+                    .map(|base| (base_key, base)),
+                _ => None,
             };
-            if seen.insert(decl_id) {
-                if let Some(eau) = resolve_single_attribute_use(schema_set, attr_use, resolved) {
-                    out.push(eau);
-                }
-            }
-        }
-        for &ag_key in &type_def.resolved_attribute_groups {
-            visiting_groups.clear();
-            walk_attribute_group(schema_set, ag_key, visiting_groups, seen, out);
-        }
-        if type_def.derivation_method == Some(DerivationMethod::Extension) {
-            if let Some(TypeKey::Complex(base_key)) = type_def.resolved_base_type {
-                if let Some(base) = schema_set.arenas.complex_types.get(base_key) {
-                    collect_with_dedup(
-                        schema_set,
-                        base,
-                        base_key,
-                        depth + 1,
-                        visiting_groups,
-                        seen,
-                        out,
-                    );
-                }
-            }
+            depth += 1;
         }
     }
 
     // Reusable scratch buffers, cleared per type to avoid per-iteration
     // allocator traffic on schemas with many complex types.
-    let mut seen: HashSet<AttrDeclId> = HashSet::new();
+    let mut seen: HashSet<AttrUseId> = HashSet::new();
     let mut attrs: Vec<EffectiveAttributeUse> = Vec::new();
     let mut visiting_groups: HashSet<AttributeGroupKey> = HashSet::new();
+    let mut not_inherited: Vec<(Option<NameId>, NameId)> = Vec::new();
+    let mut level_uses: Vec<EffectiveAttributeUse> = Vec::new();
     let mut by_name: HashMap<(Option<NameId>, NameId), ()> = HashMap::new();
 
-    // ct-props-correct clause 4 is XSD 1.0-only. Hoist the `xs:ID` builtin
+    // ct-props-correct clause 5 is XSD 1.0-only. Hoist the `xs:ID` builtin
     // lookup out of the per-complex-type loop; it's an arena-backed constant
     // for the lifetime of the schema set.
     let id_key_for_xsd10 = if schema_set.is_xsd10() {
@@ -790,11 +814,11 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
         by_name.clear();
         collect_with_dedup(
             schema_set,
-            type_def,
             key,
-            0,
             &mut visiting_groups,
             &mut seen,
+            &mut not_inherited,
+            &mut level_uses,
             &mut attrs,
         );
 
@@ -818,9 +842,9 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
                 return Err(SchemaError::structural(
                     "ct-props-correct",
                     format!(
-                        "Complex type '{}': two distinct attribute declarations \
-                         with the same expanded name '{}' (ct-props-correct \
-                         clause 4 / ag-props-correct clause 2)",
+                        "Complex type '{}': two attribute uses with the same \
+                         expanded name '{}' (ct-props-correct clause 4 / \
+                         ag-props-correct clause 2)",
                         type_name, attr_name_str,
                     ),
                     location,
@@ -828,7 +852,9 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
             }
         }
 
-        // ct-props-correct clause 4 (XSD 1.0 only): "Two distinct members of
+        // ct-props-correct clause 5 (XSD 1.0 only; the number of Xerces-J's
+        // message key `ct-props-correct.5`, the 1.0 text not being in this
+        // repository): "Two distinct members of
         // the {attribute uses} must not have {type definition}s which are
         // both `xs:ID` or are derived from `xs:ID`." XSD 1.1 dropped this
         // constraint — see saxon's id001 test which explicitly documents
@@ -851,7 +877,7 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
                     "ct-props-correct",
                     format!(
                         "Complex type '{}': attributes '{}' and '{}' both have \
-                         xs:ID-derived types (ct-props-correct clause 4; XSD 1.0 only)",
+                         xs:ID-derived types (ct-props-correct clause 5; XSD 1.0 only)",
                         type_name, first_name, second_name,
                     ),
                     location,
@@ -895,8 +921,8 @@ pub fn validate_complex_type_attribute_uniqueness(schema_set: &SchemaSet) -> Sch
                 return Err(SchemaError::structural(
                     "ag-props-correct",
                     format!(
-                        "Attribute group '{}': two distinct attribute declarations with the \
-                         same expanded name '{}' (ag-props-correct clause 2)",
+                        "Attribute group '{}': two attribute uses with the same expanded \
+                         name '{}' (ag-props-correct clause 2)",
                         group_name(),
                         schema_set.name_table.resolve(attr.name),
                     ),

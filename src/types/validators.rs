@@ -17,7 +17,10 @@ use num_bigint::BigInt;
 use once_cell::sync::Lazy;
 use rust_decimal::Decimal;
 
-use super::facets::{normalize_whitespace, FacetSet, WhitespaceMode};
+use super::facets::{
+    facet_applicable_for_type, normalize_whitespace, FacetApplicability, FacetKind, FacetSet,
+    WhitespaceMode,
+};
 use super::value::{
     DateTimeValue, DateValue, DayTimeDurationValue, DurationValue, GDayValue, GMonthDayValue,
     GMonthValue, GYearMonthValue, GYearValue, TimeValue, TimezoneOffset, XmlAtomicValue, XmlValue,
@@ -142,8 +145,19 @@ pub trait TypeValidator: Send + Sync {
     /// Parse a value and apply facets
     fn validate_with_facets(&self, value: &str, facets: &FacetSet) -> ValidationResult<XmlValue>;
 
-    /// Check if a facet is applicable to this type
-    fn facet_applicable(&self, facet: &str) -> bool;
+    /// Whether the constraining facet named `facet` applies to this type
+    /// (Datatypes §4.1.5, Applicable Facets).
+    ///
+    /// `facet` is the facet's element name, as [`FacetKind::from_name`] reads
+    /// it (`"whiteSpace"`, `"assertion"`, …); any other name is not
+    /// applicable.
+    /// The answer is that of [`facet_applicable_for_type`] for
+    /// [`type_code`](Self::type_code), the one facet table of the crate.
+    fn facet_applicable(&self, facet: &str) -> bool {
+        FacetKind::from_name(facet).is_some_and(|kind| {
+            facet_applicable_for_type(kind, self.type_code()) != FacetApplicability::NotApplicable
+        })
+    }
 }
 
 /// Number of `XmlTypeCode` discriminants, `0..=Error` inclusive. `by_code` has
@@ -327,13 +341,6 @@ impl TypeValidator for StringValidator {
         facets.validate_string(&normalized)?;
         Ok(XmlValue::string(normalized.into_owned()))
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
-    }
 }
 
 /// Validator for xs:normalizedString
@@ -380,13 +387,6 @@ impl TypeValidator for NormalizedStringValidator {
             XmlValueKind::Atomic(XmlAtomicValue::String(normalized.into_owned())),
         ))
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
-    }
 }
 
 /// Validator for xs:token
@@ -421,13 +421,6 @@ impl TypeValidator for TokenValidator {
             XmlTypeCode::Token,
             XmlValueKind::Atomic(XmlAtomicValue::String(normalized.into_owned())),
         ))
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
     }
 }
 
@@ -469,13 +462,6 @@ impl TypeValidator for LanguageValidator {
         facets.validate_string(&result.to_string_value())?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
-    }
 }
 
 /// Validator for xs:NMTOKEN
@@ -514,13 +500,6 @@ impl TypeValidator for NmTokenValidator {
         let result = self.validate(value)?;
         facets.validate_string(&result.to_string_value())?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
     }
 }
 
@@ -561,13 +540,6 @@ impl TypeValidator for NameValidator {
         facets.validate_string(&result.to_string_value())?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
-    }
 }
 
 /// Validator for xs:NCName
@@ -606,13 +578,6 @@ impl TypeValidator for NCNameValidator {
         let result = self.validate(value)?;
         facets.validate_string(&result.to_string_value())?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
     }
 }
 
@@ -653,13 +618,6 @@ impl TypeValidator for IdValidator {
         facets.validate_string(&result.to_string_value())?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
-    }
 }
 
 /// Validator for xs:IDREF
@@ -699,13 +657,6 @@ impl TypeValidator for IdRefValidator {
         facets.validate_string(&result.to_string_value())?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
-    }
 }
 
 /// Validator for xs:ENTITY
@@ -744,13 +695,6 @@ impl TypeValidator for EntityValidator {
         let result = self.validate(value)?;
         facets.validate_string(&result.to_string_value())?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration" | "whitespace"
-        )
     }
 }
 
@@ -807,10 +751,6 @@ impl TypeValidator for BooleanValidator {
             }
         }
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(facet, "pattern" | "enumeration")
     }
 }
 
@@ -953,20 +893,6 @@ impl TypeValidator for DecimalValidator {
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:integer
@@ -996,20 +922,6 @@ impl TypeValidator for IntegerValidator {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
     }
 }
 
@@ -1054,18 +966,6 @@ impl TypeValidator for FloatValidator {
         facets.validate_patterns_only(value)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:double
@@ -1108,18 +1008,6 @@ impl TypeValidator for DoubleValidator {
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
     }
 }
 
@@ -1353,18 +1241,6 @@ impl TypeValidator for DurationValidator {
         facets.validate_patterns_only(value)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:dateTime
@@ -1410,19 +1286,6 @@ impl TypeValidator for DateTimeValidator {
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-                | "explicitTimezone"
-        )
     }
 }
 
@@ -1470,19 +1333,6 @@ impl TypeValidator for DateValidator {
         facets.validate_patterns_only(value)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-                | "explicitTimezone"
-        )
-    }
 }
 
 /// Validator for xs:time
@@ -1528,19 +1378,6 @@ impl TypeValidator for TimeValidator {
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-                | "explicitTimezone"
-        )
     }
 }
 
@@ -1592,19 +1429,6 @@ impl TypeValidator for GYearMonthValidator {
         }
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-                | "explicitTimezone"
-        )
-    }
 }
 
 /// Validator for xs:gYear
@@ -1654,19 +1478,6 @@ impl TypeValidator for GYearValidator {
             }
         }
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-                | "explicitTimezone"
-        )
     }
 }
 
@@ -1718,19 +1529,6 @@ impl TypeValidator for GMonthDayValidator {
         }
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-                | "explicitTimezone"
-        )
-    }
 }
 
 /// Validator for xs:gDay
@@ -1781,19 +1579,6 @@ impl TypeValidator for GDayValidator {
         }
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-                | "explicitTimezone"
-        )
-    }
 }
 
 /// Validator for xs:gMonth
@@ -1843,19 +1628,6 @@ impl TypeValidator for GMonthValidator {
             }
         }
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-                | "explicitTimezone"
-        )
     }
 }
 
@@ -1915,13 +1687,6 @@ impl TypeValidator for HexBinaryValidator {
             }
         }
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration"
-        )
     }
 }
 
@@ -2005,13 +1770,6 @@ impl TypeValidator for Base64BinaryValidator {
         }
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration"
-        )
-    }
 }
 
 // ============================================================================
@@ -2049,13 +1807,6 @@ impl TypeValidator for AnyUriValidator {
         let result = self.validate(value)?;
         facets.validate_string(&result.to_string_value())?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration"
-        )
     }
 }
 
@@ -3202,20 +2953,6 @@ impl TypeValidator for LongValidator {
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:int
@@ -3257,20 +2994,6 @@ impl TypeValidator for IntValidator {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
     }
 }
 
@@ -3314,20 +3037,6 @@ impl TypeValidator for ShortValidator {
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:byte
@@ -3370,20 +3079,6 @@ impl TypeValidator for ByteValidator {
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:nonNegativeInteger
@@ -3423,20 +3118,6 @@ impl TypeValidator for NonNegativeIntegerValidator {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
     }
 }
 
@@ -3478,20 +3159,6 @@ impl TypeValidator for PositiveIntegerValidator {
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:nonPositiveInteger
@@ -3532,20 +3199,6 @@ impl TypeValidator for NonPositiveIntegerValidator {
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:negativeInteger
@@ -3585,20 +3238,6 @@ impl TypeValidator for NegativeIntegerValidator {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
     }
 }
 
@@ -3659,20 +3298,6 @@ impl TypeValidator for UnsignedLongValidator {
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:unsignedInt
@@ -3714,20 +3339,6 @@ impl TypeValidator for UnsignedIntValidator {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
     }
 }
 
@@ -3771,20 +3382,6 @@ impl TypeValidator for UnsignedShortValidator {
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:unsignedByte
@@ -3826,20 +3423,6 @@ impl TypeValidator for UnsignedByteValidator {
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "totalDigits"
-                | "fractionDigits"
-                | "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
     }
 }
 
@@ -3915,13 +3498,6 @@ impl TypeValidator for QNameValidator {
         facets.validate_string_patterns_enums(&result.to_string_value())?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:NOTATION
@@ -3986,13 +3562,6 @@ impl TypeValidator for NotationValidator {
         // Only pattern and enumeration constrain the value.
         facets.validate_string_patterns_enums(&result.to_string_value())?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration"
-        )
     }
 }
 
@@ -4060,13 +3629,6 @@ impl TypeValidator for NmTokensValidator {
         }
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:IDREFS (list of IDREF)
@@ -4128,13 +3690,6 @@ impl TypeValidator for IdRefsValidator {
             facets.validate_list_length(items.len() as u64)?;
         }
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration"
-        )
     }
 }
 
@@ -4198,13 +3753,6 @@ impl TypeValidator for EntitiesValidator {
         }
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "length" | "minLength" | "maxLength" | "pattern" | "enumeration"
-        )
-    }
 }
 
 // ============================================================================
@@ -4256,18 +3804,6 @@ impl TypeValidator for YearMonthDurationValidator {
         facets.validate_patterns_only(value)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for xs:dayTimeDuration (XSD 1.1)
@@ -4313,18 +3849,6 @@ impl TypeValidator for DayTimeDurationValidator {
         facets.validate_patterns_only(value)?;
         Ok(result)
     }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-        )
-    }
 }
 
 /// Validator for `xs:untypedAtomic`, the XPath 2.0 data model's type of
@@ -4363,10 +3887,6 @@ impl TypeValidator for UntypedAtomicValidator {
         let normalized = normalize_whitespace(value, ws);
         facets.validate_string(&normalized)?;
         Ok(XmlValue::untyped(normalized.into_owned()))
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(facet, "pattern" | "enumeration" | "whitespace")
     }
 }
 
@@ -4423,19 +3943,6 @@ impl TypeValidator for DateTimeStampValidator {
         }
         facets.validate_patterns_only(value)?;
         Ok(result)
-    }
-
-    fn facet_applicable(&self, facet: &str) -> bool {
-        matches!(
-            facet,
-            "minInclusive"
-                | "maxInclusive"
-                | "minExclusive"
-                | "maxExclusive"
-                | "pattern"
-                | "enumeration"
-                | "explicitTimezone"
-        )
     }
 }
 

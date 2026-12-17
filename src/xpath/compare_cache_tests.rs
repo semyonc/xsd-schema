@@ -1300,3 +1300,141 @@ fn an_arena_serial_changes_with_every_mutation_and_clone() {
     assert_ne!(arena.serial(), before_clear);
     assert_ne!(AstArena::new().serial(), AstArena::new().serial());
 }
+
+// ============================================================================
+// A list-typed operand
+// ============================================================================
+
+/// A comparison with an operand of a list type, evaluated once per item of a
+/// filter in one run: the first evaluation is the untouched path, the index
+/// answers later ones, and each answer is what the pairwise loops give. The
+/// list is the invariant operand (`$c`) or the varying one (the context
+/// item), on either side.
+#[test]
+fn a_list_typed_operand_gives_the_answers_of_the_loops() {
+    use crate::document::typed_builder::build_typed_document;
+    use crate::document::{BufferDocNavigator, BufferDocumentOptions};
+    use crate::xpath::api::XPathExpr;
+
+    const SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="ints"><xs:list itemType="xs:integer"/></xs:simpleType>
+      <xs:simpleType name="intOrDate"><xs:union memberTypes="xs:integer xs:date"/></xs:simpleType>
+      <xs:simpleType name="mixed"><xs:list itemType="intOrDate"/></xs:simpleType>
+      <xs:element name="t">
+        <xs:complexType>
+          <xs:sequence><xs:element name="l" type="ints"/></xs:sequence>
+          <xs:attribute name="li" type="ints"/>
+          <xs:attribute name="one" type="ints"/>
+          <xs:attribute name="none" type="ints"/>
+          <xs:attribute name="m" type="mixed"/>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>"#;
+    const TYPED: &str = r#"<t li="1 2 3" one="4" none="" m="1 2020-01-01"><l>1 2 3</l></t>"#;
+
+    let mut schema_set = crate::schema::SchemaSet::xsd11();
+    crate::pipeline::load_and_process_schema(SCHEMA.as_bytes(), "t.xsd", &mut schema_set, None)
+        .expect("the fixture schema loads");
+    let arena = bumpalo::Bump::new();
+    let doc = build_typed_document(
+        TYPED.as_bytes(),
+        &arena,
+        &schema_set,
+        BufferDocumentOptions::default(),
+    )
+    .unwrap();
+    let names = &schema_set.name_table;
+    let ctx = XPathContext::new(names).with_schema_set(&schema_set);
+    let nodes = |path: &str| -> XPathValue<BufferDocNavigator<'_>> {
+        XPathExpr::compile(path, &ctx)
+            .unwrap()
+            .evaluator(&ctx)
+            .run_with_node(doc.create_navigator())
+            .unwrap()
+    };
+    let integers = || -> XPathValue<BufferDocNavigator<'_>> {
+        XPathValue::from_sequence(
+            (0..=5)
+                .map(|i| XmlItem::Atomic(XmlValue::integer(BigInt::from(i))))
+                .collect(),
+        )
+    };
+    let lists = || nodes("/t/(@li, @one, @none), /t/l, /t/@li");
+    let two = || XPathValue::integer(2);
+
+    // (expression, $big, $c, result, whether the index answered)
+    let cases = [
+        ("$big[. = $c]", integers(), nodes("/t/@li"), "1 2 3", true),
+        (
+            "$big[. != $c]",
+            integers(),
+            nodes("/t/@li"),
+            "0 1 2 3 4 5",
+            true,
+        ),
+        ("$big[$c = .]", integers(), nodes("/t/@li"), "1 2 3", true),
+        (
+            "$big[$c != .]",
+            integers(),
+            nodes("/t/@li"),
+            "0 1 2 3 4 5",
+            true,
+        ),
+        ("$big[. = $c]", integers(), nodes("/t/@one"), "4", true),
+        ("$big[. = $c]", integers(), nodes("/t/@none"), "", false),
+        ("$big[. != $c]", integers(), nodes("/t/@none"), "", false),
+        ("$big[. = $c]", lists(), two(), "li l li", true),
+        ("$big[. != $c]", lists(), two(), "li one l li", true),
+        ("$big[$c = .]", lists(), two(), "li l li", true),
+        ("$big[$c != .]", lists(), two(), "li one l li", true),
+        (
+            "$big[. = $c]",
+            integers(),
+            nodes("/t/@m"),
+            "XPTY0004",
+            false,
+        ),
+        (
+            "$big[. != $c]",
+            integers(),
+            nodes("/t/@m"),
+            "XPTY0004",
+            false,
+        ),
+        (
+            "$big[$c = .]",
+            integers(),
+            nodes("/t/@m"),
+            "XPTY0004",
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (source, big, c, expected, answered) in cases {
+        let compiled = compile(names, &ctx, source, &["big", "c"]);
+        let mut dyn_ctx: DynamicContext<'_, BufferDocNavigator<'_>> =
+            DynamicContext::new(&ctx, compiled.slots);
+        dyn_ctx.set_variable(compiled.vars[0], big);
+        dyn_ctx.set_variable(compiled.vars[1], c);
+        let got = match eval_node(&compiled.arena, compiled.root, &mut dyn_ctx) {
+            Ok(value) => value
+                .as_slice()
+                .iter()
+                .map(|item| match item {
+                    XmlItem::Atomic(value) => value.to_string_value(),
+                    XmlItem::Node(node) => node.local_name().to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Err(e) => e.error_code().unwrap_or("-").to_string(),
+        };
+        let got_answered = dyn_ctx.general_compare_cache().answered() > 0;
+        if got != expected || got_answered != answered {
+            wrong.push(format!(
+                "{source}: {got:?} (index answered: {got_answered}), \
+                 expected {expected:?} (index answered: {answered})"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

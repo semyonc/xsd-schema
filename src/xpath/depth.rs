@@ -50,7 +50,7 @@ use crate::xpath::parser::ParseError;
 pub const MAX_EXPRESSION_DEPTH: usize = 256;
 
 /// The children of a node, in no particular order.
-fn children(node: &AstNode, out: &mut Vec<AstNodeId>) {
+pub(crate) fn children(node: &AstNode, out: &mut Vec<AstNodeId>) {
     match node {
         AstNode::Expr(n) => out.extend(n.items.iter().copied()),
         AstNode::Value(_) | AstNode::ContextItem(_) | AstNode::VarRef(_) => {}

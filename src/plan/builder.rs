@@ -129,9 +129,8 @@ pub fn build_roots(
     globals.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let every_global: Vec<(Option<NameId>, NameId)> = globals.iter().map(|g| (g.2, g.3)).collect();
     if !roots.is_empty() {
-        let missing: Vec<String> = roots
+        let missing: Vec<String> = missing_roots(set, roots)
             .iter()
-            .filter(|(uri, name)| !globals.iter().any(|g| (&g.0, &g.1) == (uri, name)))
             .map(|(uri, name)| format!("{{{uri}}}{name}"))
             .collect();
         if !missing.is_empty() {
@@ -172,6 +171,34 @@ pub fn build_roots(
     b.fill_no_xsi_children();
     b.finish_name_table();
     Ok((b.plan, b.report))
+}
+
+/// The roots of `roots` (namespace URI, `""` for none, and local name) that
+/// are no global element declaration of `set`, in the order given: the one
+/// test of a root, for [`build_roots`] and `Plan::build_for_roots`.
+pub(crate) fn missing_roots<S: AsRef<str>>(
+    set: &SchemaSet,
+    roots: &[(S, S)],
+) -> Vec<(String, String)> {
+    let mut globals: Vec<(String, String)> = Vec::new();
+    for (ns, table) in &set.namespaces {
+        for &local in table.elements.keys() {
+            let uri = ns
+                .map(|n| set.name_table.resolve_ref(n).to_string())
+                .unwrap_or_default();
+            globals.push((uri, set.name_table.resolve_ref(local).to_string()));
+        }
+    }
+    roots
+        .iter()
+        .map(|(uri, name)| (uri.as_ref(), name.as_ref()))
+        .filter(|&(uri, name)| {
+            !globals
+                .iter()
+                .any(|g| (g.0.as_str(), g.1.as_str()) == (uri, name))
+        })
+        .map(|(uri, name)| (uri.to_string(), name.to_string()))
+        .collect()
 }
 
 /// An alphabet as a map key: ASCII masks, past-ASCII flag, exclusions.
@@ -1453,7 +1480,8 @@ impl<'a> Builder<'a> {
         // `xsd11` applies neither rule, in the tables as in the runtime.)
         #[cfg(feature = "xsd11")]
         if wild && self.version == XsdVersion::V1_1 {
-            let names: LocalTypes = crate::schema::edc::collect_local_bindings(set, subst, ck)
+            let groups = self.binding_groups();
+            let names: LocalTypes = crate::schema::edc::collect_local_bindings(set, groups, ck)
                 .into_iter()
                 .map(|(name, binding)| {
                     let ty = match binding {
@@ -1687,6 +1715,17 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// XSD 1.1: the substitution groups the local bindings of a content
+    /// model read — with their abstract members, as the runtime's bindings
+    /// (`PreparedContentModels::binding_substitution_groups`); content-model
+    /// matching reads the validator's map without them.
+    #[cfg(feature = "xsd11")]
+    fn binding_groups(&self) -> Option<&'a crate::compiler::SubstitutionGroupMap> {
+        self.validator
+            .content_models
+            .binding_substitution_groups(self.set)
+    }
+
     /// The child plan of a child named (`ns`, `local`) that a wildcard of
     /// the type `ck` took with `pc` (`NONE`: the runtime refuses it), as the
     /// runtime decides it: `skip`, not assessed; otherwise its global
@@ -1730,7 +1769,7 @@ impl<'a> Builder<'a> {
                 if self.version == XsdVersion::V1_1 {
                     let outcome = crate::schema::edc::check_dynamic_edc(
                         set,
-                        self.validator.subst_groups.as_ref(),
+                        self.binding_groups(),
                         ck,
                         (ns, local),
                         set.declared_element_type(decl),
