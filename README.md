@@ -97,10 +97,10 @@ over 10 iterations, and the schema is compiled **once, off the clock**.
 
 | Strategy | Parser | Time | Throughput | RSS delta |
 | --- | --- | ---: | ---: | ---: | 
-| streaming | quick-xml | 215 ms | 72.2 MB/s | **592 KB** |
-| streaming (compiled) | quick-xml | 61 ms | 254.0 MB/s | 288 KB |
-| DOM (roxmltree) | roxmltree | 201 ms | 77.3 MB/s | 88.4 MB |
-| DOM (BufferDoc) | quick-xml | 267 ms | 58.4 MB/s | 54.6 MB |
+| streaming | quick-xml | 159 ms | 97.6 MB/s | **512 KB** |
+| streaming (compiled) | quick-xml | 60 ms | 258.3 MB/s | 352 KB |
+| DOM (roxmltree) | roxmltree | 145 ms | 107.3 MB/s | 88.3 MB |
+| DOM (BufferDoc) | quick-xml | 214 ms | 72.9 MB/s | 54.5 MB |
 
 The compiled row is for a document the tables answer fully: this dataset is
 valid, and they answered `Valid` in every run; the comparison with other
@@ -108,8 +108,8 @@ engines is in the next table.
 
 Re-measured 2026-12-22 with Rust 1.99.1 for 0.4.1, on quick-xml 0.42 and
 regexml-fork 0.4 (eight runs per strategy, alternating with a build of 0.4.0 and
-the engines of the next table, medians, spread under 8 %). In the same session
-0.4.0 measured 231 / 219 / 294 ms (streaming, roxmltree, BufferDoc). On
+the engines of the next table, medians, spread under 3 %). In the same session
+0.4.0 measured 232 / 217 / 296 ms (streaming, roxmltree, BufferDoc). On
 2026-11-10 the three rows of dynamic validation (in that order here and below)
 measured 237 / 214 / 297 ms, alternating with a build of 0.3.1, which measured
 229 / 214 / 293 ms in the same session. All three rows were within what two
@@ -130,18 +130,18 @@ and on the same machine and toolchain 0.2.3 measures 296 / 252 / 325 ms.
 
 | Engine | Reads | `corpus100k`, 15.56 MB | | NF-e, 990 items, 0.73 MB | |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `xsd-schema`, generated tables (`check`) | streaming | 61.3 ms | 254.0 MB/s | 4.22 ms | 172.2 MB/s |
-| `xsd-schema`, generated tables (`validate`) | streaming | 61.6 ms | 252.7 MB/s | 4.43 ms | 163.9 MB/s |
-| `xsd-schema`, dynamic validation | streaming | 215.5 ms | 72.2 MB/s | 17.1 ms | 42.4 MB/s |
-| Xerces-J 2.12.2, after warm-up | streaming | 113.9 ms | 136.7 MB/s | 18.6 ms | 39.0 MB/s |
-| libxml2 2.9.13 | builds a tree | 105.2 ms | 147.9 MB/s | 13.1 ms | 55.6 MB/s |
+| `xsd-schema`, generated tables (`check`) | streaming | 60.3 ms | 258.3 MB/s | 4.11 ms | 176.8 MB/s |
+| `xsd-schema`, generated tables (`validate`) | streaming | 60.2 ms | 258.6 MB/s | 4.37 ms | 166.2 MB/s |
+| `xsd-schema`, dynamic validation | streaming | 159.5 ms | 97.6 MB/s | 15.3 ms | 47.4 MB/s |
+| Xerces-J 2.12.2, after warm-up | streaming | 112.4 ms | 138.5 MB/s | 18.4 ms | 39.4 MB/s |
+| libxml2 2.9.13 | builds a tree | 103.5 ms | 150.4 MB/s | 12.9 ms | 56.5 MB/s |
 
 Measured in the same session as the table above: parse and validation of a
 document already in memory, the schema prepared off the clock (for the
 generated tables, by the build script; for the JVM, after 15 warm-up runs on
 `corpus100k` and 100 on NF-e), each engine in its own process, eight rounds
 alternating the engines, medians; the spread between the fastest and the
-slowest run is at most 8.9 % on `corpus100k` and 10.8 % on NF-e. The machine is
+slowest run is at most 2.4 % on `corpus100k` and 3.5 % on NF-e. The machine is
 an Apple M3 Pro on macOS 27.2.1, on AC power; Rust 1.99.1 (release builds),
 OpenJDK 17.0.13 (Temurin) for Xerces-J 2.12.2, libxml2 2.9.13. NF-e is the
 Brazilian e-invoice schema 4.00, whose types have many patterns, with a
