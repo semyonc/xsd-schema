@@ -918,8 +918,8 @@ impl TypeValidator for IntegerValidator {
     }
 
     fn validate_with_facets(&self, value: &str, facets: &FacetSet) -> ValidationResult<XmlValue> {
-        let result = self.validate(value)?;
         let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
+        let result = parse_xsd_integer(value, &normalized, "integer").map(XmlValue::integer)?;
         facets.validate_decimal_family(&result, &normalized)?;
         Ok(result)
     }

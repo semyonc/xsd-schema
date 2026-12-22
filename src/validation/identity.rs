@@ -1332,6 +1332,14 @@ impl ConstraintStruct {
         false
     }
 
+    /// Whether the closing element matches any active field axis and will
+    /// therefore inspect `typed_value` during `end_element_with_text`.
+    pub(crate) fn current_element_matches_field(&self) -> bool {
+        self.collection_stack
+            .iter()
+            .any(|frame| frame.fields.iter().any(ActiveAxis::will_exit_element_match))
+    }
+
     /// Handle an element end event with text content for element-field matching.
     ///
     /// Advances field axes in ALL frames FIRST (to detect `exited_match` and

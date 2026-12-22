@@ -48,6 +48,7 @@ use super::info::{
     NoNamespaceSchemaLocationHint, SchemaInfo, SchemaLocationHint, SchemaValidity, TypeSource,
     ValidationAttempted, ValidationFlags, ValidationRoot,
 };
+use super::type_plan::{PreparedAttrLookup, RunTypePlans, TypePlanPool};
 use crate::types::complex::ProcessContents as TypesProcessContents;
 
 #[cfg(feature = "xsd11")]
@@ -418,6 +419,10 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     lazy_dfas: RunLazyDfas<'a>,
     /// Reusable scratch buffers for `InlineCounted` advance/closure/pruning.
     counted_scratch: CountedScratch,
+    /// What has been prepared of the types met (`type_plan`): on loan from
+    /// `content_models.type_plans`, so with what earlier runs of the
+    /// validator prepared, and given back when the run is dropped.
+    type_cache: RunTypePlans<'a>,
     /// Free-list of `ElementValidationState` shells recycled on element close,
     /// so a child element reuses the retained collection capacity
     /// (`text_content`, `seen_attributes`, …) of a closed sibling/ancestor
@@ -987,6 +992,9 @@ pub(crate) struct PreparedContentModels {
     /// The lazy DFAs of the counted models, kept between the runs of the
     /// validator.
     pub(crate) lazy_dfas: LazyDfaPool,
+    /// What the runs of the validator have prepared of the types they met
+    /// (`type_plan`), kept between them.
+    pub(crate) type_plans: TypePlanPool,
     pub(crate) failures: HashMap<ComplexTypeKey, String, BuildHasherDefault<AHasher>>,
     /// XSD 1.1: the substitution groups with their abstract members, which
     /// the local bindings of a content model read
@@ -1053,6 +1061,7 @@ pub(crate) fn build_content_models(
             fast_models,
             fast_index,
             lazy_dfas: LazyDfaPool::new(next_lazy_idx),
+            type_plans: TypePlanPool::default(),
             failures,
             #[cfg(feature = "xsd11")]
             binding_subst_groups: std::cell::OnceCell::new(),
@@ -1093,6 +1102,7 @@ pub(crate) fn build_content_models(
         fast_models,
         fast_index,
         lazy_dfas: LazyDfaPool::new(next_lazy_idx),
+        type_plans: TypePlanPool::default(),
         failures,
         #[cfg(feature = "xsd11")]
         binding_subst_groups: std::cell::OnceCell::new(),
@@ -1277,6 +1287,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             content_stack: Vec::new(),
             lazy_dfas: RunLazyDfas::new(&content_models.lazy_dfas),
             counted_scratch: CountedScratch::default(),
+            type_cache: RunTypePlans::new(&content_models.type_plans),
             state_pool: Vec::new(),
             current_state: ValidatorState::None,
             current_location: None,
@@ -4298,23 +4309,21 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             (schema_type, false, false)
         };
 
-        // Record inheritable attributes with default values for propagation (XSD 1.1).
-        // Skipped wholesale when the schema declares no inheritable attribute —
-        // there is then nothing for `record_inheritable_defaults` to record, and
-        // this avoids its per-element attribute-use / attribute-group scan.
-        #[cfg(feature = "xsd11")]
-        if self.has_inheritable_attributes {
-            if let Some(TypeKey::Complex(ct_key)) = schema_type {
-                self.record_inheritable_defaults(ct_key);
-            }
-        }
-
         // The attribute uses the instance did not carry, in one walk of the
         // governing type's {attribute uses}: the required ones are missing
         // (cvc-complex-type.4); the defaulted ones take part in identity
-        // constraints and ID/IDREF.
+        // constraints and ID/IDREF, and with XSD 1.1 the inheritable ones
+        // among them are recorded for the descendants. A type whose summary
+        // says it has no such use is not walked (`ComplexAttrSummary`).
         if let Some(TypeKey::Complex(ct_key)) = schema_type {
-            self.process_absent_attribute_uses(ct_key, collect_defaults);
+            let summary = self.type_cache.get_complex_summary(ct_key, self.schema_set);
+            #[cfg(feature = "xsd11")]
+            if self.has_inheritable_attributes && summary.has_inheritable_defaults {
+                self.record_inheritable_defaults(ct_key);
+            }
+            if summary.has_required_or_default_attrs {
+                self.process_absent_attribute_uses(ct_key, collect_defaults);
+            }
         }
 
         // Forward to assertion fragment builder (XSD 1.1)
@@ -5154,6 +5163,15 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// but skips constructing (and dropping) the per-element `SchemaInfo`. The
     /// typed-builder / push-API callers keep the value-returning method.
     /// See `PERF_P1_PLAN` §Step 4.
+    ///
+    /// As it hands out no value, it builds none where the run itself reads
+    /// none, whatever [`ValidationFlags::BUILD_PSVI_TYPED_VALUES`] says: the
+    /// simple content of an element that no field of an active identity
+    /// constraint selects, and whose declaration has no `fixed` or `default`
+    /// value, is validated in its lexical form when its type is a string,
+    /// boolean, date, decimal or integer type and that form decides. The
+    /// verdict and the errors are those of
+    /// [`validate_end_element`](Self::validate_end_element).
     pub fn validate_end_element_novalue(&mut self) -> SchemaValidity {
         self.validate_end_element_verdict().0
     }
@@ -5263,18 +5281,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         }
     }
 
-    /// PERF_LAZY_PSVI Phase 2: when PSVI value retention is opted out
-    /// (`BUILD_PSVI_TYPED_VALUES` clear) and no consumer needs the typed value,
-    /// validate the element's simple content without materializing an
-    /// `XmlValue`. Returns `true` if it handled validation (the caller then
-    /// skips the value-building path); `false` to fall back.
-    ///
-    /// Gated off when an identity constraint is active (its fields may read the
-    /// value) or the declaration has a fixed/default (compared in value space);
-    /// [`super::simple::try_validate_lexical_only`] further restricts
-    /// eligibility to accept-any-input string-family types.
-    /// PERF_LAZY_PSVI Phase 2 gate shared by the element and attribute fast
-    /// paths: PSVI value retention is opted out (`BUILD_PSVI_TYPED_VALUES`
+    /// PERF_LAZY_PSVI gate shared by the attribute fast path and value-returning
+    /// element path: PSVI value retention is opted out (`BUILD_PSVI_TYPED_VALUES`
     /// clear) *and* no identity constraint is active that might read this
     /// node's value. Callers additionally exclude nodes with a fixed/default
     /// value, which need a value-space comparison.
@@ -5285,12 +5293,44 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             && self.active_constraints.is_empty()
     }
 
+    /// Validates the element's simple content by its lexical form alone
+    /// ([`PreparedSimpleType::validate_lexical_only`](super::type_plan::PreparedSimpleType::validate_lexical_only)),
+    /// building no `XmlValue`, where nothing reads the value. Returns `true`
+    /// if that settled the content (an error, if any, is reported); `false`
+    /// for the caller to validate it in full.
+    ///
+    /// `keep_normalized`: whether the caller takes the element's values.
     fn try_fast_simple_content(
         &mut self,
         ev_state: &mut ElementValidationState,
         schema_type: TypeKey,
+        keep_normalized: bool,
     ) -> bool {
-        if !self.psvi_retention_disabled() {
+        // A caller that takes the element's value (`keep_normalized`) gets
+        // one whenever the run retains typed values or an identity constraint
+        // is active. The verdict-only end of an element hands out neither the
+        // typed value nor the normalized value, so there the lexical form
+        // alone is checked, with `BUILD_PSVI_TYPED_VALUES` too, unless the
+        // run itself reads the value:
+        //  - a field of an active identity constraint selects this element
+        //    (its key sequence is compared by value);
+        //  - the declaration has a `fixed` or `default` value (compared by
+        //    value, or substituted for empty content).
+        // The other readers of an element's typed value never see a type
+        // this check accepts (`is_prepared_lexical_eligible`): the ID / IDREF
+        // table and the ENTITY check, the QName prefix check, the id and
+        // idrefs indexes of an assertion's fragment
+        // (`end_element_validated`); that fragment takes the element's
+        // normalized text from the type's whiteSpace, not from the value.
+        if keep_normalized && !self.psvi_retention_disabled() {
+            return false;
+        }
+        if !self.active_constraints.is_empty()
+            && self
+                .active_constraints
+                .iter()
+                .any(ConstraintStruct::current_element_matches_field)
+        {
             return false;
         }
         let has_fixed_or_default = ev_state.element_decl.is_some_and(|k| {
@@ -5300,11 +5340,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         if has_fixed_or_default {
             return false;
         }
-        match super::simple::try_validate_lexical_only(
-            &ev_state.text_content,
-            schema_type,
-            self.schema_set,
-        ) {
+        let TypeKey::Simple(sk) = schema_type else {
+            return false;
+        };
+        let Some(prep) = self.type_cache.get_simple(sk, self.schema_set) else {
+            return false;
+        };
+        match prep.validate_lexical_only(&ev_state.text_content) {
             Some(Ok(())) => true,
             Some(Err(err)) => {
                 self.report_validation_error_to(err, &mut ev_state.error_codes);
@@ -5466,7 +5508,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             }
 
             if let Some(schema_type) = ev_state.schema_type {
-                if !self.try_fast_simple_content(ev_state, schema_type) {
+                if !self.try_fast_simple_content(ev_state, schema_type, keep_normalized) {
                     // QName / NOTATION values resolve their prefixes with the
                     // element's in-scope namespaces (Datatypes §3.3.18) — the
                     // bindings where the literal occurs. A value constraint
@@ -5491,10 +5533,29 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     };
                     let names = &self.schema_set.name_table;
                     let resolver = qname_ctx.map(|ns| super::simple::snapshot_prefixes(ns, names));
+                    if let TypeKey::Simple(sk) = schema_type {
+                        let _ = self.type_cache.get_simple(sk, self.schema_set);
+                    }
                     let (outcome, raised) = self.collect_expression_warnings(|| {
                         let resolver = resolver
                             .as_ref()
                             .map(|r| r as super::simple::PrefixResolver<'_>);
+                        if let TypeKey::Simple(sk) = schema_type {
+                            if let Some(prep) = self.type_cache.peek_simple(sk) {
+                                if prep.variety == crate::parser::frames::SimpleTypeVariety::Atomic
+                                {
+                                    return super::simple::validate_atomic_type_prepared(
+                                        &ev_state.text_content,
+                                        sk,
+                                        prep,
+                                        self.schema_set,
+                                        resolver,
+                                        keep_normalized,
+                                        Some(&self.run_clock),
+                                    );
+                                }
+                            }
+                        }
                         if keep_normalized {
                             super::simple::validate_simple_type_at(
                                 &ev_state.text_content,
@@ -7773,15 +7834,32 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// wildcard when the rescue already had to compute it, so the wildcard path
     /// does not recompute it.
     fn resolve_attribute_lookup(
-        &self,
+        &mut self,
         ct_key: ComplexTypeKey,
         local_name: NameId,
         namespace: Option<NameId>,
         wildcard_cache: &mut Option<Option<crate::schema::derivation::EffectiveAttributeWildcard>>,
     ) -> AttributeLookup {
-        let found = {
-            let ct_data = &self.schema_set.arenas.complex_types[ct_key];
-            self.find_attribute_in_type(ct_data, local_name, namespace)
+        let found = match self
+            .type_cache
+            .get_complex_attrs(ct_key, self.schema_set)
+            .lookup(local_name, namespace)
+        {
+            PreparedAttrLookup::Found {
+                attr_key,
+                type_key,
+                fixed_value,
+                fixed_source,
+                inheritable,
+            } => AttributeLookup::Found(
+                attr_key,
+                type_key,
+                fixed_value.map(str::to_owned),
+                fixed_source.cloned(),
+                inheritable,
+            ),
+            PreparedAttrLookup::Prohibited => AttributeLookup::Prohibited,
+            PreparedAttrLookup::NotFound => AttributeLookup::NotFound,
         };
         // cvc-complex-type.3.2.2: clause 3.2.2 (wildcard) is checked
         // independently of 3.2.1 — a Prohibited declaration does not block a
@@ -7840,6 +7918,23 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             .last()
             .and_then(|ev| ev.ns_context.as_ref())
             .map(|ns| super::simple::snapshot_prefixes(ns, names));
+        if let TypeKey::Simple(sk) = type_key {
+            if let Some(prep) = self.type_cache.peek_simple(sk) {
+                if prep.variety == crate::parser::frames::SimpleTypeVariety::Atomic {
+                    return super::simple::validate_atomic_type_prepared(
+                        value,
+                        sk,
+                        prep,
+                        self.schema_set,
+                        resolver
+                            .as_ref()
+                            .map(|r| r as super::simple::PrefixResolver<'_>),
+                        true,
+                        Some(&self.run_clock),
+                    );
+                }
+            }
+        }
         super::simple::validate_simple_type_at(
             value,
             type_key,
@@ -7873,24 +7968,32 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let mut normalized_value = None;
         let mut attr_validity = SchemaValidity::Valid;
         // PERF_LAZY_PSVI Phase 2: skip materialization when opted out and
-        // no consumer needs the value (no fixed, no active IC; the fast
-        // path itself excludes ID/QName/value-space types).
+        // no consumer needs the value (no fixed, no active IC; the lexical
+        // check itself leaves ID / QName types, and every value it cannot
+        // decide, to full validation).
         let mut used_fast_path = false;
         if let Some(type_key) = attr_type {
             let try_fast = self.psvi_retention_disabled() && fixed_value.is_none();
             if try_fast {
-                if let Some(res) =
-                    super::simple::try_validate_lexical_only(value, type_key, self.schema_set)
-                {
-                    used_fast_path = true;
-                    if let Err(err) = res {
-                        self.report_validation_error(err);
-                        attr_validity = SchemaValidity::Invalid;
-                        self.mark_current_invalid();
+                if let TypeKey::Simple(sk) = type_key {
+                    let res = self
+                        .type_cache
+                        .get_simple(sk, self.schema_set)
+                        .and_then(|prep| prep.validate_lexical_only(value));
+                    if let Some(res) = res {
+                        used_fast_path = true;
+                        if let Err(err) = res {
+                            self.report_validation_error(err);
+                            attr_validity = SchemaValidity::Invalid;
+                            self.mark_current_invalid();
+                        }
                     }
                 }
             }
             if !used_fast_path {
+                if let TypeKey::Simple(sk) = type_key {
+                    let _ = self.type_cache.get_simple(sk, self.schema_set);
+                }
                 let (outcome, raised) = self
                     .collect_expression_warnings(|| self.validate_attribute_value(value, type_key));
                 match outcome {
@@ -7914,7 +8017,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         // QName/NOTATION prefix-binding check (Datatypes §3.3.18 /
         // §3.3.19) — the simple-type validator can't see namespaces.
-        // Skipped on the fast path (string-family types are never QName).
+        // Skipped on the fast path (no type of the lexical check is a QName
+        // or NOTATION type).
         if !used_fast_path && attr_validity == SchemaValidity::Valid {
             self.check_attribute_qname_prefixes(
                 &mut typed_value,

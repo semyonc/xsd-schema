@@ -1351,116 +1351,6 @@ fn fixed_matches_typed_at(
     )
 }
 
-/// PERF_LAZY_PSVI Phase 2 — opt-out fast path.
-///
-/// When the caller has cleared `BUILD_PSVI_TYPED_VALUES` and no consumer needs
-/// the typed value (the runtime checks fixed/default, identity constraints,
-/// etc. before calling), validate "accept-any-input" string-family atomic
-/// types *without materializing an `XmlValue`*.
-///
-/// Returns:
-/// - `Some(Ok(()))` — validated, no value built;
-/// - `Some(Err(_))` — invalid (only the string family; the error is identical to
-///   the full path because it reuses the same validator);
-/// - `None` — not eligible, *or* a numeric value the fast check could not accept;
-///   the caller must fall back to [`validate_simple_type`], which builds the value
-///   (needed for lexical-validity of constrained types, value-space facets,
-///   ID/QName/list/union, XSD 1.1 assertions) and is the single source of truth
-///   for diagnostics.
-///
-/// Two atomic-type families qualify:
-///
-/// - **String family** (`xs:string` / `xs:normalizedString` / `xs:token` and
-///   restrictions): their lexical space accepts any whitespace-normalized input,
-///   so skipping the parse cannot miss a lexical-validity error. Any facets are
-///   enforced by reusing the registered validator's facet logic and discarding
-///   the produced value — so an emitted error matches the full path exactly.
-/// - **Numeric family** (`xs:decimal` and the integer hierarchy — Phase 3): a
-///   *definitively valid* value is accepted via an `i128` (integer) or stack
-///   `Decimal` parse, *without* heap-allocating a `BigInt` or building an
-///   `XmlValue`. Anything the fast check cannot accept (invalid lexical, facet
-///   violation, integer past `i128`) returns `None` and defers to the full path,
-///   keeping diagnostics byte-identical — the built-in integer validators reject
-///   out-of-range values via native parse / `RangeError`, not via bound facets.
-///   See [`validate_numeric_lexical`]. Floats/doubles, lists, and unions also
-///   fall back.
-///
-/// This resolves the type (its built-in type code and effective facets) and
-/// hands the rest to [`lexical_only_verdict`], which needs no `SchemaSet`.
-pub(crate) fn try_validate_lexical_only(
-    value: &str,
-    type_key: TypeKey,
-    schema_set: &SchemaSet,
-) -> Option<Result<(), ValidationError>> {
-    let TypeKey::Simple(sk) = type_key else {
-        return None;
-    };
-    let st = schema_set.arenas.simple_types.get(sk)?;
-    if st.variety != SimpleTypeVariety::Atomic {
-        return None;
-    }
-    let code = resolve_type_code(sk, schema_set)?;
-    if !is_lexical_only_eligible(code) {
-        return None;
-    }
-    let facets = schema_set.effective_facets(sk);
-    lexical_only_verdict(code, value, &facets)
-}
-
-/// Whether [`lexical_only_verdict`] can decide a value of an atomic type
-/// whose built-in type code is `code`: the string family and the numeric
-/// family of [`try_validate_lexical_only`].
-pub(crate) fn is_lexical_only_eligible(code: XmlTypeCode) -> bool {
-    is_lexical_only_string(code) || is_numeric_fast_eligible(code)
-}
-
-fn is_lexical_only_string(code: XmlTypeCode) -> bool {
-    matches!(
-        code,
-        XmlTypeCode::String | XmlTypeCode::NormalizedString | XmlTypeCode::Token
-    )
-}
-
-/// The part of [`try_validate_lexical_only`] that needs no `SchemaSet`: the
-/// verdict on `value` for an atomic type with built-in type code `code` and
-/// effective facets `facets`, with the same answers (`None` for a type that is
-/// not eligible, and for a numeric value the fast check cannot accept).
-pub(crate) fn lexical_only_verdict(
-    code: XmlTypeCode,
-    value: &str,
-    facets: &FacetSet,
-) -> Option<Result<(), ValidationError>> {
-    let is_string = is_lexical_only_string(code);
-    if !is_string && !is_numeric_fast_eligible(code) {
-        return None;
-    }
-    // XSD 1.1 assertions bind `$value`; they need the materialized value.
-    #[cfg(feature = "xsd11")]
-    if !facets.assertions.is_empty() {
-        return None;
-    }
-
-    if is_string {
-        if facets.is_empty() {
-            // No constraints and any input is lexically valid — nothing to do.
-            return Some(Ok(()));
-        }
-        // Reuse the registered validator's facet logic for identical semantics,
-        // discarding the produced value.
-        let validator = VALIDATOR_REGISTRY.get_by_code(code)?;
-        return Some(match validator.validate_with_facets(value, facets) {
-            Ok(_) => Ok(()),
-            Err(type_err) => Err(errors::from_value_error_default(type_err, None)),
-        });
-    }
-
-    // Numeric (Phase 3): accept only a definitively-valid value without building
-    // a `BigInt` / `XmlValue`; defer everything else (including errors) to the
-    // full path so diagnostics stay identical to the PSVI-on path.
-    let normalized = normalize_whitespace(value, WhitespaceMode::Collapse);
-    validate_numeric_lexical(code, &normalized, facets).map(|()| Ok(()))
-}
-
 /// Integer-hierarchy and `xs:decimal` atomic codes eligible for the Phase 3
 /// allocation-free numeric fast path (PERF_LAZY_PSVI). `Float`/`Double` are
 /// excluded (already `Copy`/heap-free, and their NaN/INF facet semantics differ).
@@ -2214,6 +2104,36 @@ fn validate_atomic_type(
     validate_atomic_type_with(value, sk, schema_set, resolver, true, clock)
 }
 
+/// [`validate_atomic_type_with`] using a pre-resolved [`PreparedSimpleType`],
+/// skipping `resolve_type_code`, `SchemaSet::effective_facets` (`RwLock` +
+/// `Arc::clone`), and any upfront `normalize_whitespace` that neither
+/// `keep_normalized` nor XSD 1.0 bound adjustments need.
+pub(crate) fn validate_atomic_type_prepared(
+    value: &str,
+    sk: SimpleTypeKey,
+    prep: &super::type_plan::PreparedSimpleType,
+    schema_set: &SchemaSet,
+    resolver: Option<PrefixResolver<'_>>,
+    keep_normalized: bool,
+    clock: Option<&SharedClock>,
+) -> Result<SimpleTypeResult, ValidationError> {
+    validate_atomic_type_core(
+        value,
+        sk,
+        prep.type_code,
+        &prep.facets,
+        prep.facets_empty,
+        Some(prep.effective_ws),
+        prep.may_need_xsd10_adjust,
+        #[cfg(feature = "xsd11")]
+        prep.has_assertions,
+        schema_set,
+        resolver,
+        keep_normalized,
+        clock,
+    )
+}
+
 /// [`validate_atomic_type`]; `keep_normalized` = `false` leaves the result's
 /// `normalized_value` out (`None`) where it would copy the value.
 fn validate_atomic_type_with(
@@ -2224,9 +2144,65 @@ fn validate_atomic_type_with(
     keep_normalized: bool,
     clock: Option<&SharedClock>,
 ) -> Result<SimpleTypeResult, ValidationError> {
+    let type_code = resolve_type_code(sk, schema_set);
+    let Some(code) = type_code else {
+        return Err(errors::error(
+            "cvc-datatype-valid",
+            "The simple type is derived from no built-in datatype",
+            None,
+        ));
+    };
+    let facets = schema_set.effective_facets(sk);
+    let facets_empty = facets.is_empty();
+    let may_need_xsd10_adjust = !facets_empty
+        && matches!(
+            code,
+            XmlTypeCode::Float
+                | XmlTypeCode::Double
+                | XmlTypeCode::Date
+                | XmlTypeCode::DateTime
+                | XmlTypeCode::GYear
+                | XmlTypeCode::GYearMonth
+        );
+    #[cfg(feature = "xsd11")]
+    let has_assertions = !facets.assertions.is_empty();
+    validate_atomic_type_core(
+        value,
+        sk,
+        Some(code),
+        &facets,
+        facets_empty,
+        None,
+        may_need_xsd10_adjust,
+        #[cfg(feature = "xsd11")]
+        has_assertions,
+        schema_set,
+        resolver,
+        keep_normalized,
+        clock,
+    )
+}
+
+/// Single implementation behind [`validate_atomic_type_with`] and
+/// [`validate_atomic_type_prepared`].
+#[allow(clippy::too_many_arguments)]
+fn validate_atomic_type_core(
+    value: &str,
+    sk: SimpleTypeKey,
+    type_code: Option<XmlTypeCode>,
+    facets: &FacetSet,
+    facets_empty: bool,
+    known_ws: Option<WhitespaceMode>,
+    may_need_xsd10_adjust: bool,
+    #[cfg(feature = "xsd11")] has_assertions: bool,
+    schema_set: &SchemaSet,
+    resolver: Option<PrefixResolver<'_>>,
+    keep_normalized: bool,
+    clock: Option<&SharedClock>,
+) -> Result<SimpleTypeResult, ValidationError> {
     // A chain that reaches no built-in datatype says nothing about the
     // type's values: no value is valid against it (not "every value").
-    let Some(type_code) = resolve_type_code(sk, schema_set) else {
+    let Some(type_code) = type_code else {
         return Err(errors::error(
             "cvc-datatype-valid",
             "The simple type is derived from no built-in datatype",
@@ -2257,8 +2233,6 @@ fn validate_atomic_type_with(
         }
     };
 
-    let facets = schema_set.effective_facets(sk);
-
     // XSD Part 2 §3.2 / W3C bug 14388: `xs:NOTATION` is only usable via
     // restriction with an `enumeration` facet binding the value to a
     // declared notation. The schema may legally reference `xs:NOTATION`
@@ -2278,43 +2252,50 @@ fn validate_atomic_type_with(
     // resolve is validated in the value space.
     if let (Some(resolver), XmlTypeCode::QName | XmlTypeCode::Notation) = (resolver, type_code) {
         if let Some(result) = validate_resolved_qname(
-            value, sk, type_code, validator, &facets, resolver, schema_set, clock,
+            value, sk, type_code, validator, facets, resolver, schema_set, clock,
         )? {
             return Ok(result);
         }
     }
 
-    // Compute normalized value (PSVI [schema normalized value])
-    let effective_ws = facets
-        .whitespace
-        .as_ref()
-        .map(|w| w.value)
-        .unwrap_or_else(|| validator.whitespace());
-    let normalized = normalize_whitespace(value, effective_ws);
+    // Compute normalized value only when the caller retains PSVI
+    // `[schema normalized value]` or XSD 1.0 bound adjustments inspect it.
+    let is_xsd10 = schema_set.is_xsd10();
+    let needs_xsd10_adjust = is_xsd10 && may_need_xsd10_adjust;
+    let normalized = if keep_normalized || needs_xsd10_adjust {
+        let effective_ws = known_ws.unwrap_or_else(|| {
+            facets
+                .whitespace
+                .as_ref()
+                .map(|w| w.value)
+                .unwrap_or_else(|| validator.whitespace())
+        });
+        Some(normalize_whitespace(value, effective_ws))
+    } else {
+        None
+    };
 
     // XSD 1.0 adjustments of the facets the value is checked against: the
     // NaN bounds, else the negative-year bounds, else the type's own facets.
     // Boxed and borrowed: a `FacetSet` is several hundred bytes, and carrying
     // an `Option<FacetSet>` by value copied it for every value, also when no
     // adjustment applies (the common case).
-    let is_xsd10 = schema_set.is_xsd10();
-    let year_facets = if is_xsd10 {
-        xsd10_year_facets(&facets, type_code, &normalized)
+    let (year_facets, nan_facets) = if needs_xsd10_adjust {
+        let norm = normalized.as_deref().unwrap_or(value);
+        (
+            xsd10_year_facets(facets, type_code, norm),
+            xsd10_nan_bound_facets(facets, type_code, norm),
+        )
     } else {
-        None
+        (None, None)
     };
-    let nan_facets = if is_xsd10 {
-        xsd10_nan_bound_facets(&facets, type_code, &normalized)
-    } else {
-        None
-    };
-    let typed_value = if facets.is_empty() {
+    let typed_value = if facets_empty {
         validator.validate(value)
     } else {
         let checked = nan_facets
             .as_deref()
             .or(year_facets.as_deref())
-            .unwrap_or(&facets);
+            .unwrap_or(facets);
         validator.validate_with_facets(value, checked)
     };
 
@@ -2329,27 +2310,33 @@ fn validate_atomic_type_with(
             // permits 0000 as the representation of 1 BCE.
             // XSD 1.0 §3.2.4 / §3.2.5 also omit `+INF` from the special
             // float / double lexicals enumerated by XSD 1.1 §3.3.16/17.
-            if schema_set.is_xsd10() {
+            if is_xsd10 {
                 check_xsd10_year_zero(&val, value)?;
                 xsd10_end_of_day_into_year_one(&mut val);
                 check_xsd10_plus_inf(&val, value)?;
                 if year_facets.is_some() {
-                    check_xsd10_year_facets(&val, &facets, type_code, value)?;
+                    check_xsd10_year_facets(&val, facets, type_code, value)?;
                 }
             }
             // XSD 1.1: evaluate assertion facets
             #[cfg(feature = "xsd11")]
-            evaluate_assertion_facets(
-                &val,
-                &facets,
-                AssertionFacetsOwner::Simple(sk),
-                schema_set,
-                clock,
-            )?;
+            if has_assertions {
+                evaluate_assertion_facets(
+                    &val,
+                    facets,
+                    AssertionFacetsOwner::Simple(sk),
+                    schema_set,
+                    clock,
+                )?;
+            }
             Ok(SimpleTypeResult {
                 typed_value: val,
                 member_type: None,
-                normalized_value: keep_normalized.then(|| normalized.into_owned()),
+                normalized_value: if keep_normalized {
+                    normalized.map(std::borrow::Cow::into_owned)
+                } else {
+                    None
+                },
             })
         }
         Err(type_err) => Err(errors::from_value_error_default(type_err, None)),
@@ -3445,8 +3432,20 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Phase 3: allocation-free numeric fast path (`try_validate_lexical_only`).
+    // Allocation-free lexical fast path (`PreparedSimpleType::validate_lexical_only`).
     // -----------------------------------------------------------------------
+
+    fn fast_lexical_verdict(
+        value: &str,
+        type_key: TypeKey,
+        schema: &SchemaSet,
+    ) -> Option<Result<(), ValidationError>> {
+        let TypeKey::Simple(sk) = type_key else {
+            return None;
+        };
+        let mut cache = crate::validation::type_plan::PreparedTypeCache::default();
+        cache.get_simple(sk, schema)?.validate_lexical_only(value)
+    }
 
     #[test]
     fn test_numeric_fast_path_builtin_int() {
@@ -3459,21 +3458,21 @@ mod tests {
 
         // In-range value handled by the fast path, no value built.
         assert!(matches!(
-            try_validate_lexical_only("42", tk, &schema),
+            fast_lexical_verdict("42", tk, &schema),
             Some(Ok(()))
         ));
         assert!(matches!(
-            try_validate_lexical_only("+42", tk, &schema),
+            fast_lexical_verdict("+42", tk, &schema),
             Some(Ok(()))
         ));
         assert!(matches!(
-            try_validate_lexical_only("2147483647", tk, &schema),
+            fast_lexical_verdict("2147483647", tk, &schema),
             Some(Ok(()))
         ));
 
         // Out of the native xs:int range but within i128: the fast path defers
         // (returns None) so the full path emits its canonical diagnostic.
-        assert!(try_validate_lexical_only("9999999999", tk, &schema).is_none());
+        assert!(fast_lexical_verdict("9999999999", tk, &schema).is_none());
         // And that canonical diagnostic is the native-parse one, unchanged.
         let err = validate_simple_type("9999999999", tk, &schema).unwrap_err();
         assert_eq!(err.constraint, "cvc-datatype-valid");
@@ -3496,7 +3495,7 @@ mod tests {
 
         for ok in ["0", "50", "100"] {
             assert!(
-                matches!(try_validate_lexical_only(ok, tk, &schema), Some(Ok(()))),
+                matches!(fast_lexical_verdict(ok, tk, &schema), Some(Ok(()))),
                 "fast path should accept {ok}"
             );
         }
@@ -3508,7 +3507,7 @@ mod tests {
             ("-1", "cvc-minInclusive-valid"),
         ] {
             assert!(
-                try_validate_lexical_only(val, tk, &schema).is_none(),
+                fast_lexical_verdict(val, tk, &schema).is_none(),
                 "fast path should defer {val}"
             );
             assert_eq!(
@@ -3534,11 +3533,19 @@ mod tests {
         );
         let tk = element_type(&schema, "e");
         assert!(matches!(
-            try_validate_lexical_only("123", tk, &schema),
+            fast_lexical_verdict("123", tk, &schema),
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            fast_lexical_verdict("000123", tk, &schema),
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            fast_lexical_verdict("-000", tk, &schema),
             Some(Ok(()))
         ));
         // Violation defers to the full path, which reports it.
-        assert!(try_validate_lexical_only("1234", tk, &schema).is_none());
+        assert!(fast_lexical_verdict("1234", tk, &schema).is_none());
         let err = validate_simple_type("1234", tk, &schema).unwrap_err();
         assert_eq!(err.constraint, "cvc-totalDigits-valid");
     }
@@ -3557,11 +3564,11 @@ mod tests {
         );
         let tk = element_type(&schema, "e");
         assert!(matches!(
-            try_validate_lexical_only("3.14", tk, &schema),
+            fast_lexical_verdict("3.14", tk, &schema),
             Some(Ok(()))
         ));
         // Out-of-bounds decimal defers; full path reports the canonical code.
-        assert!(try_validate_lexical_only("10.5", tk, &schema).is_none());
+        assert!(fast_lexical_verdict("10.5", tk, &schema).is_none());
         assert_eq!(
             validate_simple_type("10.5", tk, &schema)
                 .unwrap_err()
@@ -3579,83 +3586,112 @@ mod tests {
         );
         let tk = element_type(&schema, "e");
 
+        // 29-digit integer fits i128 (exceeds Decimal's 28-digit exact range)
+        // and must be accepted directly by the i128 fast path.
+        let i128_29 = "12345678901234567890123456789";
+        assert!(matches!(
+            fast_lexical_verdict(i128_29, tk, &schema),
+            Some(Ok(()))
+        ));
+
         // 40-digit integer overflows i128 → defer to the BigInt full path.
         let big = "1234567890123456789012345678901234567890";
-        assert!(try_validate_lexical_only(big, tk, &schema).is_none());
+        assert!(fast_lexical_verdict(big, tk, &schema).is_none());
         // The full path validates it (a valid, very large xs:integer).
         assert!(validate_simple_type(big, tk, &schema).is_ok());
 
         // Invalid lexical also defers, so the full path reports the exact error.
-        assert!(try_validate_lexical_only("abc", tk, &schema).is_none());
+        assert!(fast_lexical_verdict("abc", tk, &schema).is_none());
     }
 
-    /// Core Phase 3 correctness gate: the numeric fast path must never
-    /// synthesize an error and must never accept a value the full path rejects.
-    /// It either accepts a genuinely-valid value (`Some(Ok)`) or defers (`None`);
-    /// every invalid value defers so the full path owns the diagnostic.
+    /// Core correctness gate: the numeric fast path must never synthesize an
+    /// error and must never accept a value the full path rejects. Every valid
+    /// in-range value is accepted (`Some(Ok)`), and every invalid value defers
+    /// (`None`) so the full path owns the diagnostic.
     #[test]
     fn test_numeric_fast_path_verdict_parity() {
         let schema = load_schema(
             r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-                <xs:element name="i" type="xs:int"/>
-                <xs:element name="l" type="xs:long"/>
-                <xs:element name="b" type="xs:byte"/>
+                <xs:element name="int" type="xs:int"/>
+                <xs:element name="long" type="xs:long"/>
+                <xs:element name="short" type="xs:short"/>
+                <xs:element name="byte" type="xs:byte"/>
                 <xs:element name="ub" type="xs:unsignedByte"/>
+                <xs:element name="us" type="xs:unsignedShort"/>
+                <xs:element name="ui" type="xs:unsignedInt"/>
                 <xs:element name="ul" type="xs:unsignedLong"/>
                 <xs:element name="nni" type="xs:nonNegativeInteger"/>
                 <xs:element name="pi" type="xs:positiveInteger"/>
+                <xs:element name="npi" type="xs:nonPositiveInteger"/>
+                <xs:element name="ni" type="xs:negativeInteger"/>
+                <xs:element name="integer" type="xs:integer"/>
                 <xs:element name="dec" type="xs:decimal"/>
             </xs:schema>"#,
         );
 
-        let cases: &[(&str, &str)] = &[
-            ("i", "0"),
-            ("i", "-2147483648"),
-            ("i", "2147483647"),
-            ("i", "2147483648"),  // over xs:int max
-            ("i", "-2147483649"), // under xs:int min
-            ("l", "9223372036854775807"),
-            ("l", "9223372036854775808"), // over xs:long max
-            ("b", "127"),
-            ("b", "128"), // over xs:byte max
-            ("b", "-128"),
-            ("ub", "0"),
-            ("ub", "255"),
-            ("ub", "256"), // over xs:unsignedByte max
-            ("ub", "-1"),  // negative for unsigned
-            ("ul", "18446744073709551615"),
-            ("ul", "18446744073709551616"), // over u64 max, fits i128
-            ("nni", "0"),
-            ("nni", "-1"), // negative for nonNegativeInteger
-            ("pi", "1"),
-            ("pi", "0"), // zero for positiveInteger
-            ("dec", "3.14"),
-            ("dec", "-0.001"),
+        let cases: &[(&str, &str, bool)] = &[
+            ("int", "0", true),
+            ("int", "-2147483648", true),
+            ("int", "2147483647", true),
+            ("int", "2147483648", false),
+            ("int", "-2147483649", false),
+            ("long", "-9223372036854775808", true),
+            ("long", "9223372036854775807", true),
+            ("long", "9223372036854775808", false),
+            ("short", "-32768", true),
+            ("short", "32767", true),
+            ("short", "32768", false),
+            ("byte", "-128", true),
+            ("byte", "127", true),
+            ("byte", "128", false),
+            ("ub", "0", true),
+            ("ub", "255", true),
+            ("ub", "256", false),
+            ("ub", "-1", false),
+            ("us", "0", true),
+            ("us", "65535", true),
+            ("us", "65536", false),
+            ("ui", "0", true),
+            ("ui", "4294967295", true),
+            ("ui", "4294967296", false),
+            ("ul", "0", true),
+            ("ul", "18446744073709551615", true),
+            ("ul", "18446744073709551616", false),
+            ("nni", "0", true),
+            ("nni", "12345678901234567890123456789", true),
+            ("nni", "-1", false),
+            ("pi", "1", true),
+            ("pi", "0", false),
+            ("npi", "0", true),
+            ("npi", "-12345678901234567890123456789", true),
+            ("npi", "1", false),
+            ("ni", "-1", true),
+            ("ni", "0", false),
+            ("integer", "12345678901234567890123456789", true),
+            ("dec", "3.14", true),
+            ("dec", "-0.001", true),
         ];
 
-        let mut fast_accepts = 0;
-        for (elem, value) in cases {
+        for &(elem, value, expect_fast_accept) in cases {
             let tk = element_type(&schema, elem);
             let full_ok = validate_simple_type(value, tk, &schema).is_ok();
-            // A `None` means the fast path deferred (invalid, or integer past
-            // i128) — the full path owns the verdict and diagnostic. A `Some`
-            // must be `Ok` (numerics never synthesize an error) and a genuine
-            // accept (no false accept).
-            if let Some(fast) = try_validate_lexical_only(value, tk, &schema) {
-                assert!(fast.is_ok(), "numeric fast path must not emit errors");
+            assert_eq!(
+                full_ok, expect_fast_accept,
+                "unexpected full verdict for <{elem}>{value}</{elem}>"
+            );
+            let fast = fast_lexical_verdict(value, tk, &schema);
+            if expect_fast_accept {
                 assert!(
-                    full_ok,
-                    "false accept for <{elem}>{value}</{elem}>: full path rejects it"
+                    matches!(fast, Some(Ok(()))),
+                    "expected fast path to accept <{elem}>{value}</{elem}>, got {fast:?}"
                 );
-                fast_accepts += 1;
+            } else {
+                assert!(
+                    fast.is_none(),
+                    "expected fast path to defer invalid <{elem}>{value}</{elem}>, got {fast:?}"
+                );
             }
         }
-        // Guard against a vacuous test: the valid in-range cases must be taken
-        // by the fast path, not all deferred.
-        assert!(
-            fast_accepts >= 8,
-            "expected the fast path to accept the valid in-range cases, got {fast_accepts}"
-        );
     }
 
     #[test]

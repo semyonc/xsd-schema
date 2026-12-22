@@ -465,8 +465,9 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
 ### Performance
 
 Figures compare 0.4.0 with this release in a release build with `xsd11`, on
-one machine. The first entry, on validation, says how its figures were taken.
-In the others, instructions are those of the whole process that runs the
+one machine. The first two entries are on validation; the second says how
+their figures were taken. In the others, instructions are those of the whole
+process that runs the
 expression, building its document included (median of two runs); times are of
 the evaluation alone (the lower of two runs). Every result is the same in
 both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
@@ -488,27 +489,62 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   is the same; the tests step each form beside the general state, over
   hand-written and random models
   ([Validator Overview](doc/VALIDATOR_OVERVIEW.md#content-models)).
+- Validation: an element's attributes and its simple content cost less. For
+  every attribute an element carried, 0.4.0 walked the attribute uses of the
+  element's type, its attribute groups and its base types, and walked them
+  again at the end of the start tag for the required and defaulted attributes
+  the element did not carry; for every value of a simple type it walked the
+  base types for the built-in type and took the lock of the facet cache. Now a
+  validator works these out once for each type it meets: the attribute uses of
+  each derivation step as a table searched by name, whether the type has a
+  required or defaulted attribute at all, and a simple type's built-in type,
+  white space and facets. It keeps them for the documents it validates next,
+  as it keeps the tables of the entry above.
 
-  Times are medians of eight runs of each release, alternating, over a valid
-  document in memory (`drive_quick_xml_bytes`), with one validator for all
-  documents of a run; instructions are per document. An NF-e 4.00 document of
-  990 items (762 KB) takes 16.5 ms instead of 30.9 ms (299 million instructions
-  instead of 534 million), and one of 10 items 224 µs instead of 401 µs. A UBL
-  2.1 invoice of 1,000 lines (1.88 MB) takes 20.7 ms instead of 22.7 ms (351
-  million instructions instead of 383 million), and a FatturaPA 1.2 invoice of
-  1,000 lines 3.36 ms instead of 3.56 ms (64.0 million instead of 67.7 million).
-  The gain grows with the number of names a model offers at once: 65,536
-  children of a repeated choice take 13.9 ms instead of 30.5 ms for 64 names and
-  14.8 ms instead of 100 ms for 300, and as many children in records of 300
-  optional elements 18.1 ms instead of 55.5 ms.
+  And the value of an element is not built where nothing reads it: the caller
+  takes none (`validate_end_element_novalue`, and the drivers unless a
+  handler's `wants_typed_values` is `true`), no field of an active identity
+  constraint selects the element, and its declaration has no `fixed` or
+  `default`. A value of `xs:string`, `xs:normalizedString`, `xs:token`,
+  `xs:boolean`, `xs:date`, `xs:decimal` or an integer type, or of a type
+  restricting one of them, is then checked in its lexical form, facets
+  included, and what that check does not decide is validated as before. 0.4.0
+  did this for strings and numbers, and only with `BUILD_PSVI_TYPED_VALUES`
+  cleared. With that flag cleared, a caller that does take values gets `None`
+  for more of them than in 0.4.0: for `xs:boolean` and `xs:date`, and for
+  integers of more than 28 digits that fit 128 bits. Every verdict and every
+  diagnostic is the same; the tests compare the prepared tables with the
+  walks, and the lexical check with validation that prepares nothing, over
+  hand-written types and made-up values
+  ([Validator Overview](doc/VALIDATOR_OVERVIEW.md#prepared-types)).
 
-  Two things cost more. `SchemaValidator::new` executes 3 to 5 % more
-  instructions, so a document that gets a validator of its own gains less, or
-  nothing: with the validator made for each document, the NF-e document of 10
-  items takes 580 µs instead of 713 µs, and the UBL 2.1 example invoice (19.6
-  KB) 912 µs instead of 909 µs. And an open element takes 80 bytes more: a
-  document of 100,000 nested elements takes 31.8 ms instead of 27.3 ms, and the
-  process 117 MB at its highest instead of 97 MB.
+  The figures of these two entries: times are medians of eight runs of each
+  build, alternating, over a valid document in memory
+  (`drive_quick_xml_bytes`), with one validator for all documents of a run;
+  instructions are per document. An NF-e 4.00 document of 990 items (762 KB)
+  takes 14.8 ms instead of 30.7 ms (262 million instructions instead of 534
+  million), and one of 10 items 199 µs instead of 402 µs. A UBL 2.1 invoice of
+  1,000 lines (1.88 MB) takes 18.1 ms instead of 22.5 ms (316 million
+  instructions instead of 383 million), a FatturaPA 1.2 invoice of 1,000 lines
+  2.73 ms instead of 3.57 ms (53.2 million instead of 67.7 million), and the
+  README's catalog of 100,000 records (15.56 MB) 153 ms instead of 224 ms
+  (2.95 billion instead of 4.19 billion). With the first entry alone the four
+  take 16.5 ms, 20.8 ms, 3.35 ms and 213 ms: the content models give most of
+  the gain on NF-e, whose models are large, and the second entry most of it
+  on the other three. The gain of the content models grows with the number of
+  names a model offers at once: 65,536 children of a repeated choice take
+  10.1 ms instead of 30.5 ms for 64 names and 11.5 ms instead of 100 ms for
+  300, and as many children in records of 300 optional elements 14.2 ms
+  instead of 55.8 ms.
+
+  Two things cost more, both for the content models. `SchemaValidator::new`
+  executes 3 to 5 % more instructions, so a document that gets a validator of
+  its own gains less: with the validator made for each document, the NF-e
+  document of 10 items takes 558 µs instead of 715 µs, and the UBL 2.1 example
+  invoice (19.6 KB) 896 µs instead of 903 µs. And an open element takes 80
+  bytes more: a document of 100,000 nested elements takes 29.6 ms instead of
+  27.2 ms, and a process that validates it once 101 MB at its highest instead
+  of 97 MB.
 - XPath: `|`, `intersect` and `except` sort their operands once and decide
   membership in one merge pass, instead of testing every node against every
   node already taken. `count(//row | //cell)` over a document of 600,000 nodes

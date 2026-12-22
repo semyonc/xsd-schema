@@ -354,6 +354,23 @@ impl ActiveAxis {
         self.last_exited_match
     }
 
+    /// Whether the closing element will exit an element-complete match on
+    /// `end_element()`, without mutating state.
+    pub(crate) fn will_exit_element_match(&self) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.current_depth <= 0 && self.scope_match_flag {
+            return true;
+        }
+        self.path_states.iter().any(|state| {
+            state
+                .context_stack
+                .last()
+                .is_some_and(|ctx| !ctx.matched_here.is_empty() && !ctx.awaiting_attribute)
+        })
+    }
+
     /// Whether the expression is a bare `.` that matches the scope element.
     pub(crate) fn scope_match(&self) -> bool {
         self.scope_match_flag

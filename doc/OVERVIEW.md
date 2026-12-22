@@ -319,6 +319,7 @@ Important runtime modules:
 | `src/validation/content.rs` | `ContentValidatorState`, the reference content-model state: the definition of a step, used by the plan builder and by the tests. |
 | `src/validation/content_fast.rs` | The private content-model states a run executes, with their bounds and the tests that step them beside the reference. |
 | `src/validation/simple.rs` | Simple type, list/union, atomic value, and facet validation. |
+| `src/validation/type_plan.rs` | What a run prepares per type, private: the primitive type and facets of a simple type with the check of a lexical form alone, the attribute lookup table of a complex type, and whether it has required or defaulted attribute uses. Kept by the validator between runs. |
 | `src/validation/identity.rs` | Streaming `key`, `unique`, and `keyref` evaluation; each keyref is checked against the identity-constraint table of the element that declares it (its own and its descendants' keys, Structures §3.11.4 clause 4.3), through hashed tables. |
 | `src/validation/active_axis.rs` | Efficient selector/field axis matching for identity constraints. |
 | `src/validation/assertions.rs` | XSD 1.1 assertion evaluation. |
@@ -779,11 +780,16 @@ so assertions and type alternatives keep their outcome.
   enforce namespace visibility and version semantics.
 - **Validation state is per run**: never store instance-validation state in
   `SchemaSet`. What a `SchemaValidator` keeps from one run to the next (DFAs,
-  step tables) must follow from the schema alone.
+  step tables, prepared types) must follow from the schema alone.
 - **The reference content-model state is the definition**: a faster form in
   `content_fast.rs` gives the same match, completeness, expected elements and
   limits as `ContentValidatorState`, and is tested by stepping the two side by
   side.
+- **The attribute walks and the datatype validators are the definition**: a
+  prepared table, summary or lexical check in `type_plan.rs` repeats the
+  answer of `src/schema/attribute_uses.rs` or of full validation, and leaves
+  to them whatever it cannot decide
+  ([`VALIDATOR_OVERVIEW.md`](VALIDATOR_OVERVIEW.md#prepared-types)).
 - **Leniency must be explicit**: compatibility behavior belongs behind a named
   flag or narrow internal rule with tests; strict conformance is the default.
 - **XSD 1.1 code must be feature-gated**: public and internal dependencies on
@@ -830,7 +836,7 @@ so assertions and type alternatives keep their outcome.
 | Inline type or local particle issues | `src/schema/inline.rs` | `src/schema/resolver.rs`, `src/compiler/compile.rs` |
 | Type derivation or value constraints | `src/schema/derivation/` | `src/types/`, `src/validation/simple.rs` |
 | Content model or UPA failures | `src/compiler/` | `src/validation/content.rs`, `src/validation/content_fast.rs`, `src/pipeline.rs` |
-| Instance validation behavior | `src/validation/runtime.rs` | `doc/VALIDATOR_OVERVIEW.md`, `src/validation/simple.rs`, `src/validation/info.rs` |
+| Instance validation behavior | `src/validation/runtime.rs` | `doc/VALIDATOR_OVERVIEW.md`, `src/validation/simple.rs`, `src/validation/type_plan.rs`, `src/validation/info.rs` |
 | Well-formedness or parse limits | `src/xml/reader.rs` | `src/xml/chars.rs`, `src/validation/quick_xml_driver.rs`, `tests/well_formedness.rs` |
 | Identity constraints | `src/validation/identity.rs` | `src/validation/active_axis.rs`, `src/validation/identity_parser.rs` |
 | XSD 1.1 assertions | `src/validation/assertions.rs` | `src/document/`, `src/xpath/` |

@@ -44,6 +44,7 @@ pub mod navigator_driver;
 pub mod quick_xml_driver;
 pub mod runtime;
 pub mod simple;
+pub(crate) mod type_plan;
 pub mod validator;
 
 pub use errors::{

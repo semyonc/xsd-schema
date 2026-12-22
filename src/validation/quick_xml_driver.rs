@@ -232,11 +232,12 @@ pub struct EndElementValues<'a> {
     /// `None` for a valid element with simple content when the run retains no
     /// typed values
     /// ([`ValidationFlags::BUILD_PSVI_TYPED_VALUES`](crate::validation::ValidationFlags::BUILD_PSVI_TYPED_VALUES)
-    /// cleared) and nothing needed the value: a string or number type
-    /// validated in its lexical form alone. It is present whenever the value
-    /// decides anything a tree needs beyond the type's own `whiteSpace` — a
-    /// list, a union, an `xs:ID` / `xs:IDREF` / `xs:QName` / `xs:NOTATION`
-    /// type, a type with an assertion, a `default` / `fixed` value taken.
+    /// cleared) and nothing needed the value: a string, boolean, date,
+    /// decimal or integer type validated in its lexical form alone. It is
+    /// present whenever the value decides anything a tree needs beyond the
+    /// type's own `whiteSpace` — a list, a union, an `xs:ID` / `xs:IDREF` /
+    /// `xs:QName` / `xs:NOTATION` type, a type with an assertion, a
+    /// `default` / `fixed` value taken.
     pub typed_value: Option<&'a crate::types::value::XmlValue>,
     /// The element's \[schema normalized value\] (Structures §3.3.5.4) as
     /// [`SchemaInfo::normalized_value`] holds it: for an element that took

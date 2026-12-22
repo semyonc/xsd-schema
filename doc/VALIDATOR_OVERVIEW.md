@@ -49,7 +49,7 @@ SchemaValidator                     one per schema set and set of flags
     substitution groups
     content models, one per complex type
     facts about the schema
-    step tables learned from documents
+    step tables and prepared types, learned from documents
     |  start_run(sink)
     v
 ValidationRuntime                   one per document
@@ -83,9 +83,10 @@ A type whose model cannot be prepared is not treated as empty content.
 that one of them governs stops the run (see *Diagnostics*).
 
 The validator is configuration for its callers: no method changes it, and any
-number of runs may start from it. Behind that it keeps two things that
-documents teach it, the automata of busy models and the step tables of counted
-ones. Both follow from the schema alone, so they change how long a step takes
+number of runs may start from it. Behind that it keeps three things that
+documents teach it: the automata of busy models, the step tables of counted
+ones, and what its runs prepared of the types they met (see *Prepared Types*).
+All three follow from the schema alone, so they change how long a step takes
 and never what it answers. A program that validates many documents should
 therefore keep one validator, not make one per document.
 
@@ -355,6 +356,10 @@ once for the required attributes that are missing and the defaulted ones that ar
 absent. A defaulted value takes part in identity constraints and in the ID/IDREF
 tables like one the instance carries.
 
+A run does not ask these two for every element. It looks an attribute up in a
+table of the type, and it makes the walk only for a type that has a required
+use or a use with a value constraint; both are described in *Prepared Types*.
+
 The four `xsi:` attributes are validated against their built-in declarations.
 `xsi:type` and `xsi:nil` have taken effect before that, since the driver passes
 them with the element.
@@ -380,12 +385,94 @@ merged once per type and kept in the schema set. Lists and unions are validated
 member by member, and each member keeps the type that accepted it. The result is
 an `XmlValue`, the same representation XPath uses.
 
-A caller that clears `BUILD_PSVI_TYPED_VALUES` does not want that value.
-`try_validate_lexical_only` then decides strings, integers and decimals without
-building one. It applies only where nothing else needs the value: no fixed or
-default value, no active identity constraint, no assertion facet. For numbers it
-only accepts. A value it cannot prove valid goes through the full path, so an
-error is worded in one place.
+Not every caller reads that value. The drivers end an element on the run's
+verdict-only path (`validate_end_element_novalue`), which hands out a validity
+and no value, and a caller that clears `BUILD_PSVI_TYPED_VALUES` has said that it
+wants none. For such a caller the run checks the lexical form alone
+(`PreparedSimpleType::validate_lexical_only`, see *Prepared Types*) and builds
+no value, where nothing in the run reads it either:
+
+- for an element on the verdict-only path, with or without
+  `BUILD_PSVI_TYPED_VALUES`: no field of an active identity constraint selects
+  the element, and its declaration has no `fixed` or `default` value;
+- for an element whose value the caller takes (`validate_end_element`, a handler
+  with `wants_typed_values`) and for every attribute: `BUILD_PSVI_TYPED_VALUES`
+  is cleared, no identity constraint is active, and there is no `fixed` or
+  `default` value.
+
+The check covers the types whose lexical form decides their validity:
+`xs:string`, `xs:normalizedString` and `xs:token`, `xs:boolean`, `xs:date`,
+`xs:decimal` and the integer types, and the types restricted from them, with
+their facets. A type with an assertion facet, a list, a union and every other
+primitive type take the full path, and so do the types whose value the run
+reads itself (`xs:ID`, `xs:IDREF`, `xs:ENTITY`, `xs:QName`, `xs:NOTATION`),
+which have their own primitive or built-in type here.
+
+---
+
+## Prepared Types
+
+Validating a value against a simple type starts with questions about the type:
+which primitive type it restricts, which white space applies, what the merged
+facets are. Looking an attribute up asks the type for its uses, level by level
+along the base types. The answers are the same for every value and every
+element of the type, so a run prepares them once per type, when it first meets
+the type (`src/validation/type_plan.rs`, private):
+
+- **`PreparedSimpleType`.** The primitive type, the white space, the merged
+  facets, and what follows from them: whether any facet applies, whether an
+  XSD 1.0 adjustment of year or `NaN` bounds can apply, and for an integer type
+  its range and `totalDigits` as plain numbers. Full validation of an atomic
+  type starts from it (`validate_atomic_type_prepared`), and so does the check
+  of the lexical form alone.
+- **`PreparedAttrTable`.** The attribute uses a complex type itself declares,
+  by name, with a pointer to the table of its base type, which all types
+  derived from that base share. A lookup goes level by level, as
+  `find_attribute_in_type` does, and gives the same answer: the declaration,
+  its type, its `fixed` value, or the prohibition of a restriction. The table
+  is built when an element of the type first carries an attribute.
+- **`ComplexAttrSummary`.** Two flags for a complex type: whether its uses hold
+  a required one or one with a `default` or `fixed` value, and with `xsd11`
+  whether they hold an inheritable one with a value. For a type without, the
+  end of the attributes has nothing to report and nothing to default, and the
+  walk of the uses is skipped. The summary of a type is computed from that of
+  its base type and the type's own uses.
+
+Building a validator prepares none of this, so a document pays for the types it
+uses and not for the size of the schema set. What a run prepared stays true for
+the next one, because the validator borrows the schema set for its whole life.
+So the validator keeps it: a run takes a `PreparedTypeCache` from the
+validator's `TypePlanPool` when it starts and gives it back when it is dropped,
+as it does with the step tables of counted models. A validator keeps at most
+four such caches, and a cache holds at most one entry per type and one table
+entry per attribute use of the schema set.
+
+**The lexical check.** `validate_lexical_only` answers in one of three ways.
+It accepts a value when full validation accepts it. For the string types it
+also reports the facet a value violates, with the error full validation
+reports. Everything else it leaves undecided, and the value then goes through
+full validation: a number or a date that is not valid, a value with more digits
+than are computed exactly, an enumeration that has to be compared by value, a
+date outside the years 0001 to 9999. So an error of a number or a date is
+worded in one place, and a notice about precision is never skipped.
+
+Rules for a change in this area:
+
+- `src/schema/attribute_uses.rs` and the validators of `src/types/` are the
+  definition. A table or a summary repeats their answer for one type and may
+  depend on nothing but the schema set.
+- A summary flag may be set for a type whose walk finds no such use; the walk
+  then runs and finds nothing. It is never clear for a type whose walk finds
+  one.
+- A type is added to the lexical check only if nothing in the run reads its
+  typed value: the readers are listed at `try_fast_simple_content`.
+- The tests in `type_plan.rs` compare each of the three with its reference: the
+  tables and summaries with the walks, over hand-written types and a chain of a
+  hundred derivation steps; the lexical check and the prepared full validation
+  with validation that prepares nothing, over types of every kind the check
+  covers and made-up values near their boundaries. They also compare the errors
+  of a second run of a validator with those of a first. A type or a facet added
+  to the check is added to these tests.
 
 ---
 
@@ -507,6 +594,7 @@ driver can return an outcome for a document that was not assessed.
 | The schema set | Merged facets, enumeration indexes, value constraints; with `xsd11` the compiled XPath of assertions and alternatives | On first use; dropped when a component of the set is changed |
 | The validator | Substitution groups, content models, facts | By `SchemaValidator::new` |
 | The validator | Name lists and DFAs of counter-free models, step tables of counted ones | By the documents it validates, within the bounds above |
+| The validator | Prepared simple types, attribute tables and summaries of complex types | By the documents it validates, one entry per type they use |
 | The run | Both stacks, the pool of element states, compiled identity constraints, all tables of keys, IDs and IDREFs, paths, the assertion arena | As the document needs them |
 
 What the schema set keeps for validation follows from its components, whichever
@@ -533,6 +621,7 @@ validator on each of them, as a generated module has for its fallback.
 | Content-model execution of a run, its bounds and its tests | `src/validation/content_fast.rs` |
 | Automata, counters, execution limits | `src/compiler/nfa.rs`, `particle.rs`, `all_group.rs` |
 | Attribute uses and wildcards of a type | `src/schema/attribute_uses.rs` |
+| What a run prepares per type: simple type, attribute table, summary; the lexical check | `src/validation/type_plan.rs` |
 | Substitution groups, open content | `src/compiler/substitution.rs`, `open_content.rs` |
 | Simple types, facets, fixed values | `src/validation/simple.rs`, `src/types/` |
 | Identity constraints: tables, matching, XPath subset | `src/validation/identity.rs`, `active_axis.rs`, `asttree.rs`, `identity_parser.rs` |
