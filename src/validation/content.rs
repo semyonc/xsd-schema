@@ -42,24 +42,23 @@ pub struct ElementMatchInfo {
     pub process_contents: Option<ProcessContents>,
 }
 
-/// Unified content model validation state
-///
 /// Immutable, shareable compiled content model for one complex type.
 ///
 /// Built once per type at [`SchemaValidator`](crate::validation::SchemaValidator)
-/// construction and stored in its per-type map. The heavy automaton tables are
-/// wrapped in `Arc` so that constructing a per-element [`ContentValidatorState`]
-/// only bumps reference counts and allocates the small mutable execution state
-/// (active NFA states / all-group counters) — instead of deep-cloning the whole
-/// `NfaTable` (nested `Vec`s) for every element instance.
+/// construction and stored in its per-type map (used for content-model
+/// inspection, plan building, and as the reference representation backing the
+/// runtime's internal fast execution engine). The heavy automaton tables are
+/// wrapped in `Arc` so constructing a [`ContentValidatorState`] clones only
+/// reference counts and small mutable execution state rather than deep-cloning
+/// the whole `NfaTable`.
 #[derive(Debug, Clone)]
 pub enum CompiledContentModel {
     /// Standard NFA content model.
     ///
-    /// `initial` is the start-state epsilon closure, computed once here so that
-    /// each per-element [`ContentValidatorState`] clones it (a cheap `StateSet`
+    /// `initial` is the start-state epsilon closure, computed once here so
+    /// [`ContentValidatorState::from_compiled`] clones it (a cheap `StateSet`
     /// copy for the common counter-free case) instead of re-running the closure
-    /// DFS on every element instance.
+    /// DFS each time.
     Nfa {
         nfa: Arc<NfaTable>,
         initial: ActiveStates,
@@ -126,12 +125,14 @@ impl CompiledContentModel {
 }
 
 /// Wraps either an NFA-based or AllGroup-based content model into a single
-/// enum so that `SchemaValidator` can advance the content model without
-/// caring which underlying representation is in use.
+/// reference state machine.
 ///
 /// The compiled automaton tables (`NfaTable`, `AllGroupModel`) are held behind
 /// `Arc`s shared with the per-type [`CompiledContentModel`]; only the mutable
 /// execution state (`active_states`, all-group `state`) is owned per instance.
+/// (`ValidationRuntime` executes an internal index-based equivalent with lazy
+/// DFAs and inline counters while keeping this type as the public reference
+/// implementation and oracle.)
 #[derive(Debug, Clone)]
 pub enum ContentValidatorState {
     /// NFA-based content model (sequence, choice, etc.)
@@ -156,12 +157,11 @@ pub enum ContentValidatorState {
 }
 
 impl ContentValidatorState {
-    /// Create a per-element validator state from a shared, pre-compiled model.
+    /// Create a validator state from a shared, pre-compiled model.
     ///
-    /// This is the hot path (one call per element instance). It clones only the
-    /// `Arc` handles (reference-count bumps) plus any small open-content
-    /// metadata, and creates fresh mutable execution state (active NFA states /
-    /// all-group counters) — it never deep-clones the automaton tables.
+    /// Clones only the `Arc` handles (reference-count bumps) plus any small
+    /// open-content metadata, and creates fresh mutable execution state (active
+    /// NFA states / all-group counters) — never deep-cloning the automaton tables.
     pub fn from_compiled(compiled: &CompiledContentModel) -> Self {
         match compiled {
             CompiledContentModel::Nfa { nfa, initial } => ContentValidatorState::Nfa {
@@ -192,9 +192,8 @@ impl ContentValidatorState {
     /// Create a content validator state from a compiled content model matcher.
     ///
     /// Convenience wrapper used by tests and ad-hoc callers; wraps the matcher
-    /// in a [`CompiledContentModel`] then builds the per-element state. The
-    /// per-run validation path uses [`Self::from_compiled`] against the
-    /// pre-built per-type map instead.
+    /// in a [`CompiledContentModel`] then builds the state via
+    /// [`Self::from_compiled`].
     pub fn from_matcher(matcher: ContentModelMatcher) -> Self {
         Self::from_compiled(&CompiledContentModel::from_matcher(matcher))
     }
@@ -282,6 +281,7 @@ impl ContentValidatorState {
     /// took it (Structures §3.4.4.4: "Other members of S1 are attributed to
     /// the {open content} of CT"), `false` when a particle did — an element
     /// particle or a ·wildcard particle·.
+    #[cfg(test)]
     pub(crate) fn try_advance_element_attributed(
         &mut self,
         name: NameId,
@@ -354,23 +354,11 @@ impl ContentValidatorState {
                 if next.is_empty() {
                     // No NFA transition matched — try open content wildcard
                     if let Some(oc) = open_content {
-                        let allow = match oc.mode {
-                            TypesOpenContentMode::Interleave => true,
-                            TypesOpenContentMode::Suffix => active_states.contains_accept(nfa),
-                            TypesOpenContentMode::None => false,
-                        };
-                        if allow
-                            && open_content_allows(
-                                &oc.namespace_constraint,
-                                &oc.not_qnames,
-                                name,
-                                namespace,
-                                target_ns,
-                            )
+                        let accepting = active_states.contains_accept(nfa);
+                        if let Some((info, should_lock)) =
+                            try_open_content_fallback(oc, accepting, name, namespace, target_ns)
                         {
-                            // Suffix mode: lock NFA to accept-only so no declared elements
-                            // are accepted after the first open-content element (§3.10.4 suffix semantics).
-                            if matches!(oc.mode, TypesOpenContentMode::Suffix) {
+                            if should_lock {
                                 // Lock to the accept state only. The accept state is a
                                 // terminal sink, so the singleton is already closure-closed;
                                 // for a counted NFA we must NOT call the counter-free
@@ -385,11 +373,7 @@ impl ContentValidatorState {
                                 *active_states = ActiveStates::Simple(accept_only);
                             }
                             *open_out = true;
-                            return Some(ElementMatchInfo {
-                                element_key: None,
-                                resolved_type: None,
-                                process_contents: Some(oc.process_contents),
-                            });
+                            return Some(info);
                         }
                     }
                     return None;
@@ -401,119 +385,17 @@ impl ContentValidatorState {
                 model,
                 state,
                 suffix_locked,
-            } => {
-                // Once the suffix open-content section has begun, declared
-                // all-group particles are no longer eligible to match.
-                //
-                // Structures §3.8.4.1.3: "if one of the Particles in M
-                // ·attributes· an element information item to a ·wildcard
-                // particle·, and a ·competing· Particle ·attributes· the same
-                // item to an ·element particle·, then the ·element particle·
-                // is used for validation." Hence two passes: an element
-                // particle that still accepts the item wins over a wildcard,
-                // whatever their declaration order. One whose {max occurs}
-                // is used up has no ·path· through it any more, so it no
-                // longer ·competes·, and a wildcard may take the item (the
-                // Note there: in `<xs:all><xs:any/><xs:element name="a"/>`,
-                // `<a/><a/>` attributes the first `a` to the element and the
-                // second to the wildcard).
-                if !*suffix_locked {
-                    let candidates = model
-                        .particles
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| matches!(p.term, NfaTerm::Element { .. }))
-                        .chain(
-                            model
-                                .particles
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| matches!(p.term, NfaTerm::Wildcard { .. })),
-                        );
-                    for (i, particle) in candidates {
-                        if !state.can_accept(model, i) {
-                            continue;
-                        }
-                        let result = term_matches_with_substitution(
-                            &particle.term,
-                            name,
-                            namespace,
-                            target_ns,
-                            subst_groups,
-                            xsd_version,
-                        );
-                        if result == TermMatchResult::Match {
-                            if state.accept(model, i) {
-                                let info = match &particle.term {
-                                    NfaTerm::Element {
-                                        name: term_name,
-                                        namespace: term_ns,
-                                        element_key,
-                                        resolved_type,
-                                    } => {
-                                        if *term_name == name && *term_ns == namespace {
-                                            // Direct match
-                                            ElementMatchInfo {
-                                                element_key: *element_key,
-                                                resolved_type: *resolved_type,
-                                                process_contents: None,
-                                            }
-                                        } else {
-                                            // Substitution match — let runtime resolve
-                                            ElementMatchInfo {
-                                                element_key: None,
-                                                resolved_type: None,
-                                                process_contents: None,
-                                            }
-                                        }
-                                    }
-                                    NfaTerm::Wildcard {
-                                        process_contents, ..
-                                    } => ElementMatchInfo {
-                                        element_key: None,
-                                        resolved_type: None,
-                                        process_contents: Some(*process_contents),
-                                    },
-                                };
-                                return Some(info);
-                            }
-                            return None;
-                        }
-                    }
-                }
-                // No declared particle matched (or suffix lock engaged) —
-                // try open content wildcard.
-                if let Some(oc) = &model.open_content {
-                    let allow = match oc.mode {
-                        AllGroupOpenContentMode::Interleave => true,
-                        AllGroupOpenContentMode::Suffix => state.is_satisfied(model),
-                        AllGroupOpenContentMode::None => false,
-                    };
-                    if allow
-                        && open_content_allows(
-                            &oc.namespace_constraint,
-                            &oc.not_qnames,
-                            name,
-                            namespace,
-                            target_ns,
-                        )
-                    {
-                        // §3.10.4 suffix semantics: once a suffix wildcard
-                        // element matches, no declared all-group particle may
-                        // match again.
-                        if matches!(oc.mode, AllGroupOpenContentMode::Suffix) {
-                            *suffix_locked = true;
-                        }
-                        *open_out = true;
-                        return Some(ElementMatchInfo {
-                            element_key: None,
-                            resolved_type: None,
-                            process_contents: Some(oc.process_contents),
-                        });
-                    }
-                }
-                None
-            }
+            } => advance_all_group_state(
+                model,
+                state,
+                suffix_locked,
+                name,
+                namespace,
+                target_ns,
+                xsd_version,
+                subst_groups,
+                open_out,
+            ),
             ContentValidatorState::Simple | ContentValidatorState::Empty => {
                 // Simple and Empty content models do not accept child elements
                 None
@@ -531,12 +413,7 @@ impl ContentValidatorState {
                 nfa, active_states, ..
             } => active_states.contains_accept(nfa),
             ContentValidatorState::AllGroup { model, state, .. } => {
-                // If the outer particle is optional (minOccurs=0) and no children
-                // have been consumed, the entire group was skipped — trivially satisfied.
-                if model.outer_optional && !state.has_any_consumed() {
-                    return true;
-                }
-                state.is_satisfied(model)
+                all_group_is_complete(model, state)
             }
             ContentValidatorState::Simple | ContentValidatorState::Empty => true,
         }
@@ -667,7 +544,7 @@ impl ContentValidatorState {
 /// Check if an open content wildcard allows the given element.
 /// Combines namespace matching with notQName exclusion checking.
 /// Open content is an XSD 1.1 feature, so V1_1 semantics always apply.
-fn open_content_allows(
+pub(crate) fn open_content_allows(
     ns_constraint: &NamespaceConstraint,
     not_qnames: &[(Option<NameId>, NameId)],
     name: NameId,
@@ -675,6 +552,184 @@ fn open_content_allows(
     target_ns: Option<NameId>,
 ) -> bool {
     ns_constraint.matches(namespace, target_ns) && !not_qnames_exclude(not_qnames, namespace, name)
+}
+
+/// Evaluate open-content wildcard fallback after declared NFA particles reject
+/// an element. Shared by [`ContentValidatorState`] and `content_fast`.
+///
+/// Returns `Some((match_info, should_suffix_lock))` when accepted by `oc`.
+pub(crate) fn try_open_content_fallback(
+    oc: &OpenContentInfo,
+    is_accepting: bool,
+    name: NameId,
+    namespace: Option<NameId>,
+    target_ns: Option<NameId>,
+) -> Option<(ElementMatchInfo, bool)> {
+    let allow = match oc.mode {
+        TypesOpenContentMode::Interleave => true,
+        TypesOpenContentMode::Suffix => is_accepting,
+        TypesOpenContentMode::None => false,
+    };
+    if allow
+        && open_content_allows(
+            &oc.namespace_constraint,
+            &oc.not_qnames,
+            name,
+            namespace,
+            target_ns,
+        )
+    {
+        let should_lock = matches!(oc.mode, TypesOpenContentMode::Suffix);
+        Some((
+            ElementMatchInfo {
+                element_key: None,
+                resolved_type: None,
+                process_contents: Some(oc.process_contents),
+            },
+            should_lock,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Advance an `xs:all` content model by one child element (declared particles
+/// with element-over-wildcard priority per Structures §3.8.4.1.3, then open
+/// content fallback). Shared by [`ContentValidatorState`] and `content_fast`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_all_group_state(
+    model: &AllGroupModel,
+    state: &mut AllGroupState,
+    suffix_locked: &mut bool,
+    name: NameId,
+    namespace: Option<NameId>,
+    target_ns: Option<NameId>,
+    xsd_version: XsdVersion,
+    subst_groups: Option<&SubstitutionGroupMap>,
+    open_out: &mut bool,
+) -> Option<ElementMatchInfo> {
+    if !*suffix_locked {
+        let candidates = model
+            .particles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.term, NfaTerm::Element { .. }))
+            .chain(
+                model
+                    .particles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| matches!(p.term, NfaTerm::Wildcard { .. })),
+            );
+        for (i, particle) in candidates {
+            if !state.can_accept(model, i) {
+                continue;
+            }
+            let result = term_matches_with_substitution(
+                &particle.term,
+                name,
+                namespace,
+                target_ns,
+                subst_groups,
+                xsd_version,
+            );
+            if result == TermMatchResult::Match {
+                if state.accept(model, i) {
+                    let info = match &particle.term {
+                        NfaTerm::Element {
+                            name: term_name,
+                            namespace: term_ns,
+                            element_key,
+                            resolved_type,
+                        } => {
+                            if *term_name == name && *term_ns == namespace {
+                                ElementMatchInfo {
+                                    element_key: *element_key,
+                                    resolved_type: *resolved_type,
+                                    process_contents: None,
+                                }
+                            } else {
+                                ElementMatchInfo {
+                                    element_key: None,
+                                    resolved_type: None,
+                                    process_contents: None,
+                                }
+                            }
+                        }
+                        NfaTerm::Wildcard {
+                            process_contents, ..
+                        } => ElementMatchInfo {
+                            element_key: None,
+                            resolved_type: None,
+                            process_contents: Some(*process_contents),
+                        },
+                    };
+                    return Some(info);
+                }
+                return None;
+            }
+        }
+    }
+    if let Some(oc) = &model.open_content {
+        let allow = match oc.mode {
+            AllGroupOpenContentMode::Interleave => true,
+            AllGroupOpenContentMode::Suffix => state.is_satisfied(model),
+            AllGroupOpenContentMode::None => false,
+        };
+        if allow
+            && open_content_allows(
+                &oc.namespace_constraint,
+                &oc.not_qnames,
+                name,
+                namespace,
+                target_ns,
+            )
+        {
+            if matches!(oc.mode, AllGroupOpenContentMode::Suffix) {
+                *suffix_locked = true;
+            }
+            *open_out = true;
+            return Some(ElementMatchInfo {
+                element_key: None,
+                resolved_type: None,
+                process_contents: Some(oc.process_contents),
+            });
+        }
+    }
+    None
+}
+
+/// Whether an `xs:all` state is complete (including optional outer particle).
+/// Shared by [`ContentValidatorState`] and `content_fast`.
+#[inline]
+pub(crate) fn all_group_is_complete(model: &AllGroupModel, state: &AllGroupState) -> bool {
+    if model.outer_optional && !state.has_any_consumed() {
+        return true;
+    }
+    state.is_satisfied(model)
+}
+
+/// Expected element terms for an `xs:all` state.
+/// Shared by [`ContentValidatorState`] and `content_fast`.
+pub(crate) fn all_group_expected_elements(
+    model: &AllGroupModel,
+    state: &AllGroupState,
+) -> Vec<(NameId, Option<NameId>, Option<ElementKey>)> {
+    let mut result = Vec::new();
+    for (i, particle) in model.particles.iter().enumerate() {
+        if state.can_accept(model, i) {
+            if let NfaTerm::Element {
+                name,
+                namespace,
+                element_key,
+                ..
+            } = particle.term
+            {
+                result.push((name, namespace, element_key));
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]

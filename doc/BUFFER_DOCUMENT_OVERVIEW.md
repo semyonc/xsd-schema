@@ -538,7 +538,8 @@ assertions and `AssertionSource::FragmentBuffer` is active:
    produces a `BufferDocument` whose synthetic Root wraps the asserted
    element; navigation stops at the fragment boundary.
 4. XPath assertions evaluate with the asserted element (not the synthetic
-   Root) as context item. The arena is then dropped.
+   Root) as context item. The arena is then reset for the next asserted
+   element.
 
 This is the streaming counterpart to the `Full` mode and is the assertion
 path described in [`OVERVIEW.md`](OVERVIEW.md) under *XSD 1.1 Assertion Buffering*.

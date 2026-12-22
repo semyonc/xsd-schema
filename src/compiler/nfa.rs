@@ -178,7 +178,7 @@ impl std::fmt::Display for ContentModelLimitExceeded {
 impl std::error::Error for ContentModelLimitExceeded {}
 
 #[inline]
-fn check_config_limit(observed: usize) -> Result<(), ContentModelLimitExceeded> {
+pub(crate) fn check_config_limit(observed: usize) -> Result<(), ContentModelLimitExceeded> {
     if observed > MAX_ACTIVE_CONFIGS {
         Err(ContentModelLimitExceeded {
             limit: ContentModelLimit::ActiveConfigurations,
@@ -249,7 +249,7 @@ fn prune_dominated(
 }
 
 /// `x` dominates `y` — see [`prune_dominated`]. Equal vectors do not.
-fn dominates(x: &[u32], y: &[u32], defs: &[CounterDef]) -> bool {
+pub(crate) fn dominates(x: &[u32], y: &[u32], defs: &[CounterDef]) -> bool {
     let mut strictly = false;
     for (c, (&xv, &yv)) in x.iter().zip(y).enumerate() {
         if xv == yv {
@@ -265,7 +265,7 @@ fn dominates(x: &[u32], y: &[u32], defs: &[CounterDef]) -> bool {
 }
 
 #[inline]
-fn check_work_limit(observed: usize) -> Result<(), ContentModelLimitExceeded> {
+pub(crate) fn check_work_limit(observed: usize) -> Result<(), ContentModelLimitExceeded> {
     if observed > MAX_CLOSURE_WORK {
         Err(ContentModelLimitExceeded {
             limit: ContentModelLimit::ClosureWork,
@@ -274,6 +274,42 @@ fn check_work_limit(observed: usize) -> Result<(), ContentModelLimitExceeded> {
         })
     } else {
         Ok(())
+    }
+}
+
+/// Evaluate one non-consuming NFA transition against scalar counter values.
+///
+/// Returns:
+/// - `None` if the transition is consuming or blocked by a guard / overflow,
+/// - `Some(None)` if allowed without modifying any counter (`Epsilon`,
+///   `CounterMaxGuard`),
+/// - `Some(Some((counter, new_value)))` if allowed with one counter updated
+///   (`CounterReset`, `CounterIncrement`, or `CounterMinGuard` canonicalizing
+///   the exited loop counter to `0`).
+///
+/// Shared between [`ActiveStates::try_epsilon_closure`] and the runtime's
+/// inline-counter engine (`validation::content_fast`).
+#[inline]
+pub(crate) fn step_counter_transition(
+    kind: TransitionKind,
+    counters: &[u32],
+    defs: &[CounterDef],
+) -> Option<Option<(CounterId, u32)>> {
+    match kind {
+        TransitionKind::Epsilon => Some(None),
+        TransitionKind::CounterReset(c) => Some(Some((c, 0))),
+        TransitionKind::CounterIncrement(c) => counters[c as usize]
+            .checked_add(1)
+            .map(|val| Some((c, val))),
+        TransitionKind::CounterMaxGuard(c) => {
+            (counters[c as usize] < defs[c as usize].max).then_some(None)
+        }
+        TransitionKind::CounterMinGuard(c) => {
+            // Canonicalize: zero out counter on exit to collapse
+            // configs that left the loop at different counter values.
+            (counters[c as usize] >= defs[c as usize].min).then_some(Some((c, 0)))
+        }
+        TransitionKind::Consume => None,
     }
 }
 
@@ -1948,36 +1984,15 @@ impl ActiveStates {
                     succ.clear();
                     if let Some(state) = nfa.get_state(config.state_id) {
                         for trans in &state.transitions {
-                            let next = match trans.kind {
-                                TransitionKind::Epsilon => Some(config.with_state(trans.target)),
-                                TransitionKind::CounterReset(c) => {
-                                    Some(config.with_counter_set(trans.target, c, 0))
-                                }
-                                TransitionKind::CounterIncrement(c) => config.counters[c as usize]
-                                    .checked_add(1)
-                                    .map(|val| config.with_counter_set(trans.target, c, val)),
-                                TransitionKind::CounterMaxGuard(c) => {
-                                    if config.counters[c as usize]
-                                        < nfa.counter_defs[c as usize].max
-                                    {
-                                        Some(config.with_state(trans.target))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                TransitionKind::CounterMinGuard(c) => {
-                                    if config.counters[c as usize]
-                                        >= nfa.counter_defs[c as usize].min
-                                    {
-                                        // Canonicalize: zero out counter on exit to collapse
-                                        // configs that left the loop at different counter values.
-                                        Some(config.with_counter_set(trans.target, c, 0))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                TransitionKind::Consume => None,
-                            };
+                            let next = step_counter_transition(
+                                trans.kind,
+                                &config.counters,
+                                &nfa.counter_defs,
+                            )
+                            .map(|update| match update {
+                                None => config.with_state(trans.target),
+                                Some((c, val)) => config.with_counter_set(trans.target, c, val),
+                            });
                             succ.extend(next);
                         }
                     }

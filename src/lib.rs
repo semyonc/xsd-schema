@@ -379,6 +379,8 @@ mod doc_guides {
     struct Overview;
     #[cfg_attr(feature = "xsd11", doc = include_str!("../doc/BUFFER_DOCUMENT_OVERVIEW.md"))]
     struct BufferDocumentOverview;
+    #[doc = include_str!("../doc/VALIDATOR_OVERVIEW.md")]
+    struct ValidatorOverview;
     #[doc = include_str!("../doc/EXTENSIBILITY.md")]
     struct Extensibility;
     #[doc = include_str!("../doc/GENERATED_VALIDATION.md")]

@@ -10,6 +10,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use ahash::AHasher;
+use slotmap::SecondaryMap;
 
 use crate::arenas::ComplexTypeDefData;
 use crate::compiler::{compile_content_model_matcher, SubstitutionGroupMap};
@@ -31,7 +32,10 @@ use crate::types::XmlTypeCode;
 #[cfg(feature = "xsd11")]
 use bumpalo::Bump;
 
-use super::content::{CompiledContentModel, ContentValidatorState};
+use super::content::CompiledContentModel;
+use super::content_fast::{
+    CountedScratch, FastContentModel, FastContentState, LazyDfaPool, RunLazyDfas,
+};
 use super::context::{AttrNameSet, ElementValidationState, ValidatorState};
 use super::errors::{
     self, ExpandedName, InstancePath, PathStep, ValidationError, ValidationSubject,
@@ -403,6 +407,17 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     /// element, so each hop moves a pointer instead of copying the struct.
     #[allow(clippy::vec_box)] // the boxes are moved between vectors, not the vectors
     validation_stack: Vec<Box<ElementValidationState>>,
+    /// Parallel stack of per-element content-model execution states, kept in
+    /// strict lockstep with `validation_stack`. Holds lightweight indices into
+    /// `content_models.fast_models` (DFAs, inline counted NFAs, borrowed NFAs)
+    /// without cloning `Arc`s or modifying the public `ElementValidationState`.
+    content_stack: Vec<FastContentState>,
+    /// Lazy DFA cache for `InlineCounted` models, on loan from
+    /// `content_models.lazy_dfas` for this run: what earlier runs of the
+    /// validator learned, or empty until a counted complex type is opened.
+    lazy_dfas: RunLazyDfas<'a>,
+    /// Reusable scratch buffers for `InlineCounted` advance/closure/pruning.
+    counted_scratch: CountedScratch,
     /// Free-list of `ElementValidationState` shells recycled on element close,
     /// so a child element reuses the retained collection capacity
     /// (`text_content`, `seen_attributes`, …) of a closed sibling/ancestor
@@ -440,9 +455,9 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     /// Per-complex-type compiled content models, built once by
     /// `SchemaValidator` (see `build_content_models`) and borrowed — shared
     /// across every run. The NFA / all-group automaton is identical for every
-    /// instance of a type, so each element only clones cheap `Arc`s from here
-    /// and allocates fresh active states, instead of recompiling the model per
-    /// element. See `PERF_ANALYZE`.
+    /// instance of a type, so an open element refers to its model by index
+    /// (`content_stack`) instead of recompiling it or cloning its `Arc`s. See
+    /// `PERF_ANALYZE`.
     content_models: &'a PreparedContentModels,
     /// Active constraint state instances
     active_constraints: Vec<ConstraintStruct>,
@@ -946,7 +961,8 @@ enum EndOfAttributesOutcome {
 /// Only element-only / mixed types get a content model — exactly the set the
 /// per-element path consults — so no work is wasted on empty / simple-content
 /// types. The heavy automaton lives behind `Arc`s in [`CompiledContentModel`],
-/// so each element instance clones cheap handles instead of recompiling the NFA.
+/// which the fast models share, and an element instance refers to its model
+/// by index instead of recompiling the NFA.
 ///
 /// Compilation failures are simply omitted from the map; the runtime then falls
 /// back to empty content (matching the previous per-element error path) and
@@ -961,6 +977,16 @@ enum EndOfAttributesOutcome {
 /// `SchemaValidator::content_model_failures` exposes the list up front.
 pub(crate) struct PreparedContentModels {
     pub(crate) models: ContentModelMap,
+    /// Fast internal execution backends (steps by name and a DFA for a busy
+    /// model, inline counted NFA, borrowed NFA / AllGroup) indexed by
+    /// `fast_index`.
+    pub(crate) fast_models: Vec<FastContentModel>,
+    /// O(1) slotmap-keyed lookup of `(ContentType, Option<fast_model_idx>)`
+    /// for every complex type in the schema set.
+    pub(crate) fast_index: SecondaryMap<ComplexTypeKey, (ContentType, Option<u32>)>,
+    /// The lazy DFAs of the counted models, kept between the runs of the
+    /// validator.
+    pub(crate) lazy_dfas: LazyDfaPool,
     pub(crate) failures: HashMap<ComplexTypeKey, String, BuildHasherDefault<AHasher>>,
     /// XSD 1.1: the substitution groups with their abstract members, which
     /// the local bindings of a content model read
@@ -1005,8 +1031,15 @@ impl PreparedContentModels {
     }
 }
 
-pub(crate) fn build_content_models(schema_set: &SchemaSet) -> PreparedContentModels {
+pub(crate) fn build_content_models(
+    schema_set: &SchemaSet,
+    subst_groups: Option<&SubstitutionGroupMap>,
+) -> PreparedContentModels {
     let mut models = ContentModelMap::default();
+    let mut fast_models: Vec<FastContentModel> = Vec::new();
+    let mut fast_index: SecondaryMap<ComplexTypeKey, (ContentType, Option<u32>)> =
+        SecondaryMap::new();
+    let mut next_lazy_idx: u32 = 0;
     let mut failures: HashMap<ComplexTypeKey, String, BuildHasherDefault<AHasher>> =
         HashMap::default();
     if schema_set.processing_failed() {
@@ -1017,33 +1050,49 @@ pub(crate) fn build_content_models(schema_set: &SchemaSet) -> PreparedContentMod
         }
         return PreparedContentModels {
             models,
+            fast_models,
+            fast_index,
+            lazy_dfas: LazyDfaPool::new(next_lazy_idx),
             failures,
             #[cfg(feature = "xsd11")]
             binding_subst_groups: std::cell::OnceCell::new(),
         };
     }
     for (ct_key, ct_data) in schema_set.arenas.complex_types.iter() {
-        if matches!(
-            determine_content_type(schema_set, ct_data),
-            ContentType::ElementOnly | ContentType::Mixed
-        ) {
+        let ct = determine_content_type(schema_set, ct_data);
+        if matches!(ct, ContentType::ElementOnly | ContentType::Mixed) {
             match compile_content_model_matcher(schema_set, ct_data) {
                 Ok(matcher) => match CompiledContentModel::try_from_matcher(matcher) {
                     Ok(model) => {
+                        let fast = FastContentModel::from_compiled(
+                            &model,
+                            subst_groups,
+                            &mut next_lazy_idx,
+                        );
+                        let idx = fast_models.len() as u32;
+                        fast_models.push(fast);
+                        fast_index.insert(ct_key, (ct, Some(idx)));
                         models.insert(ct_key, model);
                     }
                     Err(limit) => {
+                        fast_index.insert(ct_key, (ct, None));
                         failures.insert(ct_key, limit.to_string());
                     }
                 },
                 Err(err) => {
+                    fast_index.insert(ct_key, (ct, None));
                     failures.insert(ct_key, format!("{err}"));
                 }
             }
+        } else {
+            fast_index.insert(ct_key, (ct, None));
         }
     }
     PreparedContentModels {
         models,
+        fast_models,
+        fast_index,
+        lazy_dfas: LazyDfaPool::new(next_lazy_idx),
         failures,
         #[cfg(feature = "xsd11")]
         binding_subst_groups: std::cell::OnceCell::new(),
@@ -1225,6 +1274,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             flags,
             sink,
             validation_stack: Vec::new(),
+            content_stack: Vec::new(),
+            lazy_dfas: RunLazyDfas::new(&content_models.lazy_dfas),
+            counted_scratch: CountedScratch::default(),
             state_pool: Vec::new(),
             current_state: ValidatorState::None,
             current_location: None,
@@ -1962,9 +2014,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let mut ev_state = self.acquire_state(local_name, namespace);
         ev_state.ns_context = Some(ns_context.clone());
         ev_state.process_contents = ContentProcessing::Skip;
-        ev_state.content_state = ContentValidatorState::Simple;
         ev_state.validity = SchemaValidity::NotKnown;
-        self.push_element(ev_state);
+        self.push_element(ev_state, FastContentState::Simple);
         self.advance_constraints_start_element_skipped(local_name, namespace);
         #[cfg(feature = "xsd11")]
         self.detect_assertions_on_element(None, local_name, namespace);
@@ -2240,7 +2291,6 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // 9. Push ElementValidationState
         let mut ev_state = self.acquire_state(local_name, namespace);
         ev_state.ns_context = Some(ns_context.clone());
-        ev_state.content_state = content_state;
         init_declared_element_state(
             &mut ev_state,
             elem_key,
@@ -2249,7 +2299,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             content_type,
             start_invalid,
         );
-        self.push_element(ev_state);
+        self.push_element(ev_state, content_state);
         if stipulated_name_mismatch {
             let elem_name = self.schema_set.name_table.resolve(local_name).to_string();
             self.report_error(
@@ -2401,7 +2451,14 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     }
                     _ => parent.namespace,
                 };
-                match parent.content_state.try_advance_element_attributed(
+                let parent_content = self
+                    .content_stack
+                    .last_mut()
+                    .expect("content_stack matches validation_stack");
+                match parent_content.try_advance_element_attributed(
+                    &self.content_models.fast_models,
+                    &mut self.lazy_dfas,
+                    &mut self.counted_scratch,
                     local_name,
                     namespace,
                     wildcard_target_ns,
@@ -2605,7 +2662,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         #[cfg(not(feature = "xsd11"))]
         let matched_type = governing.matched_type;
         let mut wildcard_xsi_type_errors = Vec::new();
-        self.apply_wildcard_child_type(
+        let content_state = self.apply_wildcard_child_type(
             &mut ev_state,
             matched_type,
             xsi_type,
@@ -2666,7 +2723,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let type_source = ev_state.type_source;
         let needs_undeclared_error =
             process_contents == ContentProcessing::Strict && schema_type.is_none();
-        self.push_element(ev_state);
+        self.push_element(ev_state, content_state);
         #[cfg(feature = "xsd11")]
         if let Some(reason) = edc_violation_b {
             let elem_name = self.schema_set.name_table.resolve(local_name).to_string();
@@ -2782,7 +2839,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         process_contents: ContentProcessing,
         ns_context: &NamespaceContextSnapshot,
         deferred_errors: &mut Vec<(&'static str, String)>,
-    ) {
+    ) -> FastContentState {
         if let Some(mut type_key) = matched_type {
             // PATH B1: xsi:type override for local elements with resolved type
             let mut b1_type_source = TypeSource::Declaration;
@@ -2808,13 +2865,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             let (content_state, content_type) = self.init_content_model(Some(type_key));
             ev_state.schema_type = Some(type_key);
             ev_state.type_source = Some(b1_type_source);
-            ev_state.content_state = content_state;
             ev_state.content_type = Some(content_type);
+            content_state
         } else {
             // PATH B2/B3: No declaration and no matched type.
             // Try xsi:type first — it can supply a governing type even
             // without a declaration.
-            if let Some(xsi_type_str) = xsi_type {
+            let content_state = if let Some(xsi_type_str) = xsi_type {
                 match self.resolve_xsi_type(
                     xsi_type_str,
                     None,
@@ -2827,25 +2884,25 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             self.init_content_model(Some(overridden));
                         ev_state.schema_type = Some(overridden);
                         ev_state.type_source = Some(TypeSource::XsiType);
-                        ev_state.content_state = content_state;
                         ev_state.content_type = Some(content_type);
+                        content_state
                     }
                     XsiTypeOutcome::Unresolved | XsiTypeOutcome::InvalidDerivation => {
                         // No governing type — lax assessment
                         ev_state.validity = SchemaValidity::Invalid;
                         let (content_state, content_type) = self.lax_assessment_content_model();
-                        ev_state.content_state = content_state;
                         ev_state.content_type = Some(content_type);
                         // schema_type stays None (no governing type)
+                        content_state
                     }
                 }
             } else {
                 // PATH B3: No governing declaration/type — lax assessment via xs:anyType
                 let (content_state, content_type) = self.lax_assessment_content_model();
-                ev_state.content_state = content_state;
                 ev_state.content_type = Some(content_type);
                 // schema_type stays None
-            }
+                content_state
+            };
             // Strict wildcard with no global declaration and no governing
             // type from xsi:type → cvc-elt.1.  Checked AFTER xsi:type so
             // that a valid xsi:type can still supply assessment.
@@ -2853,6 +2910,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             if process_contents == ContentProcessing::Strict && ev_state.schema_type.is_none() {
                 ev_state.validity = SchemaValidity::Invalid;
             }
+            content_state
         }
     }
 
@@ -2895,13 +2953,12 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 let (content_state, content_type) = self.init_content_model(Some(type_key));
                 ev_state.schema_type = Some(type_key);
                 ev_state.type_source = Some(TypeSource::XsiType);
-                ev_state.content_state = content_state;
                 ev_state.content_type = Some(content_type);
                 ev_state.is_nil = false;
                 ev_state.validity = SchemaValidity::Valid;
                 ev_state.process_contents = ContentProcessing::Strict;
                 ev_state.strictly_assessed = true;
-                self.push_element(ev_state);
+                self.push_element(ev_state, content_state);
                 self.advance_constraints_start_element(local_name, namespace, None);
                 #[cfg(feature = "xsd11")]
                 self.detect_assertions_on_element(Some(type_key), local_name, namespace);
@@ -2933,9 +2990,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     ev_state.process_contents = ContentProcessing::Lax;
                 }
                 let (content_state, content_type) = self.lax_assessment_content_model();
-                ev_state.content_state = content_state;
                 ev_state.content_type = Some(content_type);
-                self.push_element(ev_state);
+                self.push_element(ev_state, content_state);
                 if !lax {
                     let elem_name = self.schema_set.name_table.resolve(local_name).to_string();
                     self.report_error(
@@ -3058,12 +3114,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         ev_state.ns_context = Some(ns_context.clone());
         ev_state.schema_type = Some(type_key);
         ev_state.type_source = Some(type_source);
-        ev_state.content_state = content_state;
         ev_state.content_type = Some(content_type);
         ev_state.validity = validity;
         ev_state.process_contents = ContentProcessing::Strict;
         ev_state.strictly_assessed = true;
-        self.push_element(ev_state);
+        self.push_element(ev_state, content_state);
         // Diagnostics after the push, so they land on the root.
         self.emit_deferred_xsi_type_errors(deferred);
         if let Some((ct_name, ct_ns)) = abstract_ct_info {
@@ -3106,9 +3161,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 let mut ev_state = self.acquire_state(local_name, namespace);
                 ev_state.ns_context = Some(ns_context.clone());
                 ev_state.process_contents = ContentProcessing::Skip;
-                ev_state.content_state = ContentValidatorState::Simple; // accept anything
                 ev_state.validity = SchemaValidity::NotKnown;
-                self.push_element(ev_state);
+                self.push_element(ev_state, FastContentState::Simple);
                 self.advance_constraints_start_element(local_name, namespace, None);
                 #[cfg(feature = "xsd11")]
                 self.detect_assertions_on_element(None, local_name, namespace);
@@ -3120,11 +3174,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 ev_state.ns_context = Some(ns_context.clone());
                 ev_state.process_contents = ContentProcessing::Lax;
                 let (content_state, content_type) = self.lax_assessment_content_model();
-                ev_state.content_state = content_state;
                 ev_state.content_type = Some(content_type);
                 // schema_type stays None — no governing type
                 ev_state.validity = SchemaValidity::NotKnown;
-                self.push_element(ev_state);
+                self.push_element(ev_state, content_state);
                 self.advance_constraints_start_element(local_name, namespace, None);
                 #[cfg(feature = "xsd11")]
                 self.detect_assertions_on_element(None, local_name, namespace);
@@ -3136,10 +3189,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 ev_state.validity = SchemaValidity::Invalid;
                 // Lax assessment for content (same PSVI as lax when no declaration found)
                 let (content_state, content_type) = self.lax_assessment_content_model();
-                ev_state.content_state = content_state;
                 ev_state.content_type = Some(content_type);
                 // schema_type stays None
-                self.push_element(ev_state);
+                self.push_element(ev_state, content_state);
                 // Report error AFTER push so code lands on the child, not parent
                 let elem_name = self.schema_set.name_table.resolve(local_name);
                 self.report_error(
@@ -4385,8 +4437,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         switched = true;
                         if let Some(ev) = self.validation_stack.last_mut() {
                             ev.schema_type = Some(new_type_key);
-                            ev.content_state = content_state;
                             ev.content_type = Some(content_type);
+                        }
+                        if let Some(cs) = self.content_stack.last_mut() {
+                            *cs = content_state;
                         }
                     }
                 }
@@ -5035,9 +5089,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 return None;
             }
         };
+        let content_state = self
+            .content_stack
+            .pop()
+            .expect("content_stack matches validation_stack");
 
-        // 1. Content model completion (NFA accept-state check, expected-element errors)
-        self.finish_content_model(&mut ev_state);
+        // 1. Content model completion (DFA/NFA accept-state check, expected-element errors)
+        self.finish_content_model(&mut ev_state, &content_state);
 
         // 2. Simple-content / text validation (typed value, fixed/default)
         self.finish_simple_content(&mut ev_state, keep_normalized);
@@ -5170,7 +5228,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     ///
     /// For element-only or mixed content, verify the content model reached an
     /// accept state; if not, report the "incomplete content" error.
-    fn finish_content_model(&mut self, ev_state: &mut ElementValidationState) {
+    fn finish_content_model(
+        &mut self,
+        ev_state: &mut ElementValidationState,
+        content_state: &FastContentState,
+    ) {
         // 1. Check content model completion
         if !ev_state.is_nil {
             let element_content = matches!(
@@ -5178,25 +5240,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 Some(ContentType::ElementOnly) | Some(ContentType::Mixed)
             );
             let complete = if element_content {
-                match ev_state.content_state.try_is_complete() {
-                    Ok(complete) => complete,
-                    Err(limit) => {
-                        // Operational failure, not a verdict (§8.4).
-                        let elem_name = self
-                            .schema_set
-                            .name_table
-                            .resolve(ev_state.local_name)
-                            .to_string();
-                        self.fail_operational(
-                            "validation-resource-limit",
-                            format!(
-                                "Completion check of element '{elem_name}' exceeded an \
-                                 execution limit — {limit}; assessment aborted"
-                            ),
-                        );
-                        return;
-                    }
-                }
+                content_state.is_complete(&self.content_models.fast_models, &self.lazy_dfas)
             } else {
                 true
             };
@@ -6238,46 +6282,18 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
     /// Get elements expected at the current position in the content model
     pub fn get_expected_elements(&self) -> Vec<ExpectedElement> {
-        let ev_state = match self.validation_stack.last() {
-            Some(s) => s,
-            None => return Vec::new(),
+        let Some(content_state) = self.content_stack.last() else {
+            return Vec::new();
         };
-
-        match &ev_state.content_state {
-            ContentValidatorState::Nfa {
-                nfa, active_states, ..
-            } => active_states
-                .expected_element_terms(nfa)
-                .into_iter()
-                .map(|(name, namespace, element_key)| ExpectedElement {
-                    local_name: name,
-                    namespace,
-                    element_key,
-                })
-                .collect(),
-            ContentValidatorState::AllGroup { model, state, .. } => {
-                let mut result = Vec::new();
-                for (i, particle) in model.particles.iter().enumerate() {
-                    if state.can_accept(model, i) {
-                        if let crate::compiler::NfaTerm::Element {
-                            ref name,
-                            ref namespace,
-                            ref element_key,
-                            ..
-                        } = particle.term
-                        {
-                            result.push(ExpectedElement {
-                                local_name: *name,
-                                namespace: *namespace,
-                                element_key: *element_key,
-                            });
-                        }
-                    }
-                }
-                result
-            }
-            _ => Vec::new(),
-        }
+        content_state
+            .expected_element_terms(&self.content_models.fast_models, &self.lazy_dfas)
+            .into_iter()
+            .map(|(name, namespace, element_key)| ExpectedElement {
+                local_name: name,
+                namespace,
+                element_key,
+            })
+            .collect()
     }
 
     /// The attributes expected or allowed on the current element: the
@@ -6429,7 +6445,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     }
 
     /// Push a new element onto the validation stack and update the element path
-    fn push_element(&mut self, mut ev_state: Box<ElementValidationState>) {
+    fn push_element(
+        &mut self,
+        mut ev_state: Box<ElementValidationState>,
+        content_state: FastContentState,
+    ) {
         // Assign a unique serial for ID/IDREF owner-element binding (§3.17.5.2)
         ev_state.element_serial = self.next_element_serial;
         self.next_element_serial += 1;
@@ -6467,6 +6487,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             self.no_namespace_schema_location_hints.len();
 
         self.validation_stack.push(ev_state);
+        self.content_stack.push(content_state);
+        debug_assert_eq!(self.validation_stack.len(), self.content_stack.len());
         self.ic_scope_tables.push(None);
 
         // Propagate inherited attributes from parent to child (XSD 1.1).
@@ -8538,41 +8560,39 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     }
 
     /// Initialize content model and ContentType from a TypeKey
-    fn init_content_model(
-        &mut self,
-        type_key: Option<TypeKey>,
-    ) -> (ContentValidatorState, ContentType) {
+    fn init_content_model(&mut self, type_key: Option<TypeKey>) -> (FastContentState, ContentType) {
         match type_key {
             Some(TypeKey::Complex(ct_key)) => {
-                let schema_set = self.schema_set;
-                let ct_data = &schema_set.arenas.complex_types[ct_key];
-                let content_type = determine_content_type(schema_set, ct_data);
-
-                let content_state = match content_type {
-                    ContentType::Empty => ContentValidatorState::Empty,
-                    ContentType::TextOnly => ContentValidatorState::Simple,
-                    ContentType::ElementOnly | ContentType::Mixed => {
-                        // The content model is identical for every instance of
-                        // this complex type and was compiled once, at
-                        // `SchemaValidator` construction (`build_content_models`).
-                        // Per element we only clone the shared `Arc`s and build
-                        // fresh active states. A missing entry means preparation
-                        // failed at load time: that is an operational failure
-                        // (assessment aborted), never silently empty content.
-                        match self.content_models.models.get(&ct_key) {
-                            Some(cm) => ContentValidatorState::from_compiled(cm),
+                if let Some(&(content_type, model_idx)) = self.content_models.fast_index.get(ct_key)
+                {
+                    let content_state = match content_type {
+                        ContentType::Empty => FastContentState::Empty,
+                        ContentType::TextOnly => FastContentState::Simple,
+                        ContentType::ElementOnly | ContentType::Mixed => match model_idx {
+                            Some(idx) => self.content_models.fast_models[idx as usize]
+                                .initial_state(idx, self.subst_groups.as_ref()),
                             None => {
                                 self.fail_content_model_unavailable(ct_key);
-                                ContentValidatorState::Empty
+                                FastContentState::Empty
                             }
-                        }
+                        },
+                    };
+                    (content_state, content_type)
+                } else {
+                    let ct_data = &self.schema_set.arenas.complex_types[ct_key];
+                    let content_type = determine_content_type(self.schema_set, ct_data);
+                    if matches!(content_type, ContentType::ElementOnly | ContentType::Mixed) {
+                        self.fail_content_model_unavailable(ct_key);
                     }
-                };
-
-                (content_state, content_type)
+                    let state = match content_type {
+                        ContentType::TextOnly => FastContentState::Simple,
+                        _ => FastContentState::Empty,
+                    };
+                    (state, content_type)
+                }
             }
-            Some(TypeKey::Simple(_)) => (ContentValidatorState::Simple, ContentType::TextOnly),
-            None => (ContentValidatorState::Simple, ContentType::TextOnly),
+            Some(TypeKey::Simple(_)) => (FastContentState::Simple, ContentType::TextOnly),
+            None => (FastContentState::Simple, ContentType::TextOnly),
         }
     }
 
@@ -8736,7 +8756,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     ///
     /// The caller keeps `schema_type = None` (no governing type) — only the
     /// content model (Mixed + `(xs:any processContents=lax)*`) is used.
-    fn lax_assessment_content_model(&mut self) -> (ContentValidatorState, ContentType) {
+    fn lax_assessment_content_model(&mut self) -> (FastContentState, ContentType) {
         let any_type_key = TypeKey::Complex(self.schema_set.any_type_key());
         self.init_content_model(Some(any_type_key))
     }

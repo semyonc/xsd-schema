@@ -221,19 +221,28 @@ impl<'a> SchemaValidator<'a> {
         // A set whose processing failed is not walked: its types may be
         // derived from themselves.
         let subst_groups = if schema_set.processing_failed() {
-            SubstitutionGroupMap::default()
+            None
         } else {
-            build_substitution_group_map(schema_set)
-        };
-        let content_models = build_content_models(schema_set);
-        SchemaValidator {
-            schema_set,
             // The builder prunes trivial self-match entries, so the map is empty —
             // and dropped to `None` here — whenever the schema has no substitutable
             // members and no abstract elements (the common case). `term_matches`
             // short-circuits on `None` and falls through to the identical direct
             // self-match, eliminating the per-term hash probes on every child.
-            subst_groups: (!subst_groups.is_empty()).then_some(subst_groups),
+            let map = build_substitution_group_map(schema_set);
+            (!map.is_empty()).then_some(map)
+        };
+        Self::from_parts(schema_set, flags, subst_groups)
+    }
+
+    fn from_parts(
+        schema_set: &'a SchemaSet,
+        flags: ValidationFlags,
+        subst_groups: Option<SubstitutionGroupMap>,
+    ) -> Self {
+        let content_models = build_content_models(schema_set, subst_groups.as_ref());
+        SchemaValidator {
+            schema_set,
+            subst_groups,
             content_models,
             flags,
             // The flag and the mode always agree (the runtime asserts it at
@@ -274,8 +283,9 @@ impl<'a> SchemaValidator<'a> {
     /// Unlike
     /// [`inspect_content_model`](crate::compiler::inspect::inspect_content_model),
     /// which recompiles, this reads the model **already prepared** at
-    /// construction, so the compiled view is the exact object validation
-    /// executes. For a type listed in
+    /// construction, so the compiled view is the exact object the validator
+    /// holds: a run executes it, or tables derived from it that give the same
+    /// answers. For a type listed in
     /// [`content_model_failures`](Self::content_model_failures) the compiled
     /// view states the preparation failure and its reason instead. For a type
     /// whose content type is neither element-only nor mixed — no model is
@@ -310,10 +320,7 @@ impl<'a> SchemaValidator<'a> {
         flags: ValidationFlags,
         subst_groups: SubstitutionGroupMap,
     ) -> Self {
-        SchemaValidator {
-            subst_groups: Some(subst_groups),
-            ..Self::new(schema_set, flags)
-        }
+        Self::from_parts(schema_set, flags, Some(subst_groups))
     }
 
     /// XSD 1.1: a validator that evaluates assertions inline while streaming

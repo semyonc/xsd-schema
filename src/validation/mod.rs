@@ -31,6 +31,7 @@ pub mod asttree;
 #[cfg(feature = "xsd11")]
 pub(crate) mod compiled_xpath;
 pub mod content;
+pub(crate) mod content_fast;
 pub mod context;
 pub mod errors;
 pub(crate) mod expression_warnings;

@@ -71,7 +71,12 @@ pub struct ElementValidationState {
     pub element_decl: Option<ElementKey>,
     /// Resolved schema type (simple or complex)
     pub schema_type: Option<TypeKey>,
-    /// Content model state for this element's type
+    /// Content model state placeholder kept for public-struct compatibility.
+    ///
+    /// [`ValidationRuntime`](super::ValidationRuntime) tracks active
+    /// content-model execution state on its own internal stack (avoiding
+    /// per-element `Arc` cloning), so this field stays
+    /// [`ContentValidatorState::Empty`] during runtime validation.
     pub content_state: ContentValidatorState,
     /// Content type classification (Empty, TextOnly, ElementOnly, Mixed)
     pub content_type: Option<ContentType>,

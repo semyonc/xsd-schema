@@ -1240,13 +1240,15 @@ validation hot path.
   compiled to a *counter*, plus its source location.
 - **Compiled** — the matcher kind (NFA, all-group, or NFA with open content),
   state and transition counts, counters
-  (`c0: min..max`, nullable body or not), the initial frontier variant the
-  runtime will use, an *exposure* line for models that can reach the execution
+  (`c0: min..max`, nullable body or not), the initial frontier variant of the
+  reference state, an *exposure* line for models that can reach the execution
   limits, a per-state table (term, transitions including counter operations,
   accept flag, origin) and the substitution-group expansions in play.
 
 The report compiles through the same entry point the validator uses, so the
-compiled view **is** the automaton validation executes. Two companions:
+compiled view **is** the automaton the validator prepares; a run executes it,
+or tables derived from it that give the same answers
+([Validator Overview](VALIDATOR_OVERVIEW.md#content-models)). Two companions:
 
 - `SchemaValidator::describe_content_model(ct_key)` reads the model the
   validator already prepared instead of recompiling, and — for a type listed by

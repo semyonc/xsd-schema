@@ -10,6 +10,8 @@ Use
 * [`INTRODUCTION.md`](INTRODUCTION.md) for public API examples, 
 * [`EXTENSIBILITY.md`](EXTENSIBILITY.md) for
 extension points, 
+* [`VALIDATOR_OVERVIEW.md`](VALIDATOR_OVERVIEW.md) for the structure of the
+  dynamic validator,
 * [`BUFFER_DOCUMENT_OVERVIEW.md`](BUFFER_DOCUMENT_OVERVIEW.md) for the schema-aware
   XPath/assertion document store, 
 * [`IMPLEMENTATION_LIMITS.md`](IMPLEMENTATION_LIMITS.md) for the bounds of the value
@@ -184,7 +186,7 @@ the documents' bytes:
 compiled SchemaSet (the pipeline above, in a build script)
         |
         v
-plan builder: content models determinized with the runtime's own
+plan builder: content models determinized with the crate's reference
 content-model state as the oracle; attribute uses, governing declarations,
 value checks and pattern DFAs taken from the same functions the runtime uses
 src/plan/builder.rs, src/plan/values.rs, src/plan/pattern.rs
@@ -270,17 +272,20 @@ Every site and its contract is listed in `doc/UNSAFE.md`.
 
 ## Validation Architecture
 
-Validation is event-driven. `SchemaValidator` owns immutable configuration and
-starts a `ValidationRuntime` for each instance validation run.
+Validation is event-driven. `SchemaValidator` prepares what follows from the
+schema alone, once, and starts a `ValidationRuntime` for each instance validation
+run. This section names the parts;
+[`VALIDATOR_OVERVIEW.md`](VALIDATOR_OVERVIEW.md) describes how they work.
 
 ```text
 SchemaValidator
-    |
+    |   prepared: substitution groups, content models
+    |   learned from runs: DFAs of busy models, step tables of counted ones
     v
 ValidationRuntime
     |
     +-- element stack and SchemaInfo
-    +-- content-model state (NFA, all-group, open content)
+    +-- content-model state (by name, DFA, counters, all-group, reference NFA)
     +-- attribute and wildcard validation
     +-- simple type and facet validation
     +-- identity constraint tables
@@ -311,7 +316,8 @@ Important runtime modules:
 | `src/validation/runtime.rs` | Main per-run validation engine. |
 | `src/xml/` | The well-formedness layer over `quick-xml` that every text reader sits on: XML 1.0 / 1.1 and Namespaces rules, the XML and document type declarations, `ParseLimits`, the `NotWellFormed` / `LimitExceeded` errors. |
 | `src/validation/quick_xml_driver.rs` | The streaming driver on that layer: turns its checked events into the runtime push API (namespace scope, `xsi:` attributes, namespace snapshots, text runs) and calls the `ValidationEventHandler` hooks. |
-| `src/validation/content.rs` | Content-model state transitions. |
+| `src/validation/content.rs` | `ContentValidatorState`, the reference content-model state: the definition of a step, used by the plan builder and by the tests. |
+| `src/validation/content_fast.rs` | The private content-model states a run executes, with their bounds and the tests that step them beside the reference. |
 | `src/validation/simple.rs` | Simple type, list/union, atomic value, and facet validation. |
 | `src/validation/identity.rs` | Streaming `key`, `unique`, and `keyref` evaluation; each keyref is checked against the identity-constraint table of the element that declares it (its own and its descendants' keys, Structures §3.11.4 clause 4.3), through hashed tables. |
 | `src/validation/active_axis.rs` | Efficient selector/field axis matching for identity constraints. |
@@ -350,12 +356,12 @@ the streaming driver (the slice reader of `src/xml/reader.rs`, with the
 default `ParseLimits`), runs the tables, and answers `Valid` or `Unknown`: it
 never reports an error and never touches a `SchemaSet`. Every semantic
 decision behind the tables is made by the code the dynamic validator uses: the
-builder takes content models from the runtime's own content-model state, the
-attribute uses from `SchemaSet::for_each_attribute_use`, a child's declaration
-and type from `SchemaSet::governing_element_declaration` and
-`declared_element_type`, and lexical value checks from the functions
-`validation/simple.rs` uses. What the builder cannot decide that way is marked
-uncovered and answers `Unknown`.
+builder takes content models from the reference content-model state, which the
+runtime's faster forms are tested against, the attribute uses from
+`SchemaSet::for_each_attribute_use`, a child's declaration and type from
+`SchemaSet::governing_element_declaration` and `declared_element_type`, and
+lexical value checks from the functions `validation/simple.rs` uses. What the
+builder cannot decide that way is marked uncovered and answers `Unknown`.
 
 A module's `validate` runs the interpreter, and for a document it does not
 answer `Valid`, the dynamic validator over the module's fallback set: compiled
@@ -559,7 +565,7 @@ element whose governing complex type has assertions is opened,
 `DocumentKind::Fragment` mode and feeds subsequent events for that subtree
 into it. When the element closes, the fragment is finalized, XPath
 assertions are evaluated with the asserted element as context item, and the
-temporary arena is released.
+temporary arena is reset for the next asserted element.
 
 The test of each assertion and type alternative is checked when the schema
 is built, in the static context Structures 1.1 §3.13.6.2 (XPath Valid) gives
@@ -586,6 +592,16 @@ Complex-type content models are compiled in `src/compiler/`.
 | UPA / `cos-nonambig` | `upa.rs`, with conformance-specific handling for counters and substitution groups. |
 | substitution groups | `substitution.rs`; runtime and UPA maps are built from resolved head/member links. |
 | XSD 1.1 open content | `open_content.rs`; supports interleave and suffix modes. |
+
+A compiled model is executed in one of two ways. `ContentValidatorState`
+(`src/validation/content.rs`, public) steps the automaton directly and is the
+reference. A validation run uses the private forms of
+`src/validation/content_fast.rs`, chosen per model when a `SchemaValidator` is
+made: by name and then a DFA for a model without counters, inline counters with a
+table of the steps already taken for one with up to four, the all-group matcher,
+and the reference step for the rest. They give the same answers, and their tables
+are bounded
+([`VALIDATOR_OVERVIEW.md`](VALIDATOR_OVERVIEW.md#content-models)).
 
 Content-model changes often require checking both schema-time compilation and
 runtime matching. In particular, local element declarations and model-group
@@ -762,7 +778,12 @@ so assertions and type alternatives keep their outcome.
   `lookup_type`, `lookup_element`, or namespace tables directly must still
   enforce namespace visibility and version semantics.
 - **Validation state is per run**: never store instance-validation state in
-  `SchemaSet`.
+  `SchemaSet`. What a `SchemaValidator` keeps from one run to the next (DFAs,
+  step tables) must follow from the schema alone.
+- **The reference content-model state is the definition**: a faster form in
+  `content_fast.rs` gives the same match, completeness, expected elements and
+  limits as `ContentValidatorState`, and is tested by stepping the two side by
+  side.
 - **Leniency must be explicit**: compatibility behavior belongs behind a named
   flag or narrow internal rule with tests; strict conformance is the default.
 - **XSD 1.1 code must be feature-gated**: public and internal dependencies on
@@ -808,8 +829,8 @@ so assertions and type alternatives keep their outcome.
 | QName resolution / `src-resolve` | `src/schema/resolver.rs` | `src/parser/location.rs`, `src/schema/model.rs` |
 | Inline type or local particle issues | `src/schema/inline.rs` | `src/schema/resolver.rs`, `src/compiler/compile.rs` |
 | Type derivation or value constraints | `src/schema/derivation/` | `src/types/`, `src/validation/simple.rs` |
-| Content model or UPA failures | `src/compiler/` | `src/validation/content.rs`, `src/pipeline.rs` |
-| Instance validation behavior | `src/validation/runtime.rs` | `src/validation/simple.rs`, `src/validation/info.rs` |
+| Content model or UPA failures | `src/compiler/` | `src/validation/content.rs`, `src/validation/content_fast.rs`, `src/pipeline.rs` |
+| Instance validation behavior | `src/validation/runtime.rs` | `doc/VALIDATOR_OVERVIEW.md`, `src/validation/simple.rs`, `src/validation/info.rs` |
 | Well-formedness or parse limits | `src/xml/reader.rs` | `src/xml/chars.rs`, `src/validation/quick_xml_driver.rs`, `tests/well_formedness.rs` |
 | Identity constraints | `src/validation/identity.rs` | `src/validation/active_axis.rs`, `src/validation/identity_parser.rs` |
 | XSD 1.1 assertions | `src/validation/assertions.rs` | `src/document/`, `src/xpath/` |

@@ -8,15 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 This release fixes the validator where 0.4.0 refused what the specifications
-allow or accepted what they refuse (*Fixed*), makes XPath operations faster
-without changing any result (*Performance*; the one exception, for a host's
-function evaluator, is under *Changed*), makes the validation tables of a
-generated module available to a program that reads its schema when it starts,
-and adds a session that keeps the storage of an XPath dynamic context from one
-evaluation to the next (*Added*). It removes no public item and changes no
-signature. Code needs no change unless it adds an attribute through
-`BufferDocumentBuilder::attribute` after the element's content, which is now
-refused (*Fixed*). A schema needs one if it puts an
+allow or accepted what they refuse (*Fixed*), makes validation and XPath
+operations faster without changing any result (*Performance*; the one
+exception, for a host's function evaluator, is under *Changed*), makes the
+validation tables of a generated module available to a program that reads its
+schema when it starts, and adds a session that keeps the storage of an XPath
+dynamic context from one evaluation to the next (*Added*). It removes no public
+item and changes no signature. Code needs no change unless it adds an attribute
+through `BufferDocumentBuilder::attribute` after the element's content, which is
+now refused (*Fixed*). A schema needs one if it puts an
 `xs:enumeration` on a boolean type, uses one global attribute declaration
 twice in one complex type or attribute group, or declares in an extension an
 attribute that its base inherited through a restriction: such a schema no
@@ -465,11 +465,50 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
 ### Performance
 
 Figures compare 0.4.0 with this release in a release build with `xsd11`, on
-one machine. Instructions are those of the whole process that runs the
+one machine. The first entry, on validation, says how its figures were taken.
+In the others, instructions are those of the whole process that runs the
 expression, building its document included (median of two runs); times are of
 the evaluation alone (the lower of two runs). Every result is the same in
 both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
 
+- Validation: matching a child element against its parent's content model costs
+  less. 0.4.0 stepped the general state of the model's automaton for every
+  child, which asks each particle that could come next. Now a model without
+  counters (every finite occurrence bound at most 16) looks the child's name up
+  in a sorted list of the names its particles accept, and gets a DFA once it
+  has taken 128 steps. A model with one to four counters steps them without
+  allocating and, unless it has wildcards or open content, keeps each step it
+  has worked out in a table that later elements read. A `SchemaValidator` keeps
+  the DFAs and these tables for the documents it validates next, so a program
+  that validates many should keep one validator. Every table has a bound, and a
+  model that reaches it goes on without the table. An `xs:all` group, and the
+  models left over (wildcards or open content without counters, more than 64
+  names from substitution groups, more than four counters, a counted loop whose
+  body may be empty), are stepped as before. Every verdict and every diagnostic
+  is the same; the tests step each form beside the general state, over
+  hand-written and random models
+  ([Validator Overview](doc/VALIDATOR_OVERVIEW.md#content-models)).
+
+  Times are medians of eight runs of each release, alternating, over a valid
+  document in memory (`drive_quick_xml_bytes`), with one validator for all
+  documents of a run; instructions are per document. An NF-e 4.00 document of
+  990 items (762 KB) takes 16.5 ms instead of 30.9 ms (299 million instructions
+  instead of 534 million), and one of 10 items 224 µs instead of 401 µs. A UBL
+  2.1 invoice of 1,000 lines (1.88 MB) takes 20.7 ms instead of 22.7 ms (351
+  million instructions instead of 383 million), and a FatturaPA 1.2 invoice of
+  1,000 lines 3.36 ms instead of 3.56 ms (64.0 million instead of 67.7 million).
+  The gain grows with the number of names a model offers at once: 65,536
+  children of a repeated choice take 13.9 ms instead of 30.5 ms for 64 names and
+  14.8 ms instead of 100 ms for 300, and as many children in records of 300
+  optional elements 18.1 ms instead of 55.5 ms.
+
+  Two things cost more. `SchemaValidator::new` executes 3 to 5 % more
+  instructions, so a document that gets a validator of its own gains less, or
+  nothing: with the validator made for each document, the NF-e document of 10
+  items takes 580 µs instead of 713 µs, and the UBL 2.1 example invoice (19.6
+  KB) 912 µs instead of 909 µs. And an open element takes 80 bytes more: a
+  document of 100,000 nested elements takes 31.8 ms instead of 27.3 ms, and the
+  process 117 MB at its highest instead of 97 MB.
 - XPath: `|`, `intersect` and `except` sort their operands once and decide
   membership in one merge pass, instead of testing every node against every
   node already taken. `count(//row | //cell)` over a document of 600,000 nodes

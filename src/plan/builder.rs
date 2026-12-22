@@ -2,7 +2,7 @@
 //! [`SchemaSet`].
 //!
 //! It decides nothing the runtime decides elsewhere: content models are
-//! determinized with the runtime's own content-model state as the oracle
+//! determinized with the crate's reference content-model state as the oracle
 //! (`ContentValidatorState::try_advance_element` per symbol, `is_complete`
 //! for acceptance), children get their declaration and type through the same
 //! two steps the runtime uses (`SchemaSet::governing_element_declaration`,
@@ -1349,7 +1349,7 @@ impl<'a> Builder<'a> {
         Ok((start, self.plan.attrs.len() as u32, required))
     }
 
-    /// Determinize the type's content model with the runtime's own
+    /// Determinize the type's content model with the crate's reference
     /// content-model state as the oracle. Returns the start state.
     fn content_model(&mut self, ck: ComplexTypeKey) -> Result<u32, String> {
         let set = self.set;
