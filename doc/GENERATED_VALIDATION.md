@@ -87,18 +87,18 @@ invoice):
 | | NF-e 4.00 | FatturaPA 1.2 | UBL 2.1 Invoice |
 | --- | ---: | ---: | ---: |
 | Schema documents (embedded) | 5, 0.61 MB | 2, 0.08 MB | 14, 2.92 MB |
-| Generated module (Rust source) | 3.95 MB | 0.32 MB | 5.25 MB |
-| Build-script time, Cargo's default (`opt-level = 0`) | 1.14–1.22 s | 74–85 ms | 0.70–0.71 s |
-| Build-script time, `build-override` at `opt-level = 3` | 0.22–0.24 s | 13–16 ms | 98–100 ms |
-| Release binary calling `check` alone | 1.67 MB | 0.80 MB | 1.29 MB |
-| Release binary calling `validate` | 6.66 MB | 5.41 MB | 8.68 MB |
+| Generated module (Rust source) | 4.03 MB | 0.39 MB | 5.69 MB |
+| Build-script time, Cargo's default (`opt-level = 0`) | 1.08–1.11 s | 97–101 ms | 0.74–0.76 s |
+| Build-script time, `build-override` at `opt-level = 3` | 0.23–0.24 s | 18–19 ms | 108–118 ms |
+| Release binary calling `check` alone | 1.73 MB | 0.85 MB | 1.46 MB |
+| Release binary calling `validate` | 6.86 MB | 5.61 MB | 8.99 MB |
 | Small document | 10 items, 12 KB | 10 lines, 5.8 KB | the example, 19.6 KB |
-| `check` of it | 0.055 ms | 0.026 ms | 0.065 ms |
+| `check` of it | 0.054 ms | 0.019 ms | 0.062 ms |
 | Large document | 990 items, 762 KB | 1,000 lines, 324 KB | 1,000 lines, 1.88 MB |
-| `check` of it | 4.3–4.4 ms | 1.1 ms | 6.0–6.8 ms |
-| `validate` of the small document when `check` does not answer it | 0.42 ms | 0.079 ms | 0.33 ms |
-| `validate` of the large document when `check` does not answer it | 32.6 ms | 3.8 ms | 26.2 ms |
-| Compiling the fallback `SchemaSet`, once per thread that needs it | 14–17 ms | 2.9–4.2 ms | 36–37 ms |
+| `check` of it | 4.2 ms | 1.1 ms | 6.0 ms |
+| `validate` of the small document when `check` does not answer it | 0.24 ms | 0.069 ms | 0.27 ms |
+| `validate` of the large document when `check` does not answer it | 17.2 ms | 3.7 ms | 24.7 ms |
+| Compiling the fallback `SchemaSet`, once per thread that needs it | 14–15 ms | 2.9–3.2 ms | 31–33 ms |
 
 The binary rows are the whole program: the second includes the dynamic
 validator and the embedded schema documents, which a program that calls only
@@ -469,7 +469,7 @@ pub fn strict_errors(document: &[u8]) -> Result<usize, String> {
 back to, for anything else: typed values and the PSVI, other flags, other
 parse limits (`ValidationRuntime::set_parse_limits`), another validation
 root. Preparing a `SchemaValidator` over it took 0.06 ms (FatturaPA),
-0.27 ms (NF-e) and 0.57–0.83 ms (UBL) on the machine of the table above.
+0.28 ms (NF-e) and 0.55–0.59 ms (UBL) on the machine of the table above.
 
 ## Two schemas, and chosen roots
 
@@ -579,7 +579,7 @@ For an event whose `low` is above its `high`, against
 Evaluating assertions buffers each asserted element while the dynamic
 validator streams. On a schema whose 1,000 elements of one document are all of
 an asserted type (`low le high`), it took the dynamic validation of that 43 KB
-document from 0.9 ms to 2.9 ms on the machine of the table above.
+document from 0.8 ms to 2.7 ms on the machine of the table above.
 
 ## What the tables cover: the generator's report
 
@@ -754,20 +754,20 @@ documents of that table, all of which the tables answer `Valid`:
 
 | | The example | NF-e 4.00 | FatturaPA 1.2 | UBL 2.1 Invoice |
 | --- | ---: | ---: | ---: | ---: |
-| Compiling the `SchemaSet` | 0.04–0.06 ms | 13.2–13.3 ms | 2.8–2.9 ms | 29.3–29.8 ms |
-| `Plan::build_for_roots`, one root | 0.03–0.05 ms | 152–153 ms | 2.5 ms | 15.1–15.3 ms |
+| Compiling the `SchemaSet` | 0.05 ms | 14.4–14.7 ms | 3.1–3.2 ms | 32.7–32.9 ms |
+| `Plan::build_for_roots`, one root | 0.04 ms | 165–167 ms | 2.7 ms | 16.8 ms |
 | Pattern steps with a table | 0 | 85 | 30 | 0 |
 | Heap the plan holds | 0.6 KB | 1.01 MB | 0.14 MB | 0.73 MB |
-| Heap at its highest while the plan is built, above the start | 16 KB | 7.5 MB | 1.07 MB | 3.2 MB |
+| Heap at its highest while the plan is built, above the start | 17 KB | 7.6 MB | 1.09 MB | 3.3 MB |
 | Heap the compiled set holds, for comparison | 0.11 MB | 15.3 MB | 1.50 MB | 13.5 MB |
 | Small document | 53 B | 12 KB | 5.8 KB | 19.6 KB |
-| `plan.check` of it | 0.3 µs | 0.050–0.053 ms | 0.018 ms | 0.057 ms |
-| The dynamic validator over it | 1.4 µs | 0.335 ms | 0.050 ms | 0.213 ms |
-| **The plan has paid for itself after** | **20–44 documents** | **544–624** | **79–81** | **98–107** |
+| `plan.check` of it | 0.3 µs | 0.053–0.054 ms | 0.019 ms | 0.062 ms |
+| The dynamic validator over it | 1.5 µs | 0.183 ms | 0.049–0.050 ms | 0.207–0.209 ms |
+| **The plan has paid for itself after** | **21–35 documents** | **1,291–1,473** | **89–91** | **115–124** |
 | Large document | | 762 KB | 324 KB | 1.88 MB |
-| `plan.check` of it | | 3.85–3.86 ms | 1.00–1.01 ms | 5.39–5.41 ms |
-| The dynamic validator over it | | 25.6–25.7 ms | 2.64–2.65 ms | 19.9 ms |
-| **The plan has paid for itself after** | | **8–9 documents** | **2** | **2** |
+| `plan.check` of it | | 4.13–4.14 ms | 1.09–1.10 ms | 5.92–5.96 ms |
+| The dynamic validator over it | | 13.3–13.4 ms | 2.59–2.62 ms | 19.4 ms |
+| **The plan has paid for itself after** | | **19–21 documents** | **2** | **2** |
 
 How the figures were taken. A time range is the fastest and the median run:
 the set was compiled 22 times and each plan built 11 times, each time over a
@@ -791,12 +791,12 @@ instructions), its plan answers as fast, and it holds at most 13 KB more (the
 entries of UBL's 1,621 global elements).
 
 So a plan of one of these schemas has paid for itself after about a hundred
-documents the size of an invoice, or some 600 for NF-e, whose build takes more
-than ten times its compile; over large documents, after a few. A document the
-tables leave to the dynamic validator saves nothing: it costs `check` up to
-where it stopped, on top of the dynamic validation. A program that validates
-fewer documents of a schema than that in its lifetime is better served by the
-dynamic validator alone.
+documents the size of an invoice, or 1,300 to 1,500 for NF-e, whose build takes
+more than ten times its compile; over large documents, after 2, or some 20 for
+NF-e. A document the tables leave to the dynamic validator saves nothing: it
+costs `check` up to where it stopped, on top of the dynamic validation. A
+program that validates fewer documents of a schema than that in its lifetime is
+better served by the dynamic validator alone.
 
 `plan-build` also makes the program larger: it brings the plan builder and
 `regex-automata`. The sample project
@@ -809,11 +809,11 @@ validator alone:
 
 | Release binary | Dynamic validator alone | Generated module (`plan`) | Plan built at start-up (`plan-build`) |
 | --- | ---: | ---: | ---: |
-| `cargo build --release` | 5.29 MB | 5.34 MB | 5.91 MB (+0.57 MB) |
-| with `strip = true` | 4.25 MB | 4.30 MB | 4.74 MB (+0.44 MB) |
+| `cargo build --release` | 5.40 MB | 5.45 MB | 6.00 MB (+0.55 MB) |
+| with `strip = true` | 4.32 MB | 4.37 MB | 4.81 MB (+0.44 MB) |
 
 So the plan built at start-up adds about 10 % to the program; the generated
-module, whose tables are statics, adds 52 KB to the dynamic validator. How
+module, whose tables are statics, adds 50 to 52 KB to the dynamic validator. How
 the figures were taken: the size of each binary file, built by Rust 1.99.1 for
 `aarch64-apple-darwin` (Mach-O; other targets differ) with Cargo's default
 release profile, which keeps the symbols and drops the debug information
