@@ -442,6 +442,12 @@ The driver exposes two layers:
   post-stream runtime state (e.g. `schema_location_hints`,
   `no_namespace_schema_location_hints`).
 
+Layer 1 is not layer 2 with a handler that does nothing: its loop builds no
+view of an element or an attribute and no `SchemaInfo`, and it takes the text
+of `<e>text</e>` and the end of the element in one step of the runtime. Both
+report the same diagnostics
+([Validator Overview](VALIDATOR_OVERVIEW.md#drivers)).
+
 Errors are `DriveError` / `DriveWithError`: `NotWellFormed` for every
 refusal of the text, `LimitExceeded` for a limit, `Io` for an I/O error of
 the source (its `std::io::Error`), `Hook` for a handler's error; the document builder and

@@ -163,6 +163,13 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   `position` to a function of its own is still called. A host whose evaluator
   counts, intercepts or answers those two calls itself sees fewer of them, and
   in those predicates gets their F&O values.
+- `drive_quick_xml` and its variants intern the names of a document in the
+  name table of the schema set the runtime validates against, and no longer
+  read their `schema_set` argument for it. With the validator's own set, which
+  is the set to pass, nothing changes. A caller that passed another set gave
+  the runtime the namespace bindings as ids of that other set's table, which
+  the runtime then read in its own; the document is now validated as with the
+  right set.
 - The generator's report (`codegen::Configuration::emit_report`,
   `$OUT_DIR/<module>.report`) says "pattern steps: 2 with a table, 0
   without:" where it said "pattern facets", the words `PlanReport` uses for
@@ -465,7 +472,7 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
 ### Performance
 
 Figures compare 0.4.0 with this release in a release build with `xsd11`, on
-one machine. The first two entries are on validation; the second says how
+one machine. The first three entries are on validation; the third says how
 their figures were taken. In the others, instructions are those of the whole
 process that runs the
 expression, building its document included (median of two runs); times are of
@@ -517,34 +524,73 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   walks, and the lexical check with validation that prepares nothing, over
   hand-written types and made-up values
   ([Validator Overview](doc/VALIDATOR_OVERVIEW.md#prepared-types)).
+- Validation: the streaming drivers do less for each element. The ones that
+  take no handler (`drive_quick_xml`, `drive_quick_xml_in`,
+  `drive_quick_xml_bytes`) were the handler-driven ones run with a handler
+  whose hooks do nothing: for every element and attribute they laid out the
+  view a hook would be given and built the `SchemaInfo` of every step, and an
+  element's text was copied into the run before the end tag validated it. They
+  now have a loop of their own, which builds neither. It has an attribute
+  checked in its lexical form, as the entry above describes for the text of an
+  element, where an attribute use of the element's type declares the attribute
+  without a `fixed` value, no field of an active identity constraint selects
+  it, and, under XSD 1.1, it is not inheritable, the element's type does not
+  wait for a type alternative and no assertion is evaluated over it. And at
+  `<e>text</e>` it validates the text and ends the element in one step: text
+  that is the whole content of an element of a simple type is checked where
+  the driver has it, in the input itself for a document in memory, and is not
+  copied.
 
-  The figures of these two entries: times are medians of eight runs of each
+  All the streaming drivers, the handler-driven ones included, keep the id of
+  a namespace name with its binding and find the id of a local name in a cache
+  of 128 names, where 0.4.0 looked both up in the name table for every element
+  and attribute; put an entry on their scope stack only for an element that
+  declares a namespace; and search a start tag for `xsi:type` and `xsi:nil`
+  only while a prefix is bound to their namespace. A run copies the bindings
+  in scope into an element's state in storage that a closed element left
+  behind; 0.4.0 allocated the copy for every element while a prefix was
+  bound. The handler-driven drivers call the same hooks, in the same order,
+  with the same views. Every verdict and every diagnostic is the same: a new
+  test compares the drivers that take no handler with the handler-driven
+  ones, over a buffer and over the bytes, on several hundred generated
+  documents that are valid, invalid and not well-formed
+  ([Validator Overview](doc/VALIDATOR_OVERVIEW.md#drivers)).
+
+  The figures of these three entries: times are medians of eight runs of each
   build, alternating, over a valid document in memory
   (`drive_quick_xml_bytes`), with one validator for all documents of a run;
   instructions are per document. An NF-e 4.00 document of 990 items (762 KB)
-  takes 14.8 ms instead of 30.7 ms (262 million instructions instead of 534
-  million), and one of 10 items 199 µs instead of 402 µs. A UBL 2.1 invoice of
-  1,000 lines (1.88 MB) takes 18.1 ms instead of 22.5 ms (316 million
+  takes 13.6 ms instead of 31.0 ms (233 million instructions instead of 534
+  million), and one of 10 items 185 µs instead of 403 µs. A UBL 2.1 invoice of
+  1,000 lines (1.88 MB) takes 13.7 ms instead of 22.8 ms (236 million
   instructions instead of 383 million), a FatturaPA 1.2 invoice of 1,000 lines
-  2.73 ms instead of 3.57 ms (53.2 million instead of 67.7 million), and the
-  README's catalog of 100,000 records (15.56 MB) 153 ms instead of 224 ms
-  (2.95 billion instead of 4.19 billion). With the first entry alone the four
-  take 16.5 ms, 20.8 ms, 3.35 ms and 213 ms: the content models give most of
-  the gain on NF-e, whose models are large, and the second entry most of it
-  on the other three. The gain of the content models grows with the number of
-  names a model offers at once: 65,536 children of a repeated choice take
-  10.1 ms instead of 30.5 ms for 64 names and 11.5 ms instead of 100 ms for
-  300, and as many children in records of 300 optional elements 14.2 ms
-  instead of 55.8 ms.
+  2.34 ms instead of 3.56 ms (44.7 million instead of 67.7 million), and the
+  README's catalog of 100,000 records (15.56 MB) 119 ms instead of 227 ms
+  (2.32 billion instead of 4.20 billion). With the first two entries alone the
+  four take 14.9 ms, 18.1 ms, 2.77 ms and 155 ms. Entry by entry, in million
+  instructions per document from 0.4.0 on: NF-e 534, 298, 262 and 233; UBL
+  383, 352, 316 and 236; FatturaPA 67.7, 64.0, 53.2 and 44.7; the catalog
+  4,200, 3,942, 2,952 and 2,320. The content models give most of the gain on
+  NF-e, whose models are large, and the other two entries most of it on the
+  other three documents. The handler-driven drivers gain less from the third
+  entry: on the NF-e, UBL and catalog documents they execute 4 to 9 % fewer
+  instructions than with the first two entries alone, with a handler that
+  does nothing, and the drivers that take no handler 10 to 25 % fewer. The
+  gain of the content models grows with the number of names a model offers at
+  once: 65,536 children of a repeated choice take 9.2 ms instead of 30.5 ms
+  for 64 names and 10.4 ms instead of 101 ms for 300, and as many children in
+  records of 300 optional elements 13.7 ms instead of 55.9 ms.
 
   Two things cost more, both for the content models. `SchemaValidator::new`
   executes 3 to 5 % more instructions, so a document that gets a validator of
   its own gains less: with the validator made for each document, the NF-e
-  document of 10 items takes 558 µs instead of 715 µs, and the UBL 2.1 example
-  invoice (19.6 KB) 896 µs instead of 903 µs. And an open element takes 80
-  bytes more: a document of 100,000 nested elements takes 29.6 ms instead of
-  27.2 ms, and a process that validates it once 101 MB at its highest instead
-  of 97 MB.
+  document of 10 items takes 543 µs instead of 717 µs, and the UBL 2.1 example
+  invoice (19.6 KB) 853 µs instead of 910 µs. And an open element takes 80
+  bytes more in the run: a process that validates a document of 100,000 nested
+  elements once takes 98.4 MB at its highest instead of 96.5 MB. The
+  streaming drivers give part of that back, as they no longer keep an entry
+  for an element that declares no namespace, and the document takes 26.8 ms
+  instead of 27.2 ms.
 - XPath: `|`, `intersect` and `except` sort their operands once and decide
   membership in one merge pass, instead of testing every node against every
   node already taken. `count(//row | //cell)` over a document of 600,000 nodes

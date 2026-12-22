@@ -206,6 +206,52 @@ A driver turns a source into the calls above. The crate has two:
 Both end at the same runtime methods. A driver makes no decision about validity,
 and anything that must hold for every source belongs in the runtime.
 
+**The two loops of the text driver.** The functions that take a handler
+(`drive_quick_xml_with` and its variants) call its hooks around every step and
+hand it the `SchemaInfo` of each. The functions that take none
+(`drive_quick_xml`, `drive_quick_xml_in`, `drive_quick_xml_bytes`) report to the
+sink and nothing else, and they do not run the first loop with a handler that
+does nothing. Their loop is the same function, `drive_events`, compiled a second
+time for a constant that removes what only a handler can observe: it lays out no
+view of an element or an attribute, calls the steps that build no `SchemaInfo`,
+and uses two steps the runtime has for it:
+
+- `validate_attribute_by_id_novalue` has an attribute checked in its lexical
+  form (*Simple Types And Facets*) and builds no value;
+- `validate_text_and_end_element_verdict` takes the text before an end tag and
+  the end of the element together. Where that text is the whole content of an
+  element of a simple type, it is checked where the driver has it, in the input
+  itself for a document in memory, and is not copied into the element's state.
+
+Each of the two gives an item it does not decide to the full step, and every
+error is reported by the full step, so both loops report the same.
+
+What a run of either loop keeps, so that an element costs no lookup of a name
+the document has used before:
+
+- each namespace binding with the id of its namespace name, and an entry on the
+  scope stack only for an element that declares a binding;
+- a cache of 128 local names with their ids, in front of the name table;
+- the bindings in scope as the runtime takes them, rebuilt after a start tag
+  that declares one and after the end of its element; the runtime copies them
+  into the element's state, into storage that a closed element left behind;
+- a count of the prefixes bound to the `xsi` namespace: while it is zero, a
+  start tag is not searched for `xsi:type` and `xsi:nil`.
+
+The ids are those of the name table of the set the run validates against,
+whichever set the caller passed to the driver.
+
+Rules for a change here:
+
+- The loop without a handler leaves out only what nobody can observe. Its
+  diagnostics and its `DriveOutcome` are those of the other loop with
+  `NoopHandler`; `tests/driver_layers.rs` compares the two, over a buffer and
+  over the bytes, on generated documents that are valid, invalid and not
+  well-formed. The W3C suites are run through the loop with a handler, so they
+  do not cover the other.
+- When a lexical step may be taken is decided in the runtime step, beside the
+  list of what reads the value, and not in the driver.
+
 ---
 
 ## The Element Stack
@@ -394,11 +440,20 @@ no value, where nothing in the run reads it either:
 
 - for an element on the verdict-only path, with or without
   `BUILD_PSVI_TYPED_VALUES`: no field of an active identity constraint selects
-  the element, and its declaration has no `fixed` or `default` value;
+  the element, and its declaration has no `fixed` or `default` value. Where the
+  text and the end of the element are taken together
+  (`validate_text_and_end_element_verdict`), a `default` does not matter: the
+  text is known not to be empty, so the element does not take it;
+- for an attribute where the driver takes no handler
+  (`validate_attribute_by_id_novalue`), with or without the flag: an attribute
+  use of the element's type declares it, the use has no `fixed` value and is not
+  inheritable, no field of an active identity constraint selects the attribute,
+  the element's type does not wait for a type alternative, and the attribute is
+  not part of a fragment that an assertion is evaluated on;
 - for an element whose value the caller takes (`validate_end_element`, a handler
-  with `wants_typed_values`) and for every attribute: `BUILD_PSVI_TYPED_VALUES`
-  is cleared, no identity constraint is active, and there is no `fixed` or
-  `default` value.
+  with `wants_typed_values`) and for an attribute otherwise:
+  `BUILD_PSVI_TYPED_VALUES` is cleared, no identity constraint is active, and
+  there is no `fixed` or `default` value.
 
 The check covers the types whose lexical form decides their validity:
 `xs:string`, `xs:normalizedString` and `xs:token`, `xs:boolean`, `xs:date`,
@@ -465,7 +520,8 @@ Rules for a change in this area:
   then runs and finds nothing. It is never clear for a type whose walk finds
   one.
 - A type is added to the lexical check only if nothing in the run reads its
-  typed value: the readers are listed at `try_fast_simple_content`.
+  typed value: the readers are listed at `try_fast_simple_content`, and for an
+  attribute at `try_fast_attribute_novalue`.
 - The tests in `type_plan.rs` compare each of the three with its reference: the
   tables and summaries with the walks, over hand-written types and a chain of a
   hundred derivation steps; the lexical check and the prepared full validation

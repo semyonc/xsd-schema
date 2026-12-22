@@ -552,6 +552,10 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     // the key is an interned `NameId` (not attacker-controlled hash bytes), so the
     // per-element SipHash it used to pay was pure overhead (`PERF_PROFILE_VALIDATE_ONLY`).
     first_namespace_use: HashMap<Option<NameId>, u64, BuildHasherDefault<AHasher>>,
+    /// The namespace of the element opened last, which is then in
+    /// `first_namespace_use` already: consecutive elements mostly share their
+    /// namespace, and XSD 1.0 would otherwise look the map up for each.
+    last_namespace_used: Option<Option<NameId>>,
     /// Base URI of the instance document (set by caller for relative URI resolution).
     instance_base_uri: String,
     /// How each validation root of the run is assessed (Structures §5.2);
@@ -742,7 +746,7 @@ type FinishedElement = Box<ElementValidationState>;
 /// the fields the start-side `SchemaInfo` can populate — every other field of
 /// that struct is always empty/default at element start — so the value wrapper
 /// assembles the `SchemaInfo` from it and the `_novalue` wrapper skips the
-/// construction entirely. See `PERF_P1_PLAN` §Step 4.
+/// construction entirely.
 #[derive(Clone, Copy)]
 enum ElementStartOutcome {
     /// Out-of-sequence call or undeclared/unresolvable governing type under
@@ -1311,6 +1315,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             schema_location_hints: Vec::new(),
             no_namespace_schema_location_hints: Vec::new(),
             first_namespace_use: HashMap::default(),
+            last_namespace_used: None,
             instance_base_uri: String::new(),
             validation_root: ValidationRoot::Declaration,
             #[cfg(feature = "xsd11")]
@@ -1342,6 +1347,12 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             attribute_fed_to_fields: false,
             _not_thread_safe: PhantomData,
         }
+    }
+
+    /// The schema set this runtime validates against.
+    #[inline]
+    pub(crate) fn schema_set(&self) -> &'a SchemaSet {
+        self.schema_set
     }
 
     /// Set the current source location for error reporting
@@ -2022,8 +2033,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         namespace: Option<NameId>,
         ns_context: &NamespaceContextSnapshot,
     ) {
-        let mut ev_state = self.acquire_state(local_name, namespace);
-        ev_state.ns_context = Some(ns_context.clone());
+        let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
         ev_state.process_contents = ContentProcessing::Skip;
         ev_state.validity = SchemaValidity::NotKnown;
         self.push_element(ev_state, FastContentState::Simple);
@@ -2070,7 +2080,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// Value-free variant of [`validate_element`](Self::validate_element) for
     /// throughput drivers that discard the start-side `SchemaInfo`. Runs the
     /// identical element-start step but skips constructing the returned
-    /// `SchemaInfo`. See `PERF_P1_PLAN` §Step 4.
+    /// `SchemaInfo`.
     pub fn validate_element_novalue(
         &mut self,
         local_name: &str,
@@ -2300,8 +2310,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let start_invalid = edc_invalid || stipulated_name_mismatch;
 
         // 9. Push ElementValidationState
-        let mut ev_state = self.acquire_state(local_name, namespace);
-        ev_state.ns_context = Some(ns_context.clone());
+        let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
         init_declared_element_state(
             &mut ev_state,
             elem_key,
@@ -2641,8 +2650,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // declaration's key, whose {nillable} is therefore unknown (a
         // defensive path — no test and no W3C case reaches it).
         let is_nil = false;
-        let mut ev_state = self.acquire_state(local_name, namespace);
-        ev_state.ns_context = Some(ns_context.clone());
+        let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
         ev_state.validity = SchemaValidity::Valid;
         ev_state.process_contents = process_contents;
         ev_state.is_nil = is_nil;
@@ -2959,8 +2967,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 // "with respect to some element declaration D … D.{nillable} =
                 // true"): `xsi:nil` is only an attribute, the content is
                 // checked against the type.
-                let mut ev_state = self.acquire_state(local_name, namespace);
-                ev_state.ns_context = Some(ns_context.clone());
+                let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
                 let (content_state, content_type) = self.init_content_model(Some(type_key));
                 ev_state.schema_type = Some(type_key);
                 ev_state.type_source = Some(TypeSource::XsiType);
@@ -2988,8 +2995,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 // Emit the deferred xsi:type diagnostic in
                 // addition, after push so attribution lands on
                 // the child.
-                let mut ev_state = self.acquire_state(local_name, namespace);
-                ev_state.ns_context = Some(ns_context.clone());
+                let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
                 // Lax: no ·instance-specified type definition· (§3.3.4.1
                 // clause 3), so laxly assessed — notKnown (§3.3.5.1 clause 2).
                 ev_state.validity = if lax {
@@ -3121,8 +3127,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         } else {
             SchemaValidity::Valid
         };
-        let mut ev_state = self.acquire_state(local_name, namespace);
-        ev_state.ns_context = Some(ns_context.clone());
+        let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
         ev_state.schema_type = Some(type_key);
         ev_state.type_source = Some(type_source);
         ev_state.content_type = Some(content_type);
@@ -3169,8 +3174,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         match process_contents {
             ContentProcessing::Skip => {
                 // Skip validation entirely
-                let mut ev_state = self.acquire_state(local_name, namespace);
-                ev_state.ns_context = Some(ns_context.clone());
+                let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
                 ev_state.process_contents = ContentProcessing::Skip;
                 ev_state.validity = SchemaValidity::NotKnown;
                 self.push_element(ev_state, FastContentState::Simple);
@@ -3181,8 +3185,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             }
             ContentProcessing::Lax => {
                 // Lax: no declaration found — lax assessment via xs:anyType
-                let mut ev_state = self.acquire_state(local_name, namespace);
-                ev_state.ns_context = Some(ns_context.clone());
+                let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
                 ev_state.process_contents = ContentProcessing::Lax;
                 let (content_state, content_type) = self.lax_assessment_content_model();
                 ev_state.content_type = Some(content_type);
@@ -3195,8 +3198,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 ElementStartOutcome::Empty
             }
             ContentProcessing::Strict => {
-                let mut ev_state = self.acquire_state(local_name, namespace);
-                ev_state.ns_context = Some(ns_context.clone());
+                let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
                 ev_state.validity = SchemaValidity::Invalid;
                 // Lax assessment for content (same PSVI as lax when no declaration found)
                 let (content_state, content_type) = self.lax_assessment_content_model();
@@ -3473,6 +3475,137 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let info = self.validate_attribute_event(local_name, namespace, value);
         self.current_attribute = outer;
         info
+    }
+
+    /// [`validate_attribute_by_id`](Self::validate_attribute_by_id) for a
+    /// driver that takes no `SchemaInfo` of the attribute (the streaming
+    /// driver's layer 1).
+    ///
+    /// As it hands out no value, it builds none where the run itself reads
+    /// none, whatever [`ValidationFlags::BUILD_PSVI_TYPED_VALUES`] says: an
+    /// attribute that an attribute use of the element's type declares is
+    /// validated in its lexical form
+    /// ([`try_fast_attribute_novalue`](Self::try_fast_attribute_novalue))
+    /// when that form shows it valid. Every other attribute, and every
+    /// attribute with an error, goes through
+    /// [`validate_attribute_by_id`](Self::validate_attribute_by_id); the
+    /// errors and warnings are the same.
+    pub(crate) fn validate_attribute_by_id_novalue(
+        &mut self,
+        local_name: NameId,
+        namespace: Option<NameId>,
+        value: &str,
+    ) {
+        if self.try_fast_attribute_novalue(local_name, namespace, value) {
+            return;
+        }
+        let _ = self.validate_attribute_by_id(local_name, namespace, value);
+    }
+
+    /// The attribute checked in its lexical form alone
+    /// ([`PreparedSimpleType::validate_lexical_only`](super::type_plan::PreparedSimpleType::validate_lexical_only)).
+    /// Returns `true` if that showed it valid, with the run's state as
+    /// [`validate_attribute_by_id`](Self::validate_attribute_by_id) leaves it
+    /// after a valid attribute; `false`, with nothing changed, for the caller
+    /// to validate it in full.
+    ///
+    /// It is taken only for an attribute whose value nothing but the type
+    /// reads:
+    ///  - a declared attribute use matches it (not `xsi:` or `xml:`, not a
+    ///    wildcard, not a repeated attribute, not under `skip`), of an
+    ///    element whose type is known (no type alternative is pending);
+    ///  - the use has no `fixed` value (compared by value) and is not
+    ///    inheritable (its value is handed to the descendants);
+    ///  - no assertion's fragment is being built (it holds the attributes);
+    ///  - no field of an active identity constraint selects it (its key
+    ///    sequence is compared by value).
+    ///
+    /// The other readers of an attribute's typed value never see a type that
+    /// the lexical check accepts: the ID / IDREF table and the ENTITY and
+    /// NOTATION checks, the QName prefix check, the single-ID rule of XSD
+    /// 1.0. The warnings of the full path are for values the lexical check
+    /// passes on to it (a decimal of more digits than are kept, a
+    /// fractional second).
+    #[inline]
+    fn try_fast_attribute_novalue(
+        &mut self,
+        local_name: NameId,
+        namespace: Option<NameId>,
+        value: &str,
+    ) -> bool {
+        if self.operational_failure.is_some()
+            || !self.current_state.can_validate_attribute()
+            || namespace == Some(well_known::XSI_NAMESPACE)
+            || namespace == Some(well_known::XML_NAMESPACE)
+        {
+            return false;
+        }
+        #[cfg(feature = "xsd11")]
+        if self.is_buffering_assertions() || self.fragment_builder.is_some() {
+            return false;
+        }
+        let attr_pair = (namespace, local_name);
+        let ct_key = {
+            let Some(ev_state) = self.validation_stack.last() else {
+                return false;
+            };
+            #[cfg(feature = "xsd11")]
+            if ev_state.has_type_alternatives {
+                return false;
+            }
+            if ev_state.process_contents == ContentProcessing::Skip {
+                return false;
+            }
+            if ev_state.seen_attributes.contains(&attr_pair) {
+                return false;
+            }
+            match ev_state.schema_type {
+                Some(TypeKey::Complex(ct_key)) => ct_key,
+                _ => return false,
+            }
+        };
+
+        let sk = match self
+            .type_cache
+            .get_complex_attrs(ct_key, self.schema_set)
+            .lookup(local_name, namespace)
+        {
+            PreparedAttrLookup::Found {
+                type_key: Some(TypeKey::Simple(sk)),
+                fixed_value: None,
+                inheritable: false,
+                ..
+            } => sk,
+            _ => return false,
+        };
+
+        if !self.active_constraints.is_empty() {
+            let ns = namespace.unwrap_or(NameId(0));
+            if self
+                .active_constraints
+                .iter()
+                .any(|cs| cs.current_attribute_matches_field(local_name, ns))
+            {
+                return false;
+            }
+        }
+
+        let Some(prep) = self.type_cache.get_simple(sk, self.schema_set) else {
+            return false;
+        };
+        if !matches!(prep.validate_lexical_only(value), Some(Ok(()))) {
+            return false;
+        }
+
+        // Valid: what the full path leaves behind for a valid declared
+        // attribute.
+        if let Some(ev_state) = self.validation_stack.last_mut() {
+            ev_state.seen_attributes.insert(attr_pair);
+            ev_state.any_attr_not_none = true;
+        }
+        self.current_state = ValidatorState::Attribute;
+        self.attribute_fed_to_fields = true;
+        true
     }
 
     /// Record an attribute of the current element **without validating it**,
@@ -4214,7 +4347,6 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// throughput drivers that discard the returned `SchemaInfo`. Runs the
     /// identical end-of-attributes step (CTA evaluation, required-attribute
     /// checks, default/fixed processing) without constructing it.
-    /// See `PERF_P1_PLAN` §Step 4.
     pub fn validate_end_of_attributes_novalue(&mut self) {
         let _ = self.end_of_attributes_inner(false);
     }
@@ -4850,6 +4982,15 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// Structures 1.1 §3.3.4.3 clause 3.2.3.1): any text that is not empty is
     /// `cvc-elt.3.2.1` there, and no content-type error.
     pub fn validate_text(&mut self, text: &str) {
+        // XML white space, not Unicode's (cvc-complex-type clause 2.3).
+        let has_non_ws = !crate::validation::is_xml_white_space(text);
+        self.validate_text_known(text, has_non_ws);
+    }
+
+    /// [`validate_text`](Self::validate_text) for a caller that has
+    /// classified `text` already: `has_non_ws` is whether it has a character
+    /// that is not XML white space.
+    pub(crate) fn validate_text_known(&mut self, text: &str, has_non_ws: bool) {
         if self.operational_failure.is_some() {
             return;
         }
@@ -4866,8 +5007,6 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         // Collect errors first to avoid borrow conflicts
         let mut pending_errors: Vec<(&'static str, String)> = Vec::new();
-        // XML white space, not Unicode's (cvc-complex-type clause 2.3).
-        let has_non_ws = !crate::validation::is_xml_white_space(text);
 
         if let Some(ev_state) = self.validation_stack.last_mut() {
             // 1. Check content type. Empty content takes no character at all,
@@ -4973,7 +5112,16 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // Characters that are no XML white space (#x20, #x9, #xD, #xA) are
         // character content, whichever method they arrive through.
         if !crate::validation::is_xml_white_space(text) {
-            self.validate_text(text);
+            self.validate_text_known(text, true);
+            return;
+        }
+        self.validate_whitespace_known(text);
+    }
+
+    /// [`validate_whitespace`](Self::validate_whitespace) for a caller that
+    /// has checked already that `text` is XML white space only.
+    pub(crate) fn validate_whitespace_known(&mut self, text: &str) {
+        if self.operational_failure.is_some() {
             return;
         }
         if !self.current_state.can_validate_text() {
@@ -5162,7 +5310,6 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// the `SchemaInfo`. Runs the identical completion + PSVI side-effect steps
     /// but skips constructing (and dropping) the per-element `SchemaInfo`. The
     /// typed-builder / push-API callers keep the value-returning method.
-    /// See `PERF_P1_PLAN` §Step 4.
     ///
     /// As it hands out no value, it builds none where the run itself reads
     /// none, whatever [`ValidationFlags::BUILD_PSVI_TYPED_VALUES`] says: the
@@ -5196,6 +5343,135 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let validity = assessed_validity(&ev_state);
         self.state_pool.push(ev_state);
         (validity, validation_attempted)
+    }
+
+    /// The text before an end tag and the end of the element in one step:
+    /// [`validate_text`](Self::validate_text) (or
+    /// [`validate_whitespace`](Self::validate_whitespace), for `all_ws`) and
+    /// then [`validate_end_element_verdict`](Self::validate_end_element_verdict),
+    /// with the same errors, warnings and verdict. For the streaming driver's
+    /// layer 1, at `<e>text</e>`.
+    ///
+    /// Where `text` is the whole content of an element of a simple type and
+    /// its lexical form shows it valid, the element is ended without the
+    /// text being copied into the run
+    /// ([`try_fast_text_and_end_element_verdict`](Self::try_fast_text_and_end_element_verdict)).
+    pub(crate) fn validate_text_and_end_element_verdict(
+        &mut self,
+        text: &str,
+        all_ws: bool,
+    ) -> (SchemaValidity, ValidationAttempted) {
+        if let Some(res) = self.try_fast_text_and_end_element_verdict(text) {
+            return res;
+        }
+        if all_ws {
+            self.validate_whitespace_known(text);
+        } else {
+            self.validate_text_known(text, true);
+        }
+        self.validate_end_element_verdict()
+    }
+
+    /// Ends the open element if `text`, its whole content, is valid for its
+    /// simple type by the lexical form alone
+    /// ([`PreparedSimpleType::validate_lexical_only`](super::type_plan::PreparedSimpleType::validate_lexical_only)).
+    /// Returns `None`, with nothing changed, for the caller to take the two
+    /// steps in full.
+    ///
+    /// It is taken only where the end of the element has nothing else to do
+    /// with the text:
+    ///  - the element's type is a simple type, it is not nilled, and no
+    ///    character data came before `text` (a comment or a CDATA section
+    ///    splits a run);
+    ///  - the declaration has no `fixed` value (compared by value). A
+    ///    `default` does not matter here: `text` is not empty, so the element
+    ///    does not take it;
+    ///  - no assertion's fragment is being built (it holds the text);
+    ///  - no field of an active identity constraint selects the element (its
+    ///    key sequence is compared by value).
+    ///
+    /// The steps of [`finish_top_element`](Self::finish_top_element) that are
+    /// left out do nothing for such an element: a simple type has no content
+    /// model to complete, no assertion is evaluated at this end tag (none is
+    /// buffered), and the ID / IDREF bookkeeping reads a typed value of a
+    /// kind that a type the lexical check accepts never has. The identity
+    /// constraints, the root's ID / IDREF verdict and the element's
+    /// assessment are finished as in the full step.
+    #[inline]
+    fn try_fast_text_and_end_element_verdict(
+        &mut self,
+        text: &str,
+    ) -> Option<(SchemaValidity, ValidationAttempted)> {
+        if self.operational_failure.is_some()
+            || text.is_empty()
+            || !self.current_state.can_validate_text()
+        {
+            return None;
+        }
+        #[cfg(feature = "xsd11")]
+        if self.is_buffering_assertions() || self.fragment_builder.is_some() {
+            return None;
+        }
+        let sk = {
+            let ev_state = self.validation_stack.last()?;
+            let content_state = self.content_stack.last()?;
+            if ev_state.content_type != Some(ContentType::TextOnly)
+                || ev_state.is_nil
+                || ev_state.has_text
+                || !ev_state.text_content.is_empty()
+                || !matches!(content_state, FastContentState::Simple)
+            {
+                return None;
+            }
+            #[cfg(feature = "xsd11")]
+            if ev_state.owns_assertion_buffer {
+                return None;
+            }
+            if ev_state
+                .element_decl
+                .is_some_and(|k| self.schema_set.arenas.elements[k].fixed_value.is_some())
+            {
+                return None;
+            }
+            match ev_state.schema_type {
+                Some(TypeKey::Simple(sk)) => sk,
+                _ => return None,
+            }
+        };
+
+        if !self.active_constraints.is_empty()
+            && self
+                .active_constraints
+                .iter()
+                .any(ConstraintStruct::current_element_matches_field)
+        {
+            return None;
+        }
+
+        let prep = self.type_cache.get_simple(sk, self.schema_set)?;
+        if !matches!(prep.validate_lexical_only(text), Some(Ok(()))) {
+            return None;
+        }
+
+        // Valid: end the element. `text` is not copied into the state.
+        let mut ev_state = self.validation_stack.pop()?;
+        let _content_state = self.content_stack.pop()?;
+        // Without an active constraint and with no table in this scope,
+        // `finish_identity_constraints` only pops the scope's empty slot.
+        if self.active_constraints.is_empty()
+            && self.ic_scope_tables.last().is_some_and(Option::is_none)
+        {
+            self.ic_scope_tables.pop();
+        } else {
+            self.finish_identity_constraints(&mut ev_state);
+        }
+        if self.validation_stack.is_empty() {
+            self.finish_validation_root_ids(&mut ev_state);
+        }
+        let validation_attempted = self.finalize_element(&ev_state);
+        let validity = assessed_validity(&ev_state);
+        self.state_pool.push(ev_state);
+        Some((validity, validation_attempted))
     }
 
     /// End the element as [`validate_end_element`](Self::validate_end_element)
@@ -6495,13 +6771,31 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         &mut self,
         local_name: NameId,
         namespace: Option<NameId>,
+        ns_context: &NamespaceContextSnapshot,
     ) -> Box<ElementValidationState> {
         match self.state_pool.pop() {
             Some(mut state) => {
+                // The recycled state's snapshot is filled again, in the
+                // capacity of its `bindings`: taken out before `reset()`
+                // would drop it, so that an element with prefixes in scope
+                // costs no allocation for them.
+                let mut salvaged = state.ns_context.take();
                 state.reset(local_name, namespace);
+                if let Some(ref mut ctx) = salvaged {
+                    ctx.default_ns = ns_context.default_ns;
+                    ctx.bindings.clear();
+                    ctx.bindings.extend_from_slice(&ns_context.bindings);
+                    state.ns_context = salvaged;
+                } else {
+                    state.ns_context = Some(ns_context.clone());
+                }
                 state
             }
-            None => Box::new(ElementValidationState::new(local_name, namespace)),
+            None => {
+                let mut state = Box::new(ElementValidationState::new(local_name, namespace));
+                state.ns_context = Some(ns_context.clone());
+                state
+            }
         }
     }
 
@@ -6518,7 +6812,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // Record the first element using this namespace (XSD 1.0 §4.3.2 Rule 4
         // "late-arriving components"). Gated to XSD 1.0; XSD 1.1 §G.1.15
         // relaxes the rule entirely, so the map stays empty there.
-        if self.schema_set.is_xsd10() {
+        if self.schema_set.is_xsd10() && self.last_namespace_used != Some(ev_state.namespace) {
+            self.last_namespace_used = Some(ev_state.namespace);
             self.first_namespace_use
                 .entry(ev_state.namespace)
                 .or_insert(ev_state.element_serial);
@@ -8407,6 +8702,17 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     #[cfg(feature = "xsd11")]
     pub fn take_deferred_attribute_results(&mut self) -> Vec<SchemaInfo> {
         std::mem::take(&mut self.deferred_attribute_results)
+    }
+
+    /// Drops the results of the attributes whose validation waited for the
+    /// type alternative, for a driver that hands them to no hook (the
+    /// streaming driver's layer 1); the vector keeps its capacity.
+    #[cfg(feature = "xsd11")]
+    #[inline]
+    pub(crate) fn clear_deferred_attribute_results(&mut self) {
+        if !self.deferred_attribute_results.is_empty() {
+            self.deferred_attribute_results.clear();
+        }
     }
 
     /// Post-process a validated attribute for identity constraint field matching

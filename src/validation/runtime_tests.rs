@@ -260,6 +260,47 @@ fn test_duplicate_attribute() {
     );
 }
 
+/// A repeated attribute is reported where the run takes no value of an
+/// attribute: the first is checked in its lexical form alone, the second is
+/// left to the full step, which reports it.
+#[test]
+fn a_repeated_attribute_is_reported_where_no_value_is_taken() {
+    let schema_set = load_schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="root">
+                <xs:complexType>
+                    <xs:simpleContent>
+                        <xs:extension base="xs:string">
+                            <xs:attribute name="id" type="xs:string"/>
+                        </xs:extension>
+                    </xs:simpleContent>
+                </xs:complexType>
+            </xs:element>
+        </xs:schema>"#,
+    );
+    let id = schema_set.name_table.add("id");
+
+    let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+    let mut v = validator.start_run(TestSink::new());
+    let ns = empty_ns_context();
+
+    v.validate_element("root", "", None, None, &ns);
+    v.validate_attribute_by_id_novalue(id, None, "val1");
+    v.validate_attribute_by_id_novalue(id, None, "val2");
+    v.validate_end_of_attributes_novalue();
+    v.validate_text("hello");
+    assert_eq!(v.validate_end_element_verdict().0, SchemaValidity::Invalid);
+    v.end_validation().ok();
+
+    let repeated: Vec<_> = v
+        .sink
+        .errors
+        .iter()
+        .filter(|e| e.constraint == "cvc-complex-type.3")
+        .collect();
+    assert_eq!(repeated.len(), 1, "{:?}", v.sink.errors);
+}
+
 #[test]
 fn test_text_in_empty_content() {
     let schema_set = load_schema(

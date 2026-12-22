@@ -458,6 +458,29 @@ impl AttrSpan {
         }
     }
 
+    /// The prefix of an attribute (empty when unprefixed), or the prefix a
+    /// namespace declaration declares (empty for the default namespace), cut
+    /// out of a tag that is text already; `None` if the span does not fit
+    /// the tag.
+    #[inline]
+    pub(crate) fn prefix_in<'t>(&self, tag: &'t str) -> Option<&'t str> {
+        match (self.kind, self.colon) {
+            (AttrKind::Attribute, Some(c)) => tag.get(self.key.0..c),
+            (AttrKind::PrefixNamespace, Some(c)) => tag.get(c + 1..self.key.1),
+            _ => Some(""),
+        }
+    }
+
+    /// The local part of an attribute's name, cut out of a tag that is text
+    /// already; `None` if the span does not fit the tag.
+    #[inline]
+    pub(crate) fn local_in<'t>(&self, tag: &'t str) -> Option<&'t str> {
+        match self.colon {
+            Some(c) => tag.get(c + 1..self.key.1),
+            None => tag.get(self.key.0..self.key.1),
+        }
+    }
+
     /// The value as written.
     pub(crate) fn raw_value<'t>(&self, tag: &'t [u8]) -> &'t [u8] {
         &tag[self.value.0..self.value.1]
@@ -466,7 +489,6 @@ impl AttrSpan {
     /// [`value`](Self::value) of a tag that is text already (quick-xml hands
     /// a start tag out as `str`): a value that needs no normalization is cut
     /// out of it, with no second look at its bytes.
-    #[cfg(feature = "plan")]
     #[inline]
     pub(crate) fn value_in<'t>(
         &self,
@@ -605,9 +627,7 @@ struct WfState {
     attrs: Vec<AttrSpan>,
     /// Of the last start tag: the offset of the colon in its name, if it is
     /// prefixed, and how many namespace declarations it has.
-    #[cfg(feature = "plan")]
     name_colon: Option<usize>,
-    #[cfg(feature = "plan")]
     declarations: usize,
     version: XmlVersion,
     /// The XML declaration, once read: what it says, with its `version` and
@@ -864,6 +884,18 @@ impl<'a> SliceWfReader<'a> {
     }
 }
 
+/// An event of [`NextEvent::next_read_event`], which says what its text
+/// borrows: a caller can keep a piece of an [`Input`](Self::Input) event
+/// across the next read, where a [`Buffered`](Self::Buffered) one must be
+/// copied first.
+pub(crate) enum ReadEvent<'i, 'b> {
+    /// Of a slice source: the event borrows the input, for `'i`.
+    Input(Event<'i>),
+    /// Of a buffered source: the event borrows the buffer it was read into,
+    /// which the next read overwrites.
+    Buffered(Event<'b>),
+}
+
 /// Where a caller's read loop takes its checked events from: a buffered
 /// [`WfReader`] or a [`SliceWfReader`]. Implemented by both, so a loop body
 /// is written once and monomorphized per source.
@@ -874,6 +906,12 @@ impl<'a> SliceWfReader<'a> {
 pub(crate) trait NextEvent<'i> {
     /// The next event, checked.
     fn next_event<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>, WfError>
+    where
+        'i: 'b;
+
+    /// The next event, checked, as [`next_event`](Self::next_event) returns
+    /// it, with what it borrows ([`ReadEvent`]).
+    fn next_read_event<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<ReadEvent<'i, 'b>, WfError>
     where
         'i: 'b;
 
@@ -893,6 +931,14 @@ impl<'i, B: BufRead> NextEvent<'i> for WfReader<B> {
         self.read_event_into(buf)
     }
 
+    #[inline(always)]
+    fn next_read_event<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<ReadEvent<'i, 'b>, WfError>
+    where
+        'i: 'b,
+    {
+        self.read_event_into(buf).map(ReadEvent::Buffered)
+    }
+
     fn confirm_doctype(&mut self, buf: &[u8]) -> Result<(), WfError> {
         match self.st.doctype_pending.take() {
             Some(p) => self.st.check_doctype_markup(buf, p),
@@ -908,6 +954,14 @@ impl<'i> NextEvent<'i> for SliceWfReader<'i> {
         'i: 'b,
     {
         self.read_event()
+    }
+
+    #[inline(always)]
+    fn next_read_event<'b>(&mut self, _buf: &'b mut Vec<u8>) -> Result<ReadEvent<'i, 'b>, WfError>
+    where
+        'i: 'b,
+    {
+        self.read_event().map(ReadEvent::Input)
     }
 
     fn confirm_doctype(&mut self, _buf: &[u8]) -> Result<(), WfError> {
@@ -958,9 +1012,7 @@ impl<B: BufRead, W> WfReader<B, W> {
                 run: None,
                 scope,
                 attrs,
-                #[cfg(feature = "plan")]
                 name_colon: None,
-                #[cfg(feature = "plan")]
                 declarations: 0,
                 version: XmlVersion::V1_0,
                 declaration: None,
@@ -1023,14 +1075,14 @@ impl<B: BufRead, W> WfReader<B, W> {
     /// The offset of the colon in the name of the start tag returned last
     /// (into its bytes), when the name has a prefix: the name was scanned
     /// and is a qualified name.
-    #[cfg(feature = "plan")]
+    #[inline]
     pub(crate) fn name_colon(&self) -> Option<usize> {
         self.st.name_colon
     }
 
     /// How many of [`attributes`](Self::attributes) are namespace
     /// declarations.
-    #[cfg(feature = "plan")]
+    #[inline]
     pub(crate) fn namespace_declarations(&self) -> usize {
         self.st.declarations
     }
@@ -2411,11 +2463,8 @@ impl WfState {
         if self.attrs.len() >= 2 {
             self.check_unique_att_spec(c, base)?;
         }
-        #[cfg(feature = "plan")]
-        {
-            self.name_colon = name.first_colon;
-            self.declarations = declarations;
-        }
+        self.name_colon = name.first_colon;
+        self.declarations = declarations;
         let depth = self.depth + 1;
         if declarations > 0 {
             self.push_declarations(c, depth, start)?;

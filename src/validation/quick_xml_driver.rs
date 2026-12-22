@@ -27,37 +27,53 @@
 //! ([`ValidationRuntime::set_parse_limits`]). A document type declaration in
 //! the prolog is reported to [`ValidationEventHandler::on_doctype`] and not
 //! processed; the XML declaration is checked and dropped. Comments and
-//! processing instructions flow through the layer-2 hooks; layer 1 ignores
-//! them via [`NoopHandler`].
+//! processing instructions flow through the layer-2 hooks; layer 1 passes
+//! over them.
+//!
+//! Layer 1 hands out nothing, so its loop does less than layer 2 does with a
+//! handler that ignores every hook ([`NoopHandler`]): it builds no view of an
+//! element or an attribute and no [`SchemaInfo`], has an attribute and the
+//! text of a leaf element checked in their lexical form where the run itself
+//! reads no value, and validates the text of `<e>text</e>` and ends the
+//! element in one step. The sink receives the same diagnostics and the
+//! [`DriveOutcome`] is the same.
 //!
 //! Namespace scoping (xmlns push/pop), `xsi:type`/`xsi:nil` discovery, and
 //! [`NamespaceContextSnapshot`] construction are handled internally so the
-//! caller does not have to.
+//! caller does not have to. The names of the document are interned in the
+//! name table of the schema set the runtime was built on, which is the set
+//! to pass as `schema_set`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::BufRead;
 
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesStart, BytesText, Event};
 use thiserror::Error;
 
+use crate::ids::NameId;
 use crate::namespace::context::NamespaceContextSnapshot;
-use crate::namespace::table::{XML_NAMESPACE, XSI_NAMESPACE};
+use crate::namespace::table::{well_known, XML_NAMESPACE, XSI_NAMESPACE};
 use crate::schema::SchemaSet;
 use crate::validation::errors::ValidationError;
 use crate::validation::info::{SchemaInfo, SchemaValidity};
 use crate::validation::runtime::ValidationRuntime;
 use crate::validation::validator::ValidationSink;
 use crate::xml::reader::{
-    AttrKind, AttrSpan, NextEvent, Recheck, SliceWfReader, WfError, WfReader,
+    AttrKind, AttrSpan, NextEvent, ReadEvent, Recheck, SliceWfReader, WfError, WfReader,
 };
 use crate::xml::{LimitExceeded, NotWellFormed};
 use crate::xml_entity::resolve_general_ref;
 
-/// The in-scope namespace bindings while streaming: prefix bytes → stack of
-/// URIs (top = current binding). Keyed `ahash` — prefixes come from the
-/// instance, and the lookup runs for every prefixed name.
-type PrefixMap = HashMap<Vec<u8>, Vec<String>, ahash::RandomState>;
+/// One namespace binding: the namespace name and its interned id (`None` for
+/// the empty name, which undeclares).
+type NsBinding = (String, Option<NameId>);
+
+/// Prefix bytes → the stack of its bindings, the one in scope on top. Keyed
+/// `ahash`: prefixes come from the instance. The lookup runs for prefixed
+/// names only; the default namespace is in `NsState::default_ns`.
+type PrefixMap = HashMap<Vec<u8>, Vec<NsBinding>, ahash::RandomState>;
 
 // ── Public types ──────────────────────────────────────────────────────────
 
@@ -529,9 +545,11 @@ where
     R: BufRead,
     S: ValidationSink,
 {
+    let xml_reader = WfReader::new(reader, runtime.parse_limits(), false);
     let mut handler = NoopHandler;
-    let outcome = drive_quick_xml_with_in(reader, runtime, schema_set, &mut handler, buf)
-        .map_err(layer_1_error)?;
+    let outcome =
+        drive_events::<_, _, _, _, true>(xml_reader, runtime, schema_set, &mut handler, buf)
+            .map_err(layer_1_error)?;
     runtime.end_validation().map_err(DriveError::Validation)?;
     Ok(outcome)
 }
@@ -584,9 +602,12 @@ pub fn drive_quick_xml_bytes<S>(
 where
     S: ValidationSink,
 {
+    let xml_reader = SliceWfReader::from_slice(input, runtime.parse_limits(), false);
+    let mut buf = Vec::new();
     let mut handler = NoopHandler;
-    let outcome = drive_quick_xml_with_bytes(input, runtime, schema_set, &mut handler)
-        .map_err(layer_1_error)?;
+    let outcome =
+        drive_events::<_, _, _, _, true>(xml_reader, runtime, schema_set, &mut handler, &mut buf)
+            .map_err(layer_1_error)?;
     runtime.end_validation().map_err(DriveError::Validation)?;
     Ok(outcome)
 }
@@ -641,7 +662,7 @@ where
     H: ValidationEventHandler,
 {
     let xml_reader = WfReader::new(reader, runtime.parse_limits(), false);
-    drive_events(xml_reader, runtime, schema_set, handler, buf)
+    drive_events::<_, _, _, _, false>(xml_reader, runtime, schema_set, handler, buf)
 }
 
 /// [`drive_quick_xml_with`] for a document that is in memory as a whole: the
@@ -713,14 +734,23 @@ where
     let xml_reader = SliceWfReader::from_slice(input, runtime.parse_limits(), false);
     // Not written to: the events borrow `input`.
     let mut buf = Vec::new();
-    drive_events(xml_reader, runtime, schema_set, handler, &mut buf)
+    drive_events::<_, _, _, _, false>(xml_reader, runtime, schema_set, handler, &mut buf)
 }
 
 /// The drivers' loop, over either source of the well-formedness layer.
-fn drive_events<'i, B, W, S, H>(
+///
+/// `NOOP` is true for layer 1, whose handler ignores every hook and takes no
+/// value (`handler` is then a [`NoopHandler`] and is not called). The loop
+/// then builds no view, no list of declarations and no `SchemaInfo`; goes
+/// through the runtime's verdict steps for the element start, the attributes
+/// and the end of the attributes; validates the text of `<e>text</e>` and
+/// ends the element in one step; and passes over comments, processing
+/// instructions and the XML declaration. The run reports the same either
+/// way.
+fn drive_events<'i, B, W, S, H, const NOOP: bool>(
     mut xml_reader: WfReader<B, W>,
     runtime: &mut ValidationRuntime<'_, S>,
-    schema_set: &SchemaSet,
+    _schema_set: &SchemaSet,
     handler: &mut H,
     buf: &mut Vec<u8>,
 ) -> Result<DriveOutcome, DriveWithError<H::Error>>
@@ -730,56 +760,52 @@ where
     S: ValidationSink,
     H: ValidationEventHandler,
 {
+    // The names are interned in the schema set the runtime validates against,
+    // whatever set the caller passed: a `NameId` of another set's table would
+    // name something else in the runtime's.
+    let schema_set = runtime.schema_set();
     // Every check of the shared well-formedness layer, and the run's parse
     // limits, hold for an event before it reaches this loop.
-
-    // prefix bytes -> stack of URI strings (top-of-stack = current binding)
-    let mut prefix_map = PrefixMap::default();
-    // Always-in-scope xml prefix (XML Namespaces §3).
-    prefix_map
-        .entry(b"xml".to_vec())
-        .or_default()
-        .push(XML_NAMESPACE.to_string());
-    // Default-namespace seed; explicit declarations overwrite the top-of-stack.
-    prefix_map
-        .entry(Vec::new())
-        .or_default()
-        .push(String::new());
-
-    // Per-element list of prefixes that need popping at end-of-element.
-    let mut scope_stack: Vec<Vec<Vec<u8>>> = Vec::new();
-    // The bindings in scope as the runtime's snapshot; `None` once a scope
-    // that declares namespaces is pushed or popped (`build_ns_context`).
-    let mut ns_snapshot: Option<NamespaceContextSnapshot> = None;
+    let mut ns = NsState::new();
+    let mut name_cache = LocalNameCache::new();
 
     let mut depth: usize = 0;
     let mut max_depth: usize = 0;
     let mut root_validity: Option<SchemaValidity> = None;
     // Character data is reported in pieces: a run containing `&amp;` arrives as
-    // Text / GeneralRef / Text. Collect a whole run here so it is classified and
-    // validated as one chunk, the way a single unsplit text event would be.
-    let mut pending_text = String::new();
+    // Text / GeneralRef / Text. A whole run is collected here so it is
+    // classified and validated as one chunk, the way a single unsplit text
+    // event would be. A run that is one text event of a slice source, with
+    // nothing to normalize, is kept as that slice of the input; any other
+    // is copied together (`PendingText`).
+    let mut pending_text = PendingText::new();
 
     // The reader clears the buffer itself before each read.
     buf.clear();
 
     // Asked once: whether element ends go through the runtime's value path
     // and defaulted attributes come with their typed values.
-    let wants_values = handler.wants_typed_values();
+    let wants_values = !NOOP && handler.wants_typed_values();
 
     // The events are taken apart by value: each arm then drops only the
     // payload it holds, which the compiler sees whole. Matched by reference,
     // the whole `Result<Event, _>` was dropped after every event, through a
     // drop function that the release build did not always inline.
     loop {
-        let event = xml_reader.next_event(buf);
-        let event_start = xml_reader.event_start() as usize;
-        let event = match event {
+        let read_event = xml_reader.next_read_event(buf);
+        // Where the event starts: for the offset hooks, which layer 1 has
+        // none of.
+        let event_start = if NOOP {
+            0
+        } else {
+            xml_reader.event_start() as usize
+        };
+        let read_event = match read_event {
             Ok(event) => event,
             Err(e) => {
                 // The text gathered so far is validated before the error, as
                 // before any other event.
-                flush_text_run(&mut pending_text, runtime, handler)?;
+                flush_text_run::<_, _, NOOP>(&mut pending_text, runtime, handler)?;
                 return Err(drive_error(e));
             }
         };
@@ -787,27 +813,73 @@ where
         // A run of character data containing `&amp;` or `&#65;` is reported as
         // Text / GeneralRef / Text, so gather the whole run before validating
         // it — splitting it would classify the pieces separately and report a
-        // single ill-placed run more than once.
-        let event = match event {
-            Event::Text(e) if depth > 0 => {
-                // XML 1.0 / 1.1 line-end normalization (§2.11).
-                pending_text.push_str(&e.xml_content(xml_reader.quick_xml_version()));
+        // single ill-placed run more than once. A text event of a slice
+        // source borrows the input, not `buf`, so it can be kept across the
+        // next read.
+        let event = match read_event {
+            ReadEvent::Input(Event::Text(e)) if depth > 0 => {
+                pending_text.push_input_text(e, xml_reader.quick_xml_version());
                 continue;
             }
-            Event::GeneralRef(e) if depth > 0 => {
-                pending_text.push_str(
-                    &resolve_general_ref(&e)
-                        .map_err(|e| drive_error(xml_reader.recheck().decoding(e)))?,
-                );
+            ReadEvent::Buffered(Event::Text(e)) if depth > 0 => {
+                pending_text.push_buffered_text(e, xml_reader.quick_xml_version());
                 continue;
             }
-            event => event,
+            ReadEvent::Input(Event::GeneralRef(e)) | ReadEvent::Buffered(Event::GeneralRef(e))
+                if depth > 0 =>
+            {
+                let resolved = resolve_general_ref(&e)
+                    .map_err(|e| drive_error(xml_reader.recheck().decoding(e)))?;
+                pending_text.push_str(&resolved);
+                continue;
+            }
+            ReadEvent::Input(event) => event,
+            ReadEvent::Buffered(event) => event,
         };
-        flush_text_run(&mut pending_text, runtime, handler)?;
+
+        if let Event::End(_end) = event {
+            if NOOP {
+                // Layer 1: the text before the end tag and the end of the
+                // element in one step of the runtime, which does not copy the
+                // text of a valid leaf element of a simple type.
+                let end_validity = if let Some((text, all_ws)) = pending_text.as_slice() {
+                    let (validity, _) = runtime.validate_text_and_end_element_verdict(text, all_ws);
+                    pending_text.clear();
+                    validity
+                } else {
+                    runtime.validate_end_element_verdict().0
+                };
+                if depth == 1 {
+                    root_validity = Some(end_validity);
+                }
+                ns.pop_if_declared(depth);
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+
+            // Layer 2: the text is validated before `on_text` sees it, so
+            // its diagnostics are reported even when the hook fails.
+            flush_text_run::<_, _, false>(&mut pending_text, runtime, handler)?;
+            let end_validity = close_element::<_, _, _, _, false>(
+                runtime,
+                handler,
+                wants_values,
+                depth,
+                &xml_reader,
+            )?;
+            if depth == 1 {
+                root_validity = Some(end_validity);
+            }
+            ns.pop_if_declared(depth);
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+
+        flush_text_run::<_, _, NOOP>(&mut pending_text, runtime, handler)?;
 
         match event {
             Event::Start(e) => {
-                handle_start_or_empty(
+                handle_start_or_empty::<_, _, _, _, NOOP>(
                     &e,
                     false,
                     event_start,
@@ -816,16 +888,15 @@ where
                     schema_set,
                     handler,
                     wants_values,
-                    &mut prefix_map,
-                    &mut scope_stack,
-                    &mut ns_snapshot,
+                    &mut ns,
+                    &mut name_cache,
                     &mut depth,
                     &mut max_depth,
                     &mut root_validity,
                 )?;
             }
             Event::Empty(e) => {
-                handle_start_or_empty(
+                handle_start_or_empty::<_, _, _, _, NOOP>(
                     &e,
                     true,
                     event_start,
@@ -834,30 +905,23 @@ where
                     schema_set,
                     handler,
                     wants_values,
-                    &mut prefix_map,
-                    &mut scope_stack,
-                    &mut ns_snapshot,
+                    &mut ns,
+                    &mut name_cache,
                     &mut depth,
                     &mut max_depth,
                     &mut root_validity,
                 )?;
             }
-            Event::End(_end) => {
-                let end_pos = xml_reader.buffer_position() as usize;
-                let end_validity = close_element(runtime, handler, wants_values, depth, end_pos)?;
-                if depth == 1 {
-                    root_validity = Some(end_validity);
-                }
-                pop_xmlns_scope(&mut prefix_map, &mut scope_stack, &mut ns_snapshot);
-                depth = depth.saturating_sub(1);
-            }
+            Event::End(_) => unreachable!("handled above"),
             Event::CData(e) if depth > 0 => {
                 // XML 1.0 / 1.1 line-end normalization (§2.11), as for text.
                 let s = crate::xml::reader::cdata_content(&e, xml_reader.quick_xml_version());
                 runtime.validate_text(&s);
-                handler
-                    .on_text(TextKind::CData, &s)
-                    .map_err(DriveWithError::Hook)?;
+                if !NOOP {
+                    handler
+                        .on_text(TextKind::CData, &s)
+                        .map_err(DriveWithError::Hook)?;
+                }
             }
             Event::Text(_) | Event::GeneralRef(_) | Event::CData(_) => {
                 // Outside any element: white space (the reader refuses
@@ -865,35 +929,45 @@ where
                 // nor handler.
             }
             Event::Comment(e) => {
-                handler.on_comment(&e).map_err(DriveWithError::Hook)?;
+                if !NOOP {
+                    handler.on_comment(&e).map_err(DriveWithError::Hook)?;
+                }
             }
             Event::PI(e) => {
-                let (target, data) = parse_pi_content(&e);
-                handler
-                    .on_processing_instruction(target, data)
-                    .map_err(DriveWithError::Hook)?;
+                if !NOOP {
+                    let (target, data) = parse_pi_content(&e);
+                    handler
+                        .on_processing_instruction(target, data)
+                        .map_err(DriveWithError::Hook)?;
+                }
             }
             Event::DocType(e) => {
                 // In the prolog (the reader refuses one anywhere else). The
                 // keyword is checked on the markup before the hook sees it.
-                let text = String::from(&*e);
-                xml_reader.confirm_doctype(buf).map_err(drive_error)?;
-                let name_end = text
-                    .find([' ', '\t', '\n', '\r', '['])
-                    .unwrap_or(text.len());
-                handler
-                    .on_doctype(DoctypeView {
-                        name: &text[..name_end],
-                        text: &text,
-                        byte_pos: event_start,
-                    })
-                    .map_err(DriveWithError::Hook)?;
+                if NOOP {
+                    xml_reader.confirm_doctype(buf).map_err(drive_error)?;
+                } else {
+                    let text = String::from(&*e);
+                    xml_reader.confirm_doctype(buf).map_err(drive_error)?;
+                    let name_end = text
+                        .find([' ', '\t', '\n', '\r', '['])
+                        .unwrap_or(text.len());
+                    handler
+                        .on_doctype(DoctypeView {
+                            name: &text[..name_end],
+                            text: &text,
+                            byte_pos: event_start,
+                        })
+                        .map_err(DriveWithError::Hook)?;
+                }
             }
             Event::Decl(_) => {
-                if let Some(declaration) = xml_reader.declaration() {
-                    handler
-                        .on_xml_declaration(&declaration.to_declaration())
-                        .map_err(DriveWithError::Hook)?;
+                if !NOOP {
+                    if let Some(declaration) = xml_reader.declaration() {
+                        handler
+                            .on_xml_declaration(&declaration.to_declaration())
+                            .map_err(DriveWithError::Hook)?;
+                    }
                 }
             }
             Event::Eof => {
@@ -915,6 +989,394 @@ where
 
 // ── Internals ─────────────────────────────────────────────────────────────
 
+/// The slots of a [`LocalNameCache`]; a power of two.
+const NAME_CACHE_SIZE: usize = 128;
+const NAME_CACHE_MASK: usize = NAME_CACHE_SIZE - 1;
+
+/// The local names a run met last, with their ids: a direct-mapped cache in
+/// front of the schema set's name table, on the stack. A name that is in its
+/// slot costs one comparison, with no borrow of the table and no hashing of
+/// the whole name; any other is interned as before and takes the slot. Each
+/// slot holds the table's own copy of the name, which lives as long as the
+/// schema set, so the cache allocates nothing.
+struct LocalNameCache<'s> {
+    slots: [(&'s str, NameId); NAME_CACHE_SIZE],
+}
+
+impl<'s> LocalNameCache<'s> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: [("", well_known::EMPTY); NAME_CACHE_SIZE],
+        }
+    }
+
+    /// The id of `name` in `schema_set`'s name table, interning it there if
+    /// it is new.
+    #[inline]
+    fn get_or_add(&mut self, name: &str, schema_set: &'s SchemaSet) -> NameId {
+        // The slot: a few bytes of the name and its length. The slot's name
+        // is compared whole, so a collision only costs the table lookup.
+        let b = name.as_bytes();
+        let len = b.len();
+        let h = if len == 0 {
+            0usize
+        } else {
+            let first = b[0] as usize;
+            let second = b[1.min(len - 1)] as usize;
+            let mid = b[len >> 1] as usize;
+            let last = b[len - 1] as usize;
+            (first
+                .wrapping_mul(31)
+                .wrapping_add(second)
+                .wrapping_mul(31)
+                .wrapping_add(mid)
+                .wrapping_mul(31)
+                .wrapping_add(last)
+                .wrapping_add(len.wrapping_mul(17)))
+                & NAME_CACHE_MASK
+        };
+        let slot = &mut self.slots[h];
+        if slot.0 == name {
+            return slot.1;
+        }
+        let id = schema_set.name_table.add(name);
+        *slot = (schema_set.name_table.resolve_ref(id), id);
+        id
+    }
+}
+
+/// One pass over the bytes of a text event: whether it has a `\r` (the only
+/// character the line-end normalization of XML 1.0 changes, §2.11), and
+/// whether it is XML white space only (`' '`, `'\t'`, `'\n'`, `'\r'`).
+#[inline]
+fn scan_text_bytes(b: &[u8]) -> (bool, bool) {
+    let mut has_cr = false;
+    let mut all_ws = true;
+    for &x in b {
+        has_cr |= x == b'\r';
+        all_ws &= matches!(x, b' ' | b'\t' | b'\n' | b'\r');
+    }
+    (has_cr, all_ws)
+}
+
+/// Where the run of character data gathered so far is, and whether it is
+/// XML white space only.
+#[derive(Clone, Copy)]
+enum PendingTextState<'i> {
+    Empty,
+    /// One text event of a slice source that needs no normalization: the
+    /// bytes of the input themselves.
+    Borrowed {
+        text: &'i str,
+        all_ws: bool,
+    },
+    /// Copied together in `PendingText::owned`: more than one piece, a piece
+    /// read through a buffer, or a piece whose line ends were normalized.
+    Owned {
+        all_ws: bool,
+    },
+}
+
+/// The run of character data before the next markup that ends it. Never an
+/// empty run: `as_slice` is `None` until something was pushed.
+struct PendingText<'i> {
+    state: PendingTextState<'i>,
+    /// Kept between runs for its capacity.
+    owned: String,
+}
+
+impl<'i> PendingText<'i> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            state: PendingTextState::Empty,
+            owned: String::new(),
+        }
+    }
+
+    /// The run and whether it is white space only; `None` if there is none.
+    #[inline]
+    fn as_slice(&self) -> Option<(&str, bool)> {
+        match self.state {
+            PendingTextState::Empty => None,
+            PendingTextState::Borrowed { text, all_ws } => Some((text, all_ws)),
+            PendingTextState::Owned { all_ws } => Some((&self.owned, all_ws)),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if matches!(self.state, PendingTextState::Owned { .. }) {
+            self.owned.clear();
+        }
+        self.state = PendingTextState::Empty;
+    }
+
+    /// A text event of a slice source. XML 1.0 / 1.1 line-end normalization
+    /// (§2.11) is applied where it can change the text: to a text with a
+    /// `\r`, and to any text of an XML 1.1 document (which also normalizes
+    /// U+0085 and U+2028).
+    #[inline]
+    fn push_input_text(&mut self, e: BytesText<'i>, version: quick_xml::XmlVersion) {
+        if e.is_empty() {
+            return;
+        }
+        let (has_cr, all_ws) = scan_text_bytes(e.as_bytes());
+        if !has_cr && version != quick_xml::XmlVersion::Explicit1_1 {
+            let inner = e.into_inner();
+            if matches!(self.state, PendingTextState::Empty) {
+                if let Cow::Borrowed(s) = inner {
+                    self.state = PendingTextState::Borrowed { text: s, all_ws };
+                    return;
+                }
+            }
+            self.append_str(&inner, all_ws);
+        } else {
+            let norm = e.xml_content(version);
+            let norm_ws = crate::validation::is_xml_white_space(&norm);
+            self.append_str(&norm, norm_ws);
+        }
+    }
+
+    /// A text event read through a buffer, which the next read overwrites:
+    /// always copied. Normalized as [`push_input_text`](Self::push_input_text)
+    /// does.
+    #[inline]
+    fn push_buffered_text(&mut self, e: BytesText<'_>, version: quick_xml::XmlVersion) {
+        if e.is_empty() {
+            return;
+        }
+        let (has_cr, all_ws) = scan_text_bytes(e.as_bytes());
+        if !has_cr && version != quick_xml::XmlVersion::Explicit1_1 {
+            let inner = e.into_inner();
+            self.append_str(&inner, all_ws);
+        } else {
+            let norm = e.xml_content(version);
+            let norm_ws = crate::validation::is_xml_white_space(&norm);
+            self.append_str(&norm, norm_ws);
+        }
+    }
+
+    /// The replacement text of a character or entity reference.
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let s_ws = crate::validation::is_xml_white_space(s);
+        self.append_str(s, s_ws);
+    }
+
+    fn append_str(&mut self, s: &str, s_ws: bool) {
+        let combined_ws = match self.state {
+            PendingTextState::Empty => {
+                self.owned.clear();
+                s_ws
+            }
+            PendingTextState::Borrowed { text, all_ws } => {
+                self.owned.clear();
+                self.owned.push_str(text);
+                all_ws && s_ws
+            }
+            PendingTextState::Owned { all_ws } => all_ws && s_ws,
+        };
+        self.owned.push_str(s);
+        self.state = PendingTextState::Owned {
+            all_ws: combined_ws,
+        };
+    }
+}
+
+/// The namespace bindings in scope during one run.
+///
+/// - Nothing is allocated before the document declares a namespace.
+/// - Each binding keeps the id of its namespace name, interned once when the
+///   declaration is read and not again for each element or attribute.
+/// - `scope_stack` has an entry only for an element that declares bindings
+///   (with its depth), so an element that declares none pushes and pops
+///   nothing.
+/// - `xsi_bound_count` counts the prefixes in scope that are bound to the
+///   `xsi` namespace: while there is none, no attribute can be `xsi:type` or
+///   `xsi:nil`, and the attributes are not searched for them.
+struct NsState {
+    prefix_map: PrefixMap,
+    default_ns: Vec<NsBinding>,
+    scope_stack: Vec<(usize, Vec<Vec<u8>>)>,
+    /// The bindings in scope as the runtime takes them, as of the last
+    /// [`refresh_snapshot`](Self::refresh_snapshot).
+    snapshot: NamespaceContextSnapshot,
+    /// Set when a scope that declares bindings is pushed or popped.
+    snapshot_stale: bool,
+    xsi_bound_count: usize,
+}
+
+impl NsState {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            prefix_map: PrefixMap::default(),
+            default_ns: Vec::new(),
+            scope_stack: Vec::new(),
+            snapshot: NamespaceContextSnapshot::default(),
+            snapshot_stale: false,
+            xsi_bound_count: 0,
+        }
+    }
+
+    #[inline]
+    fn current_default_ns(&self) -> (&str, Option<NameId>) {
+        match self.default_ns.last() {
+            Some((uri, id)) => (uri.as_str(), *id),
+            None => ("", None),
+        }
+    }
+
+    #[inline]
+    fn has_xsi_binding(&self) -> bool {
+        self.xsi_bound_count > 0
+    }
+
+    #[inline]
+    fn resolve_prefix(&self, prefix: &[u8]) -> Option<(&str, Option<NameId>)> {
+        if prefix == b"xml" {
+            return Some((XML_NAMESPACE, Some(well_known::XML_NAMESPACE)));
+        }
+        self.prefix_map
+            .get(prefix)
+            .and_then(|stack| stack.last())
+            .filter(|(uri, _)| !uri.is_empty())
+            .map(|(uri, id)| (uri.as_str(), *id))
+    }
+
+    /// Pushes the bindings the start tag declares, for a tag that has
+    /// namespace declarations. Returns them as (prefix, namespace name) for
+    /// the handler's view; layer 1 (`NOOP`) has no view and gets an empty
+    /// list.
+    fn push_scope<E, const NOOP: bool>(
+        &mut self,
+        tag: &str,
+        spans: &[AttrSpan],
+        version: quick_xml::XmlVersion,
+        at: Recheck,
+        depth: usize,
+        schema_set: &SchemaSet,
+    ) -> Result<Vec<(String, String)>, DriveWithError<E>> {
+        let mut declared: Vec<Vec<u8>> = Vec::new();
+        let mut decls_owned: Vec<(String, String)> = Vec::new();
+
+        for span in spans {
+            if span.kind == AttrKind::Attribute {
+                continue;
+            }
+            let prefix_str = span.prefix_in(tag).ok_or_else(|| drive_error(at.utf8()))?;
+            let prefix_bytes = prefix_str.as_bytes();
+            let uri = span
+                .value_in(tag, version)
+                .map_err(|e| drive_error(at.decoding(e)))?
+                .into_owned();
+            let ns_id = if uri.is_empty() {
+                None
+            } else {
+                Some(schema_set.name_table.add(&uri))
+            };
+            if prefix_bytes.is_empty() {
+                if !NOOP {
+                    decls_owned.push((String::new(), uri.clone()));
+                }
+                self.default_ns.push((uri, ns_id));
+                declared.push(Vec::new());
+            } else {
+                if uri == XSI_NAMESPACE {
+                    self.xsi_bound_count += 1;
+                }
+                if !NOOP {
+                    decls_owned.push((prefix_str.to_string(), uri.clone()));
+                }
+                self.prefix_map
+                    .entry(prefix_bytes.to_vec())
+                    .or_default()
+                    .push((uri, ns_id));
+                declared.push(prefix_bytes.to_vec());
+            }
+        }
+
+        if !declared.is_empty() {
+            self.scope_stack.push((depth, declared));
+            self.snapshot_stale = true;
+        }
+        Ok(decls_owned)
+    }
+
+    #[inline(always)]
+    fn pop_if_declared(&mut self, depth: usize) {
+        if self.scope_stack.last().is_some_and(|(d, _)| *d == depth) {
+            self.pop_declared();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_declared(&mut self) {
+        if let Some((_, declared)) = self.scope_stack.pop() {
+            self.snapshot_stale = true;
+            for prefix in declared {
+                if prefix.is_empty() {
+                    self.default_ns.pop();
+                } else if let Some(stack) = self.prefix_map.get_mut(&prefix) {
+                    if let Some((uri, _)) = stack.pop() {
+                        if uri == XSI_NAMESPACE {
+                            self.xsi_bound_count -= 1;
+                        }
+                    }
+                    if stack.is_empty() {
+                        self.prefix_map.remove(&prefix);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Brings [`snapshot`](Self::snapshot) up to date with the bindings in
+    /// scope. The snapshot is rebuilt only after a scope that declares
+    /// bindings was pushed or popped.
+    #[inline]
+    fn refresh_snapshot(&mut self, schema_set: &SchemaSet) {
+        if self.snapshot_stale {
+            self.rebuild_snapshot(schema_set);
+        }
+    }
+
+    /// The bindings in scope, as of the last
+    /// [`refresh_snapshot`](Self::refresh_snapshot).
+    #[inline]
+    fn snapshot(&self) -> &NamespaceContextSnapshot {
+        &self.snapshot
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_snapshot(&mut self, schema_set: &SchemaSet) {
+        self.snapshot.default_ns = self.current_default_ns().1;
+        self.snapshot.bindings.clear();
+        for (prefix_bytes, stack) in &self.prefix_map {
+            // A prefix bound to the empty name is undeclared (Namespaces in
+            // XML 1.1 §5): it is not in scope.
+            let Some((_, Some(uri_id))) = stack.last() else {
+                continue;
+            };
+            if let Ok(prefix_str) = std::str::from_utf8(prefix_bytes) {
+                if prefix_str == "xml" || prefix_str == "xmlns" {
+                    continue;
+                }
+                let prefix_id = schema_set.name_table.add(prefix_str);
+                self.snapshot.bindings.push((prefix_id, *uri_id));
+            }
+        }
+        self.snapshot_stale = false;
+    }
+}
+
 /// The driver's error for an error of the well-formedness layer.
 fn drive_error<E>(e: WfError) -> DriveWithError<E> {
     match e {
@@ -928,12 +1390,15 @@ fn drive_error<E>(e: WfError) -> DriveWithError<E> {
 ///
 /// Runs of XML white space only go through the whitespace path, which
 /// element-only content models ignore; anything else is character content.
+/// The run was classified while it was gathered. Layer 1 (`NOOP`) has no
+/// text hook.
 // Inlined into each instance of the loop (`drive_events` runs once per
-// source): with two callers LLVM would keep these out of line, which costs the
-// buffered path about 2 % of its instructions on many small elements.
+// source and layer): with several callers LLVM would keep these out of line,
+// which costs the buffered path about 2 % of its instructions on many small
+// elements.
 #[inline(always)]
-fn flush_text_run<S, H>(
-    pending: &mut String,
+fn flush_text_run<S, H, const NOOP: bool>(
+    pending: &mut PendingText<'_>,
     runtime: &mut ValidationRuntime<'_, S>,
     handler: &mut H,
 ) -> Result<(), DriveWithError<H::Error>>
@@ -941,35 +1406,38 @@ where
     S: ValidationSink,
     H: ValidationEventHandler,
 {
-    if pending.is_empty() {
+    let Some((text, all_ws)) = pending.as_slice() else {
         return Ok(());
-    }
+    };
 
-    let kind = if crate::validation::is_xml_white_space(pending) {
-        runtime.validate_whitespace(pending);
+    let kind = if all_ws {
+        runtime.validate_whitespace_known(text);
         TextKind::Whitespace
     } else {
-        runtime.validate_text(pending);
+        runtime.validate_text_known(text, true);
         TextKind::Character
     };
-    let result = handler.on_text(kind, pending).map_err(DriveWithError::Hook);
+    let result = if NOOP {
+        Ok(())
+    } else {
+        handler.on_text(kind, text).map_err(DriveWithError::Hook)
+    };
     pending.clear();
     result
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_start_or_empty<R, W, S, H>(
+fn handle_start_or_empty<'s, R, W, S, H, const NOOP: bool>(
     e: &BytesStart<'_>,
     is_empty: bool,
     event_start: usize,
     xml_reader: &WfReader<R, W>,
     runtime: &mut ValidationRuntime<'_, S>,
-    schema_set: &SchemaSet,
+    schema_set: &'s SchemaSet,
     handler: &mut H,
     wants_values: bool,
-    prefix_map: &mut PrefixMap,
-    scope_stack: &mut Vec<Vec<Vec<u8>>>,
-    ns_snapshot: &mut Option<NamespaceContextSnapshot>,
+    ns: &mut NsState,
+    name_cache: &mut LocalNameCache<'s>,
     depth: &mut usize,
     max_depth: &mut usize,
     root_validity: &mut Option<SchemaValidity>,
@@ -984,158 +1452,223 @@ where
         *max_depth = *depth;
     }
 
-    // 1. Push xmlns scope, collect declarations as (prefix_string, uri_string).
-    // The tag's attributes, as the reader found them while checking it.
-    let tag = e.as_bytes();
+    let tag: &str = e;
     let spans = xml_reader.attributes();
+    let decl_count = xml_reader.namespace_declarations();
     let version = xml_reader.quick_xml_version();
     // The reader checked the tag (UTF-8, bound prefixes, references): `at`
     // reports what still fails as the refusal it is (see `Recheck`).
     let at = xml_reader.recheck();
 
-    let ns_decls_owned = match push_xmlns_scope(tag, spans, version, at, prefix_map, scope_stack) {
-        Ok(v) => v,
-        Err(err) => {
-            // Scope was not pushed, so just unwind depth.
-            *depth -= 1;
-            return Err(err);
-        }
-    };
-    if !ns_decls_owned.is_empty() {
-        *ns_snapshot = None;
-    }
-    let ns_decls: Vec<(&str, &str)> = ns_decls_owned
-        .iter()
-        .map(|(p, u)| (p.as_str(), u.as_str()))
-        .collect();
-
-    // 2. Resolve element name + scan xsi:type / xsi:nil.
-    // 2. Resolve element name (borrowed from the tag and the bindings) + scan
-    // xsi:type / xsi:nil.
-    let (local_name, namespace_uri, elem_prefix) = match resolve_element_qname(e, at, prefix_map) {
-        Ok(v) => v,
-        Err(err) => {
-            pop_xmlns_scope(prefix_map, scope_stack, ns_snapshot);
-            *depth -= 1;
-            return Err(err);
-        }
-    };
-    let (xsi_type, xsi_nil) = match scan_xsi_attributes(tag, spans, version, at, prefix_map) {
-        Ok(v) => v,
-        Err(err) => {
-            pop_xmlns_scope(prefix_map, scope_stack, ns_snapshot);
-            *depth -= 1;
-            return Err(err);
-        }
-    };
-    if ns_snapshot.is_none() {
-        *ns_snapshot = Some(build_ns_context(prefix_map, schema_set));
-    }
-    let ns_ctx = ns_snapshot.as_ref().expect("built above");
-
-    let view = ElementStartView {
-        local_name,
-        namespace_uri,
-        prefix: elem_prefix,
-        xsi_type: xsi_type.as_deref(),
-        xsi_nil: xsi_nil.as_deref(),
-        ns_context: ns_ctx,
-        namespace_decls: &ns_decls,
-        is_empty,
-    };
-
-    // 3. Spans + before_element.
-    if let Err(err) = handler.on_element_start_offset(event_start) {
-        pop_xmlns_scope(prefix_map, scope_stack, ns_snapshot);
-        *depth -= 1;
-        return Err(DriveWithError::Hook(err));
-    }
-    if let Err(err) = handler.before_element(view) {
-        pop_xmlns_scope(prefix_map, scope_stack, ns_snapshot);
-        *depth -= 1;
-        return Err(DriveWithError::Hook(err));
-    }
-
-    // 4. Element validation + after_element.
-    let info = runtime.validate_element(
-        local_name,
-        namespace_uri,
-        xsi_type.as_deref(),
-        xsi_nil.as_deref(),
-        ns_ctx,
-    );
-    handler
-        .after_element(view, &info)
-        .map_err(DriveWithError::Hook)?;
-
-    // 5. Attributes.
-    for span in spans {
-        if span.kind != AttrKind::Attribute {
-            continue;
-        }
-        let prefix_bytes = span.prefix(tag);
-        let utf8 = |_| drive_error(at.utf8());
-        let attr_local = std::str::from_utf8(span.local(tag)).map_err(utf8)?;
-        let attr_prefix = std::str::from_utf8(prefix_bytes).map_err(utf8)?;
-        let attr_ns: &str = if prefix_bytes.is_empty() {
-            ""
-        } else {
-            match prefix_map.get(prefix_bytes).and_then(|stack| stack.last()) {
-                Some(uri) if !uri.is_empty() => uri,
-                _ => return Err(drive_error(at.unbound(prefix_bytes))),
+    // 1. Push the xmlns scope, for a tag that declares namespaces: the
+    // reader counted its declarations while it checked the tag.
+    let ns_decls_owned = if decl_count != 0 {
+        match ns.push_scope::<_, NOOP>(tag, spans, version, at, *depth, schema_set) {
+            Ok(v) => v,
+            Err(err) => {
+                *depth -= 1;
+                return Err(err);
             }
-        };
-        let value = span
-            .value(tag, version)
-            .map_err(|e| drive_error(at.decoding(e)))?;
+        }
+    } else {
+        Vec::new()
+    };
 
-        let av = AttributeView {
-            local_name: attr_local,
-            namespace_uri: attr_ns,
-            prefix: attr_prefix,
-            value: value.as_ref(),
-        };
-        handler.before_attribute(av).map_err(DriveWithError::Hook)?;
-        let skip =
-            attr_ns != XSI_NAMESPACE && handler.skip_attribute(av).map_err(DriveWithError::Hook)?;
-        let attr_info = if skip {
-            runtime.skip_attribute(attr_local, attr_ns, value.as_ref())
+    // 2. Resolve the element's QName, split at the colon the reader found
+    // while it scanned the name.
+    let raw_name = e.name().0;
+    let (elem_prefix, local_name) = match xml_reader.name_colon() {
+        Some(colon) => match (raw_name.get(..colon), raw_name.get(colon + 1..)) {
+            (Some(p), Some(l)) => (p, l),
+            _ => split_prefix_local(raw_name),
+        },
+        None => ("", raw_name),
+    };
+    let namespace_id = if elem_prefix.is_empty() {
+        ns.current_default_ns().1
+    } else {
+        match ns.resolve_prefix(elem_prefix.as_bytes()) {
+            Some((_, id)) => id,
+            None => {
+                ns.pop_if_declared(*depth);
+                *depth -= 1;
+                return Err(drive_error(at.unbound(elem_prefix.as_bytes())));
+            }
+        }
+    };
+    let local_id = name_cache.get_or_add(local_name, schema_set);
+
+    // 3. Look for xsi:type / xsi:nil, on a tag that has attributes other
+    // than declarations, while a prefix is bound to the xsi namespace.
+    let has_non_xmlns_attrs = spans.len() > decl_count;
+    let (xsi_type, xsi_nil) = if has_non_xmlns_attrs && ns.has_xsi_binding() {
+        match scan_xsi_attributes(tag, spans, version, at, ns) {
+            Ok(v) => v,
+            Err(err) => {
+                ns.pop_if_declared(*depth);
+                *depth -= 1;
+                return Err(err);
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    ns.refresh_snapshot(schema_set);
+    let ns_ctx = ns.snapshot();
+
+    if NOOP {
+        // Layer 1: the runtime's verdict steps, and no hook.
+        runtime.validate_element_by_id_novalue(
+            local_id,
+            namespace_id,
+            xsi_type.as_deref(),
+            xsi_nil.as_deref(),
+            ns_ctx,
+        );
+
+        if has_non_xmlns_attrs {
+            for span in spans {
+                if span.kind != AttrKind::Attribute {
+                    continue;
+                }
+                let attr_local = span.local_in(tag).ok_or_else(|| drive_error(at.utf8()))?;
+                let attr_prefix = span.prefix_in(tag).ok_or_else(|| drive_error(at.utf8()))?;
+                let attr_ns_id = if attr_prefix.is_empty() {
+                    None
+                } else {
+                    match ns.resolve_prefix(attr_prefix.as_bytes()) {
+                        Some((_, id)) => id,
+                        None => return Err(drive_error(at.unbound(attr_prefix.as_bytes()))),
+                    }
+                };
+                let value = span
+                    .value_in(tag, version)
+                    .map_err(|e| drive_error(at.decoding(e)))?;
+                let attr_local_id = name_cache.get_or_add(attr_local, schema_set);
+                runtime.validate_attribute_by_id_novalue(attr_local_id, attr_ns_id, value.as_ref());
+            }
+        }
+
+        runtime.validate_end_of_attributes_novalue();
+        #[cfg(feature = "xsd11")]
+        runtime.clear_deferred_attribute_results();
+    } else {
+        let ns_decls: Vec<(&str, &str)> = ns_decls_owned
+            .iter()
+            .map(|(p, u)| (p.as_str(), u.as_str()))
+            .collect();
+        let namespace_uri = if elem_prefix.is_empty() {
+            ns.current_default_ns().0
         } else {
-            runtime.validate_attribute(attr_local, attr_ns, value.as_ref())
+            ns.resolve_prefix(elem_prefix.as_bytes())
+                .map_or("", |(u, _)| u)
+        };
+
+        let view = ElementStartView {
+            local_name,
+            namespace_uri,
+            prefix: elem_prefix,
+            xsi_type: xsi_type.as_deref(),
+            xsi_nil: xsi_nil.as_deref(),
+            ns_context: ns_ctx,
+            namespace_decls: &ns_decls,
+            is_empty,
+        };
+
+        // Spans + before_element.
+        if let Err(err) = handler.on_element_start_offset(event_start) {
+            ns.pop_if_declared(*depth);
+            *depth -= 1;
+            return Err(DriveWithError::Hook(err));
+        }
+        if let Err(err) = handler.before_element(view) {
+            ns.pop_if_declared(*depth);
+            *depth -= 1;
+            return Err(DriveWithError::Hook(err));
+        }
+
+        // Element validation + after_element.
+        let info = runtime.validate_element_by_id(
+            local_id,
+            namespace_id,
+            xsi_type.as_deref(),
+            xsi_nil.as_deref(),
+            ns_ctx,
+        );
+        handler
+            .after_element(view, &info)
+            .map_err(DriveWithError::Hook)?;
+
+        // Attributes.
+        if has_non_xmlns_attrs {
+            for span in spans {
+                if span.kind != AttrKind::Attribute {
+                    continue;
+                }
+                let attr_local = span.local_in(tag).ok_or_else(|| drive_error(at.utf8()))?;
+                let attr_prefix = span.prefix_in(tag).ok_or_else(|| drive_error(at.utf8()))?;
+                let (attr_ns, attr_ns_id): (&str, Option<NameId>) = if attr_prefix.is_empty() {
+                    ("", None)
+                } else {
+                    match ns.resolve_prefix(attr_prefix.as_bytes()) {
+                        Some(pair) => pair,
+                        None => return Err(drive_error(at.unbound(attr_prefix.as_bytes()))),
+                    }
+                };
+                let value = span
+                    .value_in(tag, version)
+                    .map_err(|e| drive_error(at.decoding(e)))?;
+
+                let av = AttributeView {
+                    local_name: attr_local,
+                    namespace_uri: attr_ns,
+                    prefix: attr_prefix,
+                    value: value.as_ref(),
+                };
+                handler.before_attribute(av).map_err(DriveWithError::Hook)?;
+                let skip = attr_ns != XSI_NAMESPACE
+                    && handler.skip_attribute(av).map_err(DriveWithError::Hook)?;
+                let attr_info = if skip {
+                    runtime.skip_attribute(attr_local, attr_ns, value.as_ref())
+                } else {
+                    let attr_local_id = name_cache.get_or_add(attr_local, schema_set);
+                    runtime.validate_attribute_by_id(attr_local_id, attr_ns_id, value.as_ref())
+                };
+                handler
+                    .after_attribute(av, &attr_info)
+                    .map_err(DriveWithError::Hook)?;
+            }
+        }
+
+        // End-of-attributes.
+        let eoa_info = runtime.validate_end_of_attributes();
+        #[cfg(feature = "xsd11")]
+        let deferred = runtime.take_deferred_attribute_results();
+        let defaults = if wants_values {
+            runtime.take_default_attributes_typed()
+        } else {
+            runtime.take_default_attributes()
+        };
+        let eoa_view = EndOfAttributesView {
+            info: &eoa_info,
+            default_attributes: &defaults,
+            #[cfg(feature = "xsd11")]
+            deferred_attribute_results: &deferred,
         };
         handler
-            .after_attribute(av, &attr_info)
+            .after_end_of_attributes(eoa_view)
             .map_err(DriveWithError::Hook)?;
     }
 
-    // 6. End-of-attributes.
-    let eoa_info = runtime.validate_end_of_attributes();
-    #[cfg(feature = "xsd11")]
-    let deferred = runtime.take_deferred_attribute_results();
-    // With their typed values for a handler that asked for them.
-    let defaults = if wants_values {
-        runtime.take_default_attributes_typed()
-    } else {
-        runtime.take_default_attributes()
-    };
-    let eoa_view = EndOfAttributesView {
-        info: &eoa_info,
-        default_attributes: &defaults,
-        #[cfg(feature = "xsd11")]
-        deferred_attribute_results: &deferred,
-    };
-    handler
-        .after_end_of_attributes(eoa_view)
-        .map_err(DriveWithError::Hook)?;
-
-    // 7. For empty elements, close inline.
+    // For empty elements, close inline.
     if is_empty {
-        let end_pos = xml_reader.buffer_position() as usize;
-        let end_validity = close_element(runtime, handler, wants_values, *depth, end_pos)?;
+        let end_validity =
+            close_element::<_, _, _, _, NOOP>(runtime, handler, wants_values, *depth, xml_reader)?;
         if *depth == 1 {
             *root_validity = Some(end_validity);
         }
-        pop_xmlns_scope(prefix_map, scope_stack, ns_snapshot);
+        ns.pop_if_declared(*depth);
         *depth -= 1;
     }
 
@@ -1143,31 +1676,25 @@ where
 }
 
 /// End the open element, for `<e/>` and `</e>` alike: the runtime's end step,
-/// the handler's end hook, then its end offset `end_pos`. Returns the
-/// element's `[validity]`.
-///
-/// A handler that did not ask for typed values (`wants_values` = `false`, the
-/// default) receives only `[validity]` and `[validation attempted]`, so the
-/// element ends on the runtime's value-free path (no per-element
-/// `SchemaInfo`, no normalized value kept). One that asked gets the element's
-/// typed value and \[schema normalized value\] with them: the runtime ends the
-/// element on its value path and lends what it holds for the call
-/// (`ValidationRuntime::validate_end_element_with`).
-// Inlined into its two callers, as the helpers below are: `wants_values` is a
-// constant `false` for a handler that keeps the trait's default, which leaves
-// the first branch alone in the loop.
+/// the handler's end hook, then its end offset. Returns the element's
+/// `[validity]`. Layer 1 (`NOOP`) takes the verdict and calls no hook.
 #[inline(always)]
-fn close_element<S, H>(
+fn close_element<R, W, S, H, const NOOP: bool>(
     runtime: &mut ValidationRuntime<'_, S>,
     handler: &mut H,
     wants_values: bool,
     depth: usize,
-    end_pos: usize,
+    xml_reader: &WfReader<R, W>,
 ) -> Result<SchemaValidity, DriveWithError<H::Error>>
 where
+    R: BufRead,
     S: ValidationSink,
     H: ValidationEventHandler,
 {
+    if NOOP {
+        let (validity, _validation_attempted) = runtime.validate_end_element_verdict();
+        return Ok(validity);
+    }
     let end_validity = if !wants_values {
         let (validity, validation_attempted) = runtime.validate_end_element_verdict();
         let end = EndElementInfo {
@@ -1196,112 +1723,23 @@ where
             },
         )?
     };
+    let end_pos = xml_reader.buffer_position() as usize;
     handler
         .on_element_end_offset(end_pos)
         .map_err(DriveWithError::Hook)?;
     Ok(end_validity)
 }
 
-/// Collect xmlns / xmlns:* declarations of the tag into `prefix_map`.
-/// Returns the (prefix, uri) declarations so they can be exposed to handlers.
-// Inlined into each instance of the loop (`drive_events` runs once per
-// source): with two callers LLVM would keep these out of line, which costs the
-// buffered path about 2 % of its instructions on many small elements.
-#[inline(always)]
-fn push_xmlns_scope<E>(
-    tag: &[u8],
-    spans: &[AttrSpan],
-    version: quick_xml::XmlVersion,
-    at: Recheck,
-    prefix_map: &mut PrefixMap,
-    scope_stack: &mut Vec<Vec<Vec<u8>>>,
-) -> Result<Vec<(String, String)>, DriveWithError<E>> {
-    let mut declared: Vec<Vec<u8>> = Vec::new();
-    let mut decls_owned: Vec<(String, String)> = Vec::new();
-
-    for span in spans {
-        if span.kind == AttrKind::Attribute {
-            continue;
-        }
-        let prefix_bytes = span.prefix(tag);
-        let prefix_str = std::str::from_utf8(prefix_bytes)
-            .map_err(|_| drive_error(at.utf8()))?
-            .to_string();
-        let uri = span
-            .value(tag, version)
-            .map_err(|e| drive_error(at.decoding(e)))?
-            .into_owned();
-        prefix_map
-            .entry(prefix_bytes.to_vec())
-            .or_default()
-            .push(uri.clone());
-        declared.push(prefix_bytes.to_vec());
-        decls_owned.push((prefix_str, uri));
-    }
-
-    scope_stack.push(declared);
-    Ok(decls_owned)
-}
-
-/// Pop the bindings the innermost scope declared; a scope that declared any
-/// leaves `ns_snapshot` stale (`None`).
-fn pop_xmlns_scope(
-    prefix_map: &mut PrefixMap,
-    scope_stack: &mut Vec<Vec<Vec<u8>>>,
-    ns_snapshot: &mut Option<NamespaceContextSnapshot>,
-) {
-    if let Some(declared) = scope_stack.pop() {
-        if !declared.is_empty() {
-            *ns_snapshot = None;
-        }
-        for prefix in declared {
-            if let Some(stack) = prefix_map.get_mut(&prefix) {
-                stack.pop();
-                if stack.is_empty() {
-                    prefix_map.remove(&prefix);
-                }
-            }
-        }
-    }
-}
-
-/// The element's local name, namespace URI and prefix, borrowed from the tag
-/// and the bindings in scope.
-// Inlined into each instance of the loop (`drive_events` runs once per
-// source): with two callers LLVM would keep these out of line, which costs the
-// buffered path about 2 % of its instructions on many small elements.
-#[inline(always)]
-fn resolve_element_qname<'a, E>(
-    e: &'a BytesStart<'_>,
-    at: Recheck,
-    prefix_map: &'a PrefixMap,
-) -> Result<(&'a str, &'a str, &'a str), DriveWithError<E>> {
-    let (prefix, local) = split_prefix_local(e.name().0);
-    let prefix_bytes = prefix.as_bytes();
-    let namespace = if prefix_bytes.is_empty() {
-        prefix_map
-            .get(prefix_bytes)
-            .and_then(|stack| stack.last())
-            .map_or("", String::as_str)
-    } else {
-        match prefix_map.get(prefix_bytes).and_then(|stack| stack.last()) {
-            Some(uri) if !uri.is_empty() => uri.as_str(),
-            _ => return Err(drive_error(at.unbound(prefix_bytes))),
-        }
-    };
-    Ok((local, namespace, prefix))
-}
-
-// Inlined into each instance of the loop (`drive_events` runs once per
-// source): with two callers LLVM would keep these out of line, which costs the
-// buffered path about 2 % of its instructions on many small elements.
-#[inline(always)]
+/// The values of the tag's `xsi:type` and `xsi:nil` attributes, if it has
+/// them: the attributes whose prefix is bound to the xsi namespace.
+#[cold]
+#[inline(never)]
 fn scan_xsi_attributes<E>(
-    tag: &[u8],
+    tag: &str,
     spans: &[AttrSpan],
     version: quick_xml::XmlVersion,
     at: Recheck,
-    prefix_map: &PrefixMap,
+    ns: &NsState,
 ) -> Result<(Option<String>, Option<String>), DriveWithError<E>> {
     let mut xsi_type: Option<String> = None;
     let mut xsi_nil: Option<String> = None;
@@ -1309,29 +1747,28 @@ fn scan_xsi_attributes<E>(
         if span.kind != AttrKind::Attribute {
             continue;
         }
-        let prefix_bytes = span.prefix(tag);
-        if prefix_bytes.is_empty() {
+        let prefix = span.prefix_in(tag).ok_or_else(|| drive_error(at.utf8()))?;
+        if prefix.is_empty() {
             continue;
         }
-        let ns_uri = match prefix_map.get(prefix_bytes).and_then(|s| s.last()) {
-            Some(uri) => uri.as_str(),
-            None => continue,
+        let Some((ns_uri, _)) = ns.resolve_prefix(prefix.as_bytes()) else {
+            continue;
         };
         if ns_uri != XSI_NAMESPACE {
             continue;
         }
-        let local = std::str::from_utf8(span.local(tag)).map_err(|_| drive_error(at.utf8()))?;
+        let local = span.local_in(tag).ok_or_else(|| drive_error(at.utf8()))?;
         match local {
             "type" => {
                 xsi_type = Some(
-                    span.value(tag, version)
+                    span.value_in(tag, version)
                         .map_err(|e| drive_error(at.decoding(e)))?
                         .into_owned(),
                 )
             }
             "nil" => {
                 xsi_nil = Some(
-                    span.value(tag, version)
+                    span.value_in(tag, version)
                         .map_err(|e| drive_error(at.decoding(e)))?
                         .into_owned(),
                 )
@@ -1340,35 +1777,6 @@ fn scan_xsi_attributes<E>(
         }
     }
     Ok((xsi_type, xsi_nil))
-}
-
-fn build_ns_context(prefix_map: &PrefixMap, schema_set: &SchemaSet) -> NamespaceContextSnapshot {
-    let mut snapshot = NamespaceContextSnapshot::default();
-
-    for (prefix_bytes, stack) in prefix_map {
-        let uri = match stack.last() {
-            Some(s) => s,
-            None => continue,
-        };
-        if prefix_bytes.is_empty() {
-            // Default namespace; skip the empty seed binding.
-            if uri.is_empty() {
-                continue;
-            }
-            snapshot.default_ns = Some(schema_set.name_table.add(uri));
-        } else if let Ok(prefix_str) = std::str::from_utf8(prefix_bytes) {
-            // Skip the always-in-scope xml prefix and any xmlns binding —
-            // the runtime treats them as implicit.
-            if prefix_str == "xml" || prefix_str == "xmlns" || uri.is_empty() {
-                continue;
-            }
-            let prefix_id = schema_set.name_table.add(prefix_str);
-            let uri_id = schema_set.name_table.add(uri);
-            snapshot.bindings.push((prefix_id, uri_id));
-        }
-    }
-
-    snapshot
 }
 
 fn split_prefix_local(name: &str) -> (&str, &str) {
@@ -1815,5 +2223,467 @@ mod tests {
             assert!(end > start);
             assert!(*end <= xml.len());
         }
+    }
+
+    /// A run that is one text event of a slice source is kept as that slice;
+    /// a second piece, or a line end to normalize, copies it.
+    #[test]
+    fn pending_text_borrows_slice_without_copy_and_handles_edge_cases() {
+        let mut p = PendingText::new();
+        assert!(p.as_slice().is_none());
+
+        // One text event with nothing to normalize: borrowed, nothing allocated.
+        p.push_input_text(
+            BytesText::from_escaped("19.99"),
+            quick_xml::XmlVersion::Implicit1_0,
+        );
+        assert!(matches!(
+            p.state,
+            PendingTextState::Borrowed {
+                text: "19.99",
+                all_ws: false
+            }
+        ));
+        assert_eq!(p.owned.capacity(), 0);
+        assert_eq!(p.as_slice(), Some(("19.99", false)));
+
+        p.clear();
+        assert!(p.as_slice().is_none());
+
+        // White space only: borrowed too, and classified.
+        p.push_input_text(
+            BytesText::from_escaped(" \t\n "),
+            quick_xml::XmlVersion::Implicit1_0,
+        );
+        assert!(matches!(
+            p.state,
+            PendingTextState::Borrowed {
+                text: " \t\n ",
+                all_ws: true
+            }
+        ));
+        assert_eq!(p.owned.capacity(), 0);
+
+        // The text of a reference after it: copied together; the run is white
+        // space only while every piece is.
+        p.push_str(" ");
+        assert_eq!(p.as_slice(), Some((" \t\n  ", true)));
+        p.push_str("&");
+        assert_eq!(p.as_slice(), Some((" \t\n  &", false)));
+        p.clear();
+
+        // A text with a line end to normalize is copied, normalized.
+        p.push_input_text(
+            BytesText::from_escaped("a\r\nb"),
+            quick_xml::XmlVersion::Implicit1_0,
+        );
+        assert_eq!(p.as_slice(), Some(("a\nb", false)));
+    }
+
+    /// The cache answers as the name table does, also for names that share a
+    /// slot and for a name another one pushed out of its slot.
+    #[test]
+    fn local_name_cache_returns_exact_ids_across_collisions() {
+        let schema_set = SchemaSet::new();
+        let mut cache = LocalNameCache::new();
+
+        // More names than the cache has slots.
+        let names: Vec<String> = (0..260).map(|i| format!("field_{i:03}")).collect();
+        for pass in 0..2 {
+            for name in &names {
+                let got = cache.get_or_add(name, &schema_set);
+                let expected = schema_set.name_table.add(name);
+                assert_eq!(got, expected, "pass {pass} mismatch for {name}");
+            }
+        }
+        assert_eq!(cache.get_or_add("", &schema_set), well_known::EMPTY);
+    }
+
+    /// Layer 1, over a buffer and over the bytes, reports what layer 2
+    /// reports with a handler that takes no values and with one that takes
+    /// them (`tests/driver_layers.rs` compares them over many documents).
+    #[test]
+    fn noop_vs_handler_and_bytes_vs_stream_parity() {
+        struct ValuesHandler;
+        impl ValidationEventHandler for ValuesHandler {
+            type Error = Infallible;
+            fn wants_typed_values(&self) -> bool {
+                true
+            }
+        }
+
+        let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                        targetNamespace="urn:test"
+                        xmlns:tns="urn:test"
+                        elementFormDefault="qualified">
+            <xs:complexType name="BaseItem">
+                <xs:sequence>
+                    <xs:element name="num" type="xs:integer"/>
+                    <xs:element name="label" type="xs:token" nillable="true"/>
+                    <xs:element name="fixedEl" type="xs:string" fixed="FIXED" minOccurs="0"/>
+                </xs:sequence>
+                <xs:attribute name="code" type="xs:token" use="required"/>
+                <xs:attribute name="ver" type="xs:string" fixed="1" use="optional"/>
+                <xs:attribute name="id1" type="xs:ID" use="optional"/>
+            </xs:complexType>
+            <xs:complexType name="ExtItem">
+                <xs:complexContent>
+                    <xs:extension base="tns:BaseItem">
+                        <xs:sequence>
+                            <xs:element name="extra" type="xs:decimal"/>
+                        </xs:sequence>
+                    </xs:extension>
+                </xs:complexContent>
+            </xs:complexType>
+            <xs:element name="root">
+                <xs:complexType>
+                    <xs:sequence>
+                        <xs:element name="item" type="tns:BaseItem" maxOccurs="unbounded"/>
+                    </xs:sequence>
+                </xs:complexType>
+                <xs:unique name="u_code">
+                    <xs:selector xpath="tns:item"/>
+                    <xs:field xpath="@code"/>
+                </xs:unique>
+                <xs:unique name="u_num">
+                    <xs:selector xpath="tns:item"/>
+                    <xs:field xpath="tns:num"/>
+                </xs:unique>
+            </xs:element>
+        </xs:schema>"#;
+
+        let docs: &[(&str, &str)] = &[
+            (
+                "valid_rich",
+                "<root xmlns=\"urn:test\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:t=\"urn:test\">\
+                   <item code=\"A1\" ver=\"1\" id1=\"i1\"><num>10</num><label>a &amp; b</label><fixedEl>FIXED</fixedEl></item>\
+                   <item code=\"A2\" xsi:type=\"t:ExtItem\"><num>2<!-- split -->0</num><label xsi:nil=\"true\"/><extra>3.14</extra></item>\
+                   <item code=\"A3\" xmlns:xsi=\"urn:shadow\"><num>30</num><label>line1\r\nline2</label></item>\
+                 </root>",
+            ),
+            (
+                "invalid_leaf_and_attr",
+                "<root xmlns=\"urn:test\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+                   <item code=\"A1\" ver=\"2\" id1=\"d1\"><num>not_int</num><label xsi:nil=\"true\"> </label><fixedEl>WRONG</fixedEl></item>\
+                   <item code=\"A1\" id1=\"d1\"><num>01</num><label>ok</label></item>\
+                   <item code=\"A2\"><num>+1</num><label>ok</label></item>\
+                 </root>",
+            ),
+        ];
+
+        let schema_set = load_schema(xsd);
+        for &(case_name, xml) in docs {
+            let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+
+            let run_mode = |mode: usize| -> (Option<SchemaValidity>, usize, Vec<(String, String)>) {
+                let mut errors = Vec::new();
+                let mut warnings: Vec<ValidationWarning> = Vec::new();
+                let sink = CollectingValidationSink {
+                    errors: &mut errors,
+                    warnings: &mut warnings,
+                };
+                let mut runtime = validator.start_run(sink);
+                let outcome = match mode {
+                    0 => drive_quick_xml(xml.as_bytes(), &mut runtime, &schema_set).unwrap(),
+                    1 => drive_quick_xml_bytes(xml.as_bytes(), &mut runtime, &schema_set).unwrap(),
+                    2 => {
+                        let mut h = NoopHandler;
+                        let o =
+                            drive_quick_xml_with(xml.as_bytes(), &mut runtime, &schema_set, &mut h)
+                                .unwrap();
+                        runtime.end_validation().unwrap();
+                        o
+                    }
+                    3 => {
+                        let mut h = ValuesHandler;
+                        let o = drive_quick_xml_with_bytes(
+                            xml.as_bytes(),
+                            &mut runtime,
+                            &schema_set,
+                            &mut h,
+                        )
+                        .unwrap();
+                        runtime.end_validation().unwrap();
+                        o
+                    }
+                    _ => unreachable!(),
+                };
+                drop(runtime);
+                let diag = errors
+                    .iter()
+                    .map(|e| (e.constraint.to_string(), e.to_string()))
+                    .collect();
+                (outcome.root_validity, outcome.max_depth, diag)
+            };
+
+            let r0 = run_mode(0);
+            let r1 = run_mode(1);
+            let r2 = run_mode(2);
+            let r3 = run_mode(3);
+            assert_eq!(
+                r0, r1,
+                "{case_name}: layer 1 over a buffer and over the bytes"
+            );
+            assert_eq!(r0, r2, "{case_name}: layer 1 and layer 2 without values");
+            assert_eq!(r0, r3, "{case_name}: layer 1 and layer 2 with values");
+        }
+    }
+
+    /// `xsi:nil` is found by the bindings in scope, in both layers: after an
+    /// element that declared other namespaces has ended, under a second
+    /// prefix, and again after an element that bound the prefix to another
+    /// namespace has ended; under that other binding it is an attribute like
+    /// any other.
+    #[test]
+    fn xsi_attributes_are_found_by_the_bindings_in_scope() {
+        const XSD: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="root">
+                <xs:complexType>
+                    <xs:sequence>
+                        <xs:element name="n" type="xs:integer" nillable="true"
+                                    maxOccurs="unbounded"/>
+                    </xs:sequence>
+                </xs:complexType>
+            </xs:element>
+        </xs:schema>"#;
+        const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+        // The constraints reported for `<root>` with these children, by
+        // layer 1 over a buffer, which the other ways must report too.
+        let constraints = |root_attributes: &str, children: &str| -> Vec<String> {
+            let xml = format!("<root{root_attributes}>{children}</root>");
+            let schema_set = load_schema(XSD);
+            let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+            let drive = |way: usize| -> Vec<String> {
+                let mut errors = Vec::new();
+                let mut warnings: Vec<ValidationWarning> = Vec::new();
+                let sink = CollectingValidationSink {
+                    errors: &mut errors,
+                    warnings: &mut warnings,
+                };
+                let mut runtime = validator.start_run(sink);
+                match way {
+                    0 => {
+                        drive_quick_xml(xml.as_bytes(), &mut runtime, &schema_set).unwrap();
+                    }
+                    1 => {
+                        drive_quick_xml_bytes(xml.as_bytes(), &mut runtime, &schema_set).unwrap();
+                    }
+                    _ => {
+                        let mut handler = NoopHandler;
+                        drive_quick_xml_with(
+                            xml.as_bytes(),
+                            &mut runtime,
+                            &schema_set,
+                            &mut handler,
+                        )
+                        .unwrap();
+                        runtime.end_validation().unwrap();
+                    }
+                }
+                drop(runtime);
+                errors.iter().map(|e| e.constraint.to_string()).collect()
+            };
+            let first = drive(0);
+            assert_eq!(first, drive(1), "over the bytes: {xml}");
+            assert_eq!(first, drive(2), "layer 2: {xml}");
+            first
+        };
+        let xsi = format!(" xmlns:xsi=\"{XSI}\"");
+        let none: Vec<String> = Vec::new();
+
+        // After an element that declared another namespace has ended.
+        assert_eq!(
+            constraints(&xsi, r#"<n xmlns:o="urn:o">1</n><n xsi:nil="true"/>"#),
+            none
+        );
+        // The attribute is acted on, not passed over: a nilled element has
+        // no content.
+        assert_eq!(
+            constraints(&xsi, r#"<n xmlns:o="urn:o">1</n><n xsi:nil="true">2</n>"#),
+            ["cvc-elt.3.2.1"]
+        );
+        // Under a second prefix, and under the first after the second's
+        // element has ended.
+        assert_eq!(
+            constraints(
+                &xsi,
+                &format!(r#"<n xmlns:i="{XSI}" i:nil="true"/><n xsi:nil="true"/>"#)
+            ),
+            none
+        );
+        // A binding declared further in, with none outside it.
+        assert_eq!(
+            constraints(
+                "",
+                &format!(r#"<n xmlns:xsi="{XSI}" xsi:nil="true"/><n>3</n>"#)
+            ),
+            none
+        );
+        // The prefix bound to another namespace: `xsi:nil` is then an
+        // attribute the type does not allow, and the element is not nilled.
+        let shadowed = constraints(&xsi, r#"<n xmlns:xsi="urn:shadow" xsi:nil="true"/>"#);
+        assert!(
+            shadowed.iter().any(|c| c == "cvc-datatype-valid"),
+            "{shadowed:?}"
+        );
+        assert!(
+            shadowed.iter().any(|c| c.starts_with("cvc-complex-type.3")),
+            "{shadowed:?}"
+        );
+        // And the outer binding again once that element has ended.
+        assert_eq!(
+            constraints(
+                &xsi,
+                r#"<n xmlns:xsi="urn:shadow">4</n><n xsi:nil="true"/>"#
+            ),
+            none
+        );
+    }
+
+    /// The names of the document are interned in the runtime's own schema
+    /// set, whatever set the driver is passed: in another set's name table
+    /// `y` could get the id that `x` has in the runtime's.
+    #[test]
+    fn mismatched_schema_set_does_not_collide_name_ids() {
+        let schema_x = load_schema(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                <xs:element name="x" type="xs:string"/>
+            </xs:schema>"#,
+        );
+        let schema_y = load_schema(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                <xs:element name="y" type="xs:string"/>
+            </xs:schema>"#,
+        );
+        let validator = SchemaValidator::new(&schema_x, ValidationFlags::default());
+        let mut errors = Vec::new();
+        let mut warnings: Vec<ValidationWarning> = Vec::new();
+        let sink = CollectingValidationSink {
+            errors: &mut errors,
+            warnings: &mut warnings,
+        };
+        let mut runtime = validator.start_run(sink);
+        let outcome = drive_quick_xml_bytes(b"<y/>", &mut runtime, &schema_y).expect("drive ok");
+        drop(runtime);
+        assert_eq!(outcome.root_validity, Some(SchemaValidity::Invalid));
+        assert!(
+            !errors.is_empty(),
+            "expected <y/> to fail against schema declaring only <x/>"
+        );
+    }
+
+    /// Layer 2 validates a run of text before `on_text` sees it: the
+    /// diagnostics of the text are reported even when the hook fails, before
+    /// an end tag and before a comment alike.
+    #[test]
+    fn layer2_validates_text_before_on_text_hook_error() {
+        struct FailOnText;
+        impl ValidationEventHandler for FailOnText {
+            type Error = &'static str;
+            fn on_text(&mut self, _kind: TextKind, _text: &str) -> Result<(), Self::Error> {
+                Err("stop")
+            }
+        }
+
+        let schema_set = load_schema(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                <xs:element name="r"><xs:complexType/></xs:element>
+            </xs:schema>"#,
+        );
+        let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+        for xml in [b"<r>x</r>".as_slice(), b"<r>x<!--comment--></r>".as_slice()] {
+            let mut errors = Vec::new();
+            let mut warnings: Vec<ValidationWarning> = Vec::new();
+            let sink = CollectingValidationSink {
+                errors: &mut errors,
+                warnings: &mut warnings,
+            };
+            let mut runtime = validator.start_run(sink);
+            let mut handler = FailOnText;
+            let res = drive_quick_xml_with_bytes(xml, &mut runtime, &schema_set, &mut handler);
+            assert!(matches!(res, Err(DriveWithError::Hook("stop"))));
+            drop(runtime);
+            assert_eq!(
+                errors.len(),
+                1,
+                "expected text diagnostic before hook error for {:?}",
+                std::str::from_utf8(xml)
+            );
+        }
+    }
+
+    /// XSD 1.1, an element with type alternatives: layer 1 leaves nothing
+    /// behind in the run. The fragment that is built for the alternatives'
+    /// tests is closed when the element is a leaf of a simple type, and the
+    /// results of the attributes whose validation waited for the selected
+    /// type are dropped, as no hook takes them.
+    #[cfg(feature = "xsd11")]
+    #[test]
+    fn xsd11_cta_simple_leaf_cleans_up_fragment_builder_and_deferred_attrs() {
+        let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:complexType name="Asserted">
+                <xs:simpleContent>
+                    <xs:extension base="xs:integer">
+                        <xs:attribute name="kind" type="xs:string"/>
+                        <xs:assert test="@kind = 'checked'"/>
+                    </xs:extension>
+                </xs:simpleContent>
+            </xs:complexType>
+            <xs:element name="val" type="xs:integer">
+                <xs:alternative test="@kind = 'checked'" type="Asserted"/>
+                <xs:alternative type="xs:integer"/>
+            </xs:element>
+        </xs:schema>"#;
+
+        let schema_set = crate::SchemaSetBuilder::xsd11()
+            .add_source(xsd, "cta.xsd")
+            .unwrap()
+            .compile()
+            .unwrap()
+            .into_schema_set();
+        let validator = SchemaValidator::new(
+            &schema_set,
+            ValidationFlags::default() | ValidationFlags::PROCESS_ASSERTIONS,
+        );
+        let mut errors = Vec::new();
+        let mut warnings: Vec<ValidationWarning> = Vec::new();
+        let sink = CollectingValidationSink {
+            errors: &mut errors,
+            warnings: &mut warnings,
+        };
+        let mut runtime = validator.start_run(sink);
+        // No alternative with a test selects another type: the element stays
+        // an `xs:integer` leaf, and the fragment built for the tests is
+        // closed before `end_validation` (which asserts that none is open).
+        let outcome =
+            drive_quick_xml_bytes(b"<val>42</val>", &mut runtime, &schema_set).expect("drive ok");
+        assert!(runtime.take_deferred_attribute_results().is_empty());
+        drop(runtime);
+        assert!(errors.is_empty(), "expected no errors, got {errors:?}");
+        assert_eq!(outcome.root_validity, Some(SchemaValidity::Valid));
+
+        // The first alternative is selected by an attribute, whose
+        // validation waited for the type.
+        let mut errors2 = Vec::new();
+        let mut warnings2: Vec<ValidationWarning> = Vec::new();
+        let sink2 = CollectingValidationSink {
+            errors: &mut errors2,
+            warnings: &mut warnings2,
+        };
+        let mut runtime2 = validator.start_run(sink2);
+        let outcome2 = drive_quick_xml_bytes(
+            b"<val kind=\"checked\">42</val>",
+            &mut runtime2,
+            &schema_set,
+        )
+        .expect("drive ok");
+        assert!(
+            runtime2.take_deferred_attribute_results().is_empty(),
+            "layer 1 keeps no deferred attribute result"
+        );
+        drop(runtime2);
+        assert!(errors2.is_empty(), "expected no errors, got {errors2:?}");
+        assert_eq!(outcome2.root_validity, Some(SchemaValidity::Valid));
     }
 }
