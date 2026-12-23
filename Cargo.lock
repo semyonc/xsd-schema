@@ -1048,9 +1048,9 @@ checksum = "7a2d987857b319362043e95f5353c0535c1f58eec5336fdfcf626430af7def58"
 
 [[package]]
 name = "regexml-fork"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad7c3c06e36e680aa5061f01918383f17783386455c57da52d9b3db470b87d8"
+checksum = "af4b63f1a86f6356b1a3829eb47c7c49516808e661bbb88a1e6cf9c6c17b2799"
 dependencies = [
  "ahash",
  "enum_dispatch",

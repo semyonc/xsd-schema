@@ -97,19 +97,19 @@ over 10 iterations, and the schema is compiled **once, off the clock**.
 
 | Strategy | Parser | Time | Throughput | RSS delta |
 | --- | --- | ---: | ---: | ---: | 
-| streaming | quick-xml | 114 ms | 136.1 MB/s | **320 KB** |
-| streaming (compiled) | quick-xml | 60 ms | 257.9 MB/s | 352 KB |
-| DOM (roxmltree) | roxmltree | 141 ms | 110.2 MB/s | 88.3 MB |
-| DOM (BufferDoc) | quick-xml | 204 ms | 76.3 MB/s | 54.5 MB |
+| streaming | quick-xml | 113 ms | 138.1 MB/s | **304 KB** |
+| streaming (compiled) | quick-xml | 60 ms | 260.2 MB/s | 352 KB |
+| DOM (roxmltree) | roxmltree | 140 ms | 111.0 MB/s | 88.3 MB |
+| DOM (BufferDoc) | quick-xml | 202 ms | 77.0 MB/s | 54.5 MB |
 
 The compiled row is for a document the tables answer fully: this dataset is
 valid, and they answered `Valid` in every run; the comparison with other
 engines is in the next table.
 
 Re-measured 2026-12-23 with Rust 1.99.1 for 0.4.1, on quick-xml 0.42 and
-regexml-fork 0.4 (eight runs per strategy, alternating with a build of 0.4.0 and
+regexml-fork 0.4.1 (eight runs per strategy, alternating with a build of 0.4.0 and
 the engines of the next table, medians, spread under 3 %). In the same session
-0.4.0 measured 232 / 216 / 297 ms (streaming, roxmltree, BufferDoc). On
+0.4.0 measured 227 / 214 / 293 ms (streaming, roxmltree, BufferDoc). On
 2026-11-10 the three rows of dynamic validation (in that order here and below)
 measured 237 / 214 / 297 ms, alternating with a build of 0.3.1, which measured
 229 / 214 / 293 ms in the same session. All three rows were within what two
@@ -130,30 +130,31 @@ and on the same machine and toolchain 0.2.3 measures 296 / 252 / 325 ms.
 
 | Engine | Reads | `corpus100k`, 15.56 MB | | NF-e, 990 items, 0.73 MB | |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `xsd-schema`, generated tables (`check`) | streaming | 60.3 ms | 257.9 MB/s | 4.11 ms | 176.7 MB/s |
-| `xsd-schema`, generated tables (`validate`) | streaming | 60.2 ms | 258.5 MB/s | 4.36 ms | 166.9 MB/s |
-| `xsd-schema`, dynamic validation | streaming | 114.4 ms | 136.1 MB/s | 13.6 ms | 53.3 MB/s |
-| Xerces-J 2.12.2, after warm-up | streaming | 112.2 ms | 138.7 MB/s | 18.4 ms | 39.5 MB/s |
-| libxml2 2.9.13 | builds a tree | 103.7 ms | 150.0 MB/s | 12.8 ms | 56.8 MB/s |
+| `xsd-schema`, generated tables (`check`) | streaming | 59.8 ms | 260.2 MB/s | 4.08 ms | 178.2 MB/s |
+| `xsd-schema`, generated tables (`validate`) | streaming | 59.8 ms | 260.2 MB/s | 4.33 ms | 167.9 MB/s |
+| `xsd-schema`, dynamic validation | streaming | 112.7 ms | 138.1 MB/s | 10.7 ms | 68.1 MB/s |
+| Xerces-J 2.12.2, after warm-up | streaming | 111.9 ms | 139.0 MB/s | 18.3 ms | 39.8 MB/s |
+| libxml2 2.9.13 | builds a tree | 102.9 ms | 151.2 MB/s | 12.7 ms | 57.3 MB/s |
 
 Measured in the same session as the table above: parse and validation of a
 document already in memory, the schema prepared off the clock (for the
 generated tables, by the build script; for the JVM, after 15 warm-up runs on
 `corpus100k` and 100 on NF-e), each engine in its own process, eight rounds
 alternating the engines, medians; the spread between the fastest and the
-slowest run is at most 2.6 % on `corpus100k` and 2.2 % on NF-e. The machine is
+slowest run is at most 3.9 % on `corpus100k` and 4.1 % on NF-e. The machine is
 an Apple M3 Pro on macOS 27.2.1, on AC power; Rust 1.99.1 (release builds),
 OpenJDK 17.0.13 (Temurin) for Xerces-J 2.12.2, libxml2 2.9.13. NF-e is the
 Brazilian e-invoice schema 4.00, whose types have many patterns, with a
-document of invented values. Every row validates XSD 1.0; libxml2 validates XSD
-1.0 only and builds a tree of the document. Both documents are valid, and the
-generated tables answered `Valid` in every run: a document they do not accept,
-or one that uses a construct they do not cover, also takes the dynamic
-validator, at the cost of the dynamic row. The generated tables decide validity
-only: no typed values and no PSVI. The module was built as a user builds it
-(`plan` and the default features), so its `validate` compiles the fallback
-schema set once per process before its first `Ok`: about 13 ms on NF-e, inside
-the 60 runs of that row.
+document of invented values; with regexml-fork 0.4.0 the dynamic row measured
+13.5 ms on it in the same session. Every row validates XSD 1.0; libxml2
+validates XSD 1.0 only and builds a tree of the document. Both documents are
+valid, and the generated tables answered `Valid` in every run: a document they
+do not accept, or one that uses a construct they do not cover, also takes the
+dynamic validator, at the cost of the dynamic row. The generated tables decide
+validity only: no typed values and no PSVI. The module was built as a user
+builds it (`plan` and the default features), so its `validate` compiles the
+fallback schema set once per process before its first `Ok`: about 13 ms on
+NF-e, inside the 60 runs of that row.
 
 
 

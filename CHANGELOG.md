@@ -185,6 +185,10 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   parse from text instead of 8,163, 3,823 instead of 4,014 through
   `start_element` and `attribute`, and 535 bytes per element instead of 545
   (medians of five runs).
+- regexml-fork 0.4.1 is the lowest version of the regular-expression engine
+  that the `xsd11` feature takes (0.4.0 of this crate takes 0.4.0 of it or
+  later). It gives the answers 0.4.0 of it gives, on the same Rust and with
+  the same dependencies; what it changes is under *Performance*.
 
 ### Fixed
 
@@ -472,9 +476,10 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
 ### Performance
 
 Figures compare 0.4.0 with this release in a release build with `xsd11`, on
-one machine. The first four entries are on validation; the fourth says how
-their figures were taken. In the others, instructions are those of the whole
-process that runs the
+one machine. The first five entries are on validation; the fourth says how
+the figures of the first four were taken, with regexml-fork 0.4.0 under both
+builds, and the fifth what regexml-fork 0.4.1 adds to them. In the others,
+instructions are those of the whole process that runs the
 expression, building its document included (median of two runs); times are of
 the evaluation alone (the lower of two runs). Every result is the same in
 both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
@@ -606,8 +611,9 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   reports of the next what a new validator reports
   ([Validator Overview](doc/VALIDATOR_OVERVIEW.md#drivers)).
 
-  The figures of these four entries: times are medians of eight runs of each
-  build, alternating, over a valid document in memory
+  The figures of these four entries, both builds with regexml-fork 0.4.0
+  (the next entry has the figures with 0.4.1): times are medians of eight
+  runs of each build, alternating, over a valid document in memory
   (`drive_quick_xml_bytes`), with one validator for all documents of a run;
   instructions are per document. An NF-e 4.00 document of 990 items (762 KB)
   takes 12.7 ms instead of 30.2 ms (218 million instructions instead of 534
@@ -642,6 +648,36 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   its own gains less: with the validator made for each document, the NF-e
   document of 10 items takes 526 µs instead of 706 µs, and the UBL 2.1 example
   invoice (19.6 KB) 803 µs instead of 892 µs.
+- Validation with `xsd11`: an `xs:pattern` facet is checked from a table.
+  regexml-fork 0.4.1, the lowest version this release takes (see *Changed*),
+  answers a whole-string match from a deterministic automaton, which it
+  builds when a pattern is used a second time: a value is read once, byte by
+  byte, without backtracking and without allocating. regexml-fork 0.4.0
+  followed the positions of the pattern through a value of up to 127
+  characters and backtracked on a longer one. A pattern that would need more
+  than 255 character positions or 1,024 states is answered as before. Every
+  verdict and every diagnostic is the same: the tests of this crate and the
+  W3C suites pass as they did, and the differential tests of the validation
+  plan, which compare its pattern tables with this engine, find no
+  difference.
+
+  Measured as the figures of the four entries above, in a session of its
+  own, this release over the two versions of the engine: the NF-e document of
+  990 items, whose schema has 74 patterns, takes 10.0 ms instead of 12.8 ms
+  (163 million instructions instead of 218 million), the one of 10 items
+  139 µs instead of 173 µs, and the FatturaPA invoice of 1,000 lines 1.63 ms
+  instead of 2.14 ms (33.3 million instead of 40.6 million). With the
+  validator made for each document, the NF-e document of 10 items takes
+  494 µs instead of 526 µs. The UBL invoice and the catalog take what they
+  took (their instructions within 0.2 %), and so do `SchemaValidator::new`,
+  compiling a schema set, and compiling one and validating a first small
+  document with it (all within 0.4 %): an automaton is built only for a
+  pattern that is used again.
+
+  A project on 0.4.0 of this crate gets regexml-fork 0.4.1 from `cargo
+  update`, and that much of the gain with it: in the same session 0.4.0 took
+  30.5 ms for the NF-e document of 990 items with regexml-fork 0.4.0 and
+  27.6 ms with 0.4.1, and 3.52 ms and 3.04 ms for the FatturaPA invoice.
 - XPath: `|`, `intersect` and `except` sort their operands once and decide
   membership in one merge pass, instead of testing every node against every
   node already taken. `count(//row | //cell)` over a document of 600,000 nodes
