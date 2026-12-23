@@ -2,6 +2,10 @@
 
 `xsd-schema` is a Rust XML Schema validator for XSD 1.0 and 1.1 with a full post-schema-validation infoset (PSVI). Its push-based API integrates with event-based parsers such as `quick-xml` and DOM-style sources such as `roxmltree`, and a built-in XPath 2.0 engine adapts to any DOM through the `DomNavigator` trait.
 
+Dynamic validation is on a par with libxml2 and Xerces-J. Validation tables
+generated at build time are roughly two to four times as fast as either. The
+measurements are under [Benchmark](#benchmark).
+
 ## Documentation
 
 | Document | Description |
