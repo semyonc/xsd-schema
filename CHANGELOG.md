@@ -55,9 +55,9 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   not a public API; it still brings the dependency `regex-automata`, and a
   small program built with it is about 10 % larger than the same program
   with a generated module (0.44 MB, stripped). In a release build without
-  `xsd11`, building the plan took 2.8 ms for FatturaPA 1.2, 17 ms for
+  `xsd11`, building the plan took 2.7 ms for FatturaPA 1.2, 17 ms for
   UBL 2.1 Invoice and 166 ms for NF-e 4.00, and the plan had paid for
-  itself after 202 to 2,448 documents the size of an invoice, or 3 to 36 large
+  itself after 210 to 2,613 documents the size of an invoice, or 5 to 37 large
   ones ([Generated
   Validation](doc/GENERATED_VALIDATION.md#a-plan-built-at-start-up), "What a
   plan costs", has the figures and how they were taken).

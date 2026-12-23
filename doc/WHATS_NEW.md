@@ -27,7 +27,7 @@ a complete project to copy.
   embedded in the module, so it accepts exactly what that validator accepts
   and returns its errors. Coverage changes speed, never the verdict.
 - **Fast on what the tables answer.** On the README's 15.56 MB corpus `check`
-  takes 60 ms where streaming validation takes 124 ms, and 4.1 ms instead of
+  takes 60 ms where streaming validation takes 114 ms, and 4.1 ms instead of
   14 ms on a 990-item NF-e document. The tables are `static`, shared by every
   thread, and a program that calls only `check` links neither the schema
   documents nor the dynamic validator.

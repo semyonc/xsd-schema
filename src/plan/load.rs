@@ -72,10 +72,10 @@ impl Plan {
     /// dynamic validator). For the three real schemas the guide *Generated
     /// Validation* measures (section "A plan built at start-up"), in a
     /// release build, it took from half the set's compile time to more than
-    /// ten times it (2.8 ms for FatturaPA 1.2, 17 ms for UBL 2.1 Invoice,
+    /// ten times it (2.7 ms for FatturaPA 1.2, 17 ms for UBL 2.1 Invoice,
     /// 166 ms for NF-e 4.00), the plan held 0.14 to 1.01 MB, and it had paid
-    /// for itself after 202 to 2,448 documents the size of an invoice, or 3 to
-    /// 36 large ones. [`build_for_roots`](Self::build_for_roots) of one root cost
+    /// for itself after 210 to 2,613 documents the size of an invoice, or 5 to
+    /// 37 large ones. [`build_for_roots`](Self::build_for_roots) of one root cost
     /// the same there.
     ///
     /// # Errors

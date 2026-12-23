@@ -93,12 +93,12 @@ invoice):
 | Release binary calling `check` alone | 1.73 MB | 0.85 MB | 1.46 MB |
 | Release binary calling `validate` | 6.92 MB | 5.66 MB | 9.06 MB |
 | Small document | 10 items, 12 KB | 10 lines, 5.8 KB | the example, 19.6 KB |
-| `check` of it | 0.053 ms | 0.019 ms | 0.061 ms |
+| `check` of it | 0.052 ms | 0.019 ms | 0.060 ms |
 | Large document | 990 items, 762 KB | 1,000 lines, 324 KB | 1,000 lines, 1.88 MB |
-| `check` of it | 4.1 ms | 1.1 ms | 5.9 ms |
-| `validate` of the small document when `check` does not answer it | 0.20 ms | 0.055 ms | 0.20 ms |
-| `validate` of the large document when `check` does not answer it | 14.1 ms | 2.8 ms | 18.6 ms |
-| Compiling the fallback `SchemaSet`, once per thread that needs it | 13–15 ms | 2.9–3.2 ms | 31–33 ms |
+| `check` of it | 4.0 ms | 1.1 ms | 5.8 ms |
+| `validate` of the small document when `check` does not answer it | 0.19 ms | 0.051 ms | 0.16 ms |
+| `validate` of the large document when `check` does not answer it | 13.9 ms | 2.6 ms | 14.9 ms |
+| Compiling the fallback `SchemaSet`, once per thread that needs it | 13–14 ms | 2.9–3.2 ms | 31–32 ms |
 
 The binary rows are the whole program: the second includes the dynamic
 validator and the embedded schema documents, which a program that calls only
@@ -579,7 +579,7 @@ For an event whose `low` is above its `high`, against
 Evaluating assertions buffers each asserted element while the dynamic
 validator streams. On a schema whose 1,000 elements of one document are all of
 an asserted type (`low le high`), it took the dynamic validation of that 43 KB
-document from 0.5 ms to 2.3 ms on the machine of the table above.
+document from 0.4 ms to 2.2 ms on the machine of the table above.
 
 ## What the tables cover: the generator's report
 
@@ -754,20 +754,20 @@ documents of that table, all of which the tables answer `Valid`:
 
 | | The example | NF-e 4.00 | FatturaPA 1.2 | UBL 2.1 Invoice |
 | --- | ---: | ---: | ---: | ---: |
-| Compiling the `SchemaSet` | 0.03 ms | 14.2–14.5 ms | 3.1 ms | 31.9–32.6 ms |
-| `Plan::build_for_roots`, one root | 0.02 ms | 165–166 ms | 2.7–2.8 ms | 16.9–17.2 ms |
+| Compiling the `SchemaSet` | 0.03 ms | 14.1–14.4 ms | 3.0–3.1 ms | 31.4–31.8 ms |
+| `Plan::build_for_roots`, one root | 0.02–0.03 ms | 165–166 ms | 2.7 ms | 16.2–16.7 ms |
 | Pattern steps with a table | 0 | 85 | 30 | 0 |
 | Heap the plan holds | 0.6 KB | 1.01 MB | 0.14 MB | 0.73 MB |
 | Heap at its highest while the plan is built, above the start | 17 KB | 7.6 MB | 1.09 MB | 3.3 MB |
 | Heap the compiled set holds, for comparison | 0.11 MB | 15.3 MB | 1.50 MB | 13.5 MB |
 | Small document | 53 B | 12 KB | 5.8 KB | 19.6 KB |
-| `plan.check` of it | 0.3 µs | 0.054 ms | 0.019 ms | 0.062 ms |
-| The dynamic validator over it | 1.1 µs | 0.144–0.145 ms | 0.033 ms | 0.139–0.140 ms |
-| **The plan has paid for itself after** | **30–33 documents** | **1,823–2,448** | **202–208** | **221–236** |
+| `plan.check` of it | 0.3 µs | 0.051 ms | 0.018 ms | 0.060 ms |
+| The dynamic validator over it | 0.9 µs | 0.145 ms | 0.031 ms | 0.102–0.103 ms |
+| **The plan has paid for itself after** | **38–43 documents** | **1,754–2,613** | **210–246** | **389–453** |
 | Large document | | 762 KB | 324 KB | 1.88 MB |
-| `plan.check` of it | | 4.08–4.10 ms | 1.08–1.09 ms | 5.95–5.96 ms |
-| The dynamic validator over it | | 10.1–10.2 ms | 1.64 ms | 12.3–12.4 ms |
-| **The plan has paid for itself after** | | **28–36 documents** | **5–6** | **3** |
+| `plan.check` of it | | 3.85–3.87 ms | 1.05 ms | 5.64–5.66 ms |
+| The dynamic validator over it | | 10.2 ms | 1.54 ms | 9.17–9.18 ms |
+| **The plan has paid for itself after** | | **27–37 documents** | **6** | **5–6** |
 
 How the figures were taken. A time range is the fastest and the median run:
 the set was compiled 22 times and each plan built 11 times, each time over a
@@ -790,10 +790,10 @@ element, costs the same as `build_for_roots` for these schemas (within 1 % of
 instructions), its plan answers as fast, and it holds at most 13 KB more (the
 entries of UBL's 1,621 global elements).
 
-So a plan of one of these schemas has paid for itself after some 200 to 240
-documents the size of an invoice, or 1,800 to 2,500 for NF-e, whose build takes
-more than ten times its compile; over large documents, after 3 to 6, or 28 to
-36 for NF-e. A document the tables leave to the dynamic validator saves nothing: it
+So a plan of one of these schemas has paid for itself after some 210 to 450
+documents the size of an invoice, or 1,800 to 2,600 for NF-e, whose build takes
+more than ten times its compile; over large documents, after 5 to 6, or 27 to
+37 for NF-e. A document the tables leave to the dynamic validator saves nothing: it
 costs `check` up to where it stopped, on top of the dynamic validation. A
 program that validates fewer documents of a schema than that in its lifetime is
 better served by the dynamic validator alone.
