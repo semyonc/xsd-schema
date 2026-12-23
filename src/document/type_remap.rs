@@ -4,6 +4,8 @@
 //! `binding_index` field.  The [`BindingRemapTable`] maps those compact indices back
 //! to [`NodeSchemaBinding`] records containing the type key and optional declaration keys.
 
+use bumpalo::Bump;
+
 use crate::ids::{AttributeKey, ElementKey, SimpleTypeKey, TypeKey};
 use crate::validation::info::ContentType;
 
@@ -73,10 +75,38 @@ impl BindingRemapTable {
 
     /// Returns the [`NodeSchemaBinding`] for the given index, or `None` for index 0.
     pub fn get(&self, idx: u32) -> Option<&NodeSchemaBinding> {
+        self.view().get(idx)
+    }
+
+    /// The bindings as they stand.
+    #[inline]
+    pub(crate) fn view(&self) -> BindingsView<'_> {
+        BindingsView(&self.entries)
+    }
+
+    /// The bindings of a finished document.
+    pub(crate) fn finish(self, arena: &Bump) -> BindingsView<'_> {
+        // The entry at 0 stands for "unbound" and is never read, so a document
+        // without a binding, which is most of them, takes nothing.
+        match self.entries.as_slice() {
+            [] | [_] => BindingsView(&[]),
+            entries => BindingsView(arena.alloc_slice_copy(entries)),
+        }
+    }
+}
+
+/// The bindings of a document by index (see [`BindingRemapTable`]).
+#[derive(Clone, Copy)]
+pub(crate) struct BindingsView<'a>(&'a [NodeSchemaBinding]);
+
+impl<'a> BindingsView<'a> {
+    /// See [`BindingRemapTable::get`].
+    #[inline]
+    pub(crate) fn get(self, idx: u32) -> Option<&'a NodeSchemaBinding> {
         if idx == 0 {
             return None;
         }
-        self.entries.get(idx as usize)
+        self.0.get(idx as usize)
     }
 }
 

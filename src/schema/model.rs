@@ -208,6 +208,10 @@ pub struct SchemaSet {
     /// [`SchemaSet::max_depth`]).
     max_depth: usize,
 
+    /// Whether the processing of the set's components returned an error (see
+    /// [`SchemaSet::processing_failed`]). Never reset.
+    processing_failed: bool,
+
     /// The instant at which the set reads its own literals: the values of an
     /// enumeration, the {value} of a value constraint, the literals its
     /// schema-time checks compare — schema properties, which XSD 1.1
@@ -269,6 +273,7 @@ impl SchemaSet {
             value_constraint_namespaces: HashMap::new(),
             directive_failures: Vec::new(),
             max_depth: crate::parser::parse::DEFAULT_MAX_DEPTH,
+            processing_failed: false,
             schema_clock: crate::clock::SharedClock::new(),
         };
 
@@ -441,6 +446,51 @@ impl SchemaSet {
     /// ```
     pub fn directive_failures(&self) -> &[crate::parser::resolver::DirectiveFailure] {
         &self.directive_failures
+    }
+
+    /// Whether the processing of the set's components returned an error, so
+    /// that the set is not a compiled set.
+    ///
+    /// [`load_and_process_schema`](crate::pipeline::load_and_process_schema)
+    /// (with [`load_schema`](crate::pipeline::load_schema) and their async
+    /// variants) and
+    /// [`process_loaded_schemas`](crate::pipeline::process_loaded_schemas)
+    /// set it when they answer `Err` once the set's components are being
+    /// processed (the redefinitions, assembly, reference resolution, the
+    /// schema component constraints): the components may then be left half
+    /// processed, a type derived from itself among them, and the passes that
+    /// walk them may not end. An error in reading or parsing a schema
+    /// document, or in resolving its directives, comes before processing and
+    /// does not set it. A set from
+    /// [`SchemaSetBuilder::compile`](crate::SchemaSetBuilder::compile) never
+    /// has it.
+    ///
+    /// It never clears: whatever is loaded into the set later, the set stays
+    /// one whose processing failed. `Plan::build` (feature `plan-build`)
+    /// refuses it, and every validation run over it stops at its first
+    /// element with the operational failure `validation-preparation-failed`.
+    /// Compile the schema into a new set instead.
+    ///
+    /// ```
+    /// use xsd_schema::{load_and_process_schema, SchemaSet};
+    ///
+    /// let circular = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    ///   <xs:complexType name="t">
+    ///     <xs:complexContent><xs:extension base="t"/></xs:complexContent>
+    ///   </xs:complexType>
+    /// </xs:schema>"#;
+    /// let mut set = SchemaSet::new();
+    /// assert!(!set.processing_failed());
+    /// assert!(load_and_process_schema(circular.as_bytes(), "t.xsd", &mut set, None).is_err());
+    /// assert!(set.processing_failed());
+    /// ```
+    pub fn processing_failed(&self) -> bool {
+        self.processing_failed
+    }
+
+    /// Record that a processing of the set's components returned an error.
+    pub(crate) fn mark_processing_failed(&mut self) {
+        self.processing_failed = true;
     }
 
     /// Mark the failed imports whose namespace a document of the set

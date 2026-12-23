@@ -58,10 +58,13 @@ pub(crate) fn is_name_char(c: u32) -> bool {
         || matches!(c, 0x2D | 0x2E | 0x30..=0x39 | 0xB7 | 0x300..=0x36F | 0x203F..=0x2040)
 }
 
-/// Per ASCII byte: bit 0 = `NameStartChar`, bit 1 = `NameChar`, bit 2 =
-/// `NameChar` other than the colon.
-const ASCII_NAME: [u8; 128] = {
-    let mut t = [0u8; 128];
+/// Per byte: bit 0 = `NameStartChar`, bit 1 = `NameChar`, bit 2 = `NameChar`
+/// other than the colon, for an ASCII byte. A byte from `0x80` has none, so
+/// that a lookup tells without a comparison that it is not an ASCII name
+/// character (the table has an entry for every byte, and needs no bounds
+/// check).
+const ASCII_NAME: [u8; 256] = {
+    let mut t = [0u8; 256];
     let mut i = 0;
     while i < 128 {
         let c = i as u32;
@@ -70,6 +73,22 @@ const ASCII_NAME: [u8; 128] = {
         t[i] = (start as u8) | ((name as u8) << 1) | (((name && c != 0x3A) as u8) << 2);
         i += 1;
     }
+    t
+};
+
+/// Per byte, whether it may be or start what is not an XML 1.0 \[2\] `Char`:
+/// a control character below `0x20` other than tab, line feed and carriage
+/// return, and `0xEF` (the first byte of U+FFFE and U+FFFF).
+const NON_CHAR_SUSPECT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        if i != b'\t' as usize && i != b'\n' as usize && i != b'\r' as usize {
+            t[i] = 1;
+        }
+        i += 1;
+    }
+    t[0xEF] = 1;
     t
 };
 
@@ -130,33 +149,29 @@ pub(crate) fn scan_name(b: &[u8], i: usize) -> Option<NameScan> {
     // byte, and the scan stops at each), not in a second pass over it.
     let mut colons = 0;
     let mut first_colon = None;
-    if first < 0x80 {
-        if ASCII_NAME[first as usize] & 1 == 0 {
-            return None;
-        }
+    if ASCII_NAME[first as usize] & 1 != 0 {
         if first == b':' {
             colons = 1;
             first_colon = Some(i);
         }
         k += 1;
-    } else {
+    } else if first >= 0x80 {
         match decode_at(b, k) {
             Some((cp, n)) if is_name_start(cp) => k += n,
             _ => return None,
         }
+    } else {
+        return None;
     }
     loop {
         // ASCII name characters other than the colon, the common case, in
         // a tight loop.
-        while k < len {
-            let c = b[k];
-            if c >= 0x80 || ASCII_NAME[c as usize] & 4 == 0 {
-                break;
-            }
+        while k < len && ASCII_NAME[b[k] as usize] & 4 != 0 {
             k += 1;
         }
         if k < len {
-            if b[k] == b':' {
+            let c = b[k];
+            if c == b':' {
                 if colons == 0 {
                     first_colon = Some(k);
                 }
@@ -164,7 +179,7 @@ pub(crate) fn scan_name(b: &[u8], i: usize) -> Option<NameScan> {
                 k += 1;
                 continue;
             }
-            if b[k] >= 0x80 {
+            if c >= 0x80 {
                 if let Some((cp, n)) = decode_at(b, k) {
                     if is_name_char(cp) {
                         k += n;
@@ -197,30 +212,59 @@ pub(crate) fn is_name(b: &[u8]) -> bool {
 /// byte (`0xEF` also starts other characters of U+F000–U+FFFF).
 #[inline]
 pub(crate) fn find_non_char(b: &[u8]) -> Option<usize> {
+    if b.len() < 32 {
+        let mut flag = 0u8;
+        for &c in b {
+            flag |= NON_CHAR_SUSPECT[c as usize];
+        }
+        return if flag != 0 {
+            find_non_char_slow(b, 0, b.len())
+        } else {
+            None
+        };
+    }
     let mut i = 0;
-    while i < b.len() {
-        let end = (i + 32).min(b.len());
+    let (chunks, rem) = b.as_chunks::<32>();
+    for chunk in chunks {
         let mut flag = false;
-        for &c in &b[i..end] {
+        for &c in chunk {
             flag |= ((c < 0x20) & (c != b'\t') & (c != b'\n') & (c != b'\r')) | (c == 0xEF);
         }
         if flag {
-            for j in i..end {
-                let c = b[j];
-                if c < 0x20 {
-                    if c != b'\t' && c != b'\n' && c != b'\r' {
-                        return Some(j);
-                    }
-                } else if c == 0xEF
-                    && j + 2 < b.len()
-                    && b[j + 1] == 0xBF
-                    && (b[j + 2] == 0xBE || b[j + 2] == 0xBF)
-                {
-                    return Some(j);
-                }
+            if let Some(pos) = find_non_char_slow(b, i, i + 32) {
+                return Some(pos);
             }
         }
-        i = end;
+        i += 32;
+    }
+    if !rem.is_empty() {
+        let mut flag = 0u8;
+        for &c in rem {
+            flag |= NON_CHAR_SUSPECT[c as usize];
+        }
+        if flag != 0 {
+            return find_non_char_slow(b, i, b.len());
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn find_non_char_slow(b: &[u8], start: usize, end: usize) -> Option<usize> {
+    for j in start..end {
+        let c = b[j];
+        if c < 0x20 {
+            if c != b'\t' && c != b'\n' && c != b'\r' {
+                return Some(j);
+            }
+        } else if c == 0xEF
+            && j + 2 < b.len()
+            && b[j + 1] == 0xBF
+            && (b[j + 2] == 0xBE || b[j + 2] == 0xBF)
+        {
+            return Some(j);
+        }
     }
     None
 }
@@ -364,6 +408,143 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A name ends where a scan that takes one character at a time ends it,
+    /// wherever it starts, and there is a name only where a `NameStartChar`
+    /// is: over names of ASCII and other characters, and bytes that are not
+    /// UTF-8.
+    #[test]
+    fn scan_name_ends_where_a_scan_by_character_ends() {
+        // The length of the name character at `k` (a name start character
+        // if `start`), or none.
+        fn name_char_at(b: &[u8], k: usize, start: bool) -> Option<usize> {
+            let (c, n) = if b[k] < 0x80 {
+                (u32::from(b[k]), 1)
+            } else {
+                decode_at(b, k)?
+            };
+            let is = if start {
+                is_name_start(c)
+            } else {
+                is_name_char(c)
+            };
+            is.then_some(n)
+        }
+        let pieces: [&[u8]; 16] = [
+            b":",
+            b"a",
+            b"Zz",
+            b"-",
+            b".",
+            b"7",
+            b"_",
+            b" ",
+            b"=",
+            b"\x7F",
+            "\u{e9}".as_bytes(),
+            "\u{b7}".as_bytes(),
+            "\u{300}".as_bytes(),
+            "\u{d7}".as_bytes(),
+            "\u{10000}".as_bytes(),
+            b"\xFF",
+        ];
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut names = 0;
+        for _ in 0..20_000 {
+            let mut b = Vec::new();
+            for _ in 0..next(14) {
+                b.extend_from_slice(pieces[next(pieces.len())]);
+            }
+            for i in 0..=b.len() {
+                let want = (i < b.len())
+                    .then(|| name_char_at(&b, i, true))
+                    .flatten()
+                    .map(|n| {
+                        let mut k = i + n;
+                        while k < b.len() {
+                            match name_char_at(&b, k, false) {
+                                Some(n) => k += n,
+                                None => break,
+                            }
+                        }
+                        k
+                    });
+                assert_eq!(scan_name(&b, i).map(|s| s.end), want, "{b:?} at {i}");
+                names += usize::from(want.is_some());
+            }
+        }
+        assert!(names > 20_000, "{names}");
+    }
+
+    /// The scan by blocks finds the character that a scan by byte finds: over
+    /// 40,000 inputs of every length up to some 200 bytes, with a control
+    /// character, U+FFFE or U+FFFF at every place of a block, of the rest and
+    /// across their ends, and with bytes that are not UTF-8.
+    #[test]
+    fn find_non_char_agrees_with_a_scan_by_byte() {
+        let clean: [&[u8]; 9] = [
+            b"a",
+            b"a",
+            b"bcdefgh",
+            b" ",
+            b"\t\n\r",
+            "\u{e9}".as_bytes(),
+            "\u{20ac}".as_bytes(),
+            "\u{f000}".as_bytes(),
+            "\u{fffd}".as_bytes(),
+        ];
+        let other: [&[u8]; 14] = [
+            b"\x00",
+            b"\x08",
+            b"\x0B",
+            b"\x0C",
+            b"\x0E",
+            b"\x1F",
+            b"\x7F",
+            "\u{fffe}".as_bytes(),
+            "\u{ffff}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            b"\xEF",
+            b"\xEF\xBF",
+            b"\xBF\xBE",
+            b"\xFF",
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut found, mut none) = (0, 0);
+        for _ in 0..40_000 {
+            let mut b = Vec::new();
+            for _ in 0..next(60) {
+                b.extend_from_slice(clean[next(clean.len())]);
+            }
+            for _ in 0..next(4) {
+                b.extend_from_slice(other[next(other.len())]);
+                b.extend_from_slice(clean[next(clean.len())]);
+            }
+            let want = (0..b.len()).find(|&j| {
+                matches!(b[j], 0..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F)
+                    || b[j..].starts_with(b"\xEF\xBF\xBE")
+                    || b[j..].starts_with(b"\xEF\xBF\xBF")
+            });
+            assert_eq!(find_non_char(&b), want, "{b:?}");
+            match want {
+                Some(_) => found += 1,
+                None => none += 1,
+            }
+        }
+        assert!(found > 10_000 && none > 10_000, "{found} {none}");
     }
 
     #[test]

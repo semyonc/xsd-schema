@@ -2084,6 +2084,103 @@ fn substitution_members_are_those_a_scan_of_every_declaration_finds() {
     assert!(all.iter().all(|entry| of_h1.names.contains(entry)));
 }
 
+/// The walk keeps the members ·substitutable· for the head (§3.3.6.3,
+/// Substitution Group OK (Transitive)), abstract ones too: for every
+/// declaration taken as the head, the names it gives are those of the
+/// substitution group map with abstract members, less the head's own. The
+/// schema blocks by the head's `block` (substitution, extension,
+/// restriction), by the head type's `block`, and by a type between the
+/// member's and the head's, down chains of members.
+#[test]
+fn substitution_members_are_those_the_substitution_map_admits() {
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:complexType name="TB">
+    <xs:sequence><xs:element name="x" type="xs:string" minOccurs="0"/></xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="TE" block="extension">
+    <xs:complexContent><xs:extension base="TB"/></xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="TEE">
+    <xs:complexContent><xs:extension base="TE"/></xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="TR">
+    <xs:complexContent><xs:restriction base="TB"/></xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="TBR" block="restriction">
+    <xs:sequence><xs:element name="x" type="xs:string" minOccurs="0"/></xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="TBRr">
+    <xs:complexContent><xs:restriction base="TBR"/></xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="TBRe">
+    <xs:complexContent><xs:extension base="TBR"/></xs:complexContent>
+  </xs:complexType>
+  <xs:element name="h" type="TB"/>
+  <xs:element name="te" type="TE" substitutionGroup="h"/>
+  <xs:element name="tee" type="TEE" substitutionGroup="h"/>
+  <xs:element name="te_te" type="TE" substitutionGroup="te"/>
+  <xs:element name="te_tee" type="TEE" substitutionGroup="te"/>
+  <xs:element name="tee_tee" type="TEE" substitutionGroup="tee"/>
+  <xs:element name="tr" type="TR" substitutionGroup="h"/>
+  <xs:element name="abs" type="TB" abstract="true" substitutionGroup="h"/>
+  <xs:element name="abs_te" type="TE" substitutionGroup="abs"/>
+  <xs:element name="hx" type="TB" block="extension"/>
+  <xs:element name="hx_te" type="TE" substitutionGroup="hx"/>
+  <xs:element name="hx_tr" type="TR" substitutionGroup="hx"/>
+  <xs:element name="hs" type="TB" block="substitution"/>
+  <xs:element name="hs_tb" type="TB" substitutionGroup="hs"/>
+  <xs:element name="hs_tb_tb" type="TB" substitutionGroup="hs_tb"/>
+  <xs:element name="hr" type="TBR"/>
+  <xs:element name="hr_r" type="TBRr" substitutionGroup="hr"/>
+  <xs:element name="hr_e" type="TBRe" substitutionGroup="hr"/>
+  <xs:element name="hd" type="xs:decimal" block="restriction"/>
+  <xs:element name="hd_i" type="xs:integer" substitutionGroup="hd"/>
+  <xs:element name="hd2" type="xs:decimal"/>
+  <xs:element name="hd2_i" type="xs:integer" substitutionGroup="hd2"/>
+</xs:schema>"#;
+    let schema_set = crate::SchemaSetBuilder::xsd11()
+        .add_source(xsd, "file:///substitutable.xsd")
+        .and_then(|builder| builder.compile())
+        .expect("schema compiles")
+        .into_schema_set();
+    let members = SubstitutionMembers::new(&schema_set);
+    let map = crate::compiler::build_substitution_group_map_with_abstract(&schema_set);
+    let local = |name: NameId| schema_set.name_table.resolve(name).to_string();
+
+    let mut found_by_head = std::collections::BTreeMap::new();
+    for (head_key, head) in schema_set.arenas.elements.iter() {
+        let Some(head_name) = head.name else {
+            continue;
+        };
+        let mut found = SiblingNames::default();
+        collect_substitution_members(&schema_set, &members, head_key, &mut found);
+        let found: std::collections::BTreeSet<String> =
+            found.names.iter().map(|&(_, name)| local(name)).collect();
+        let expected: std::collections::BTreeSet<String> = map
+            .get(&head_key)
+            .into_iter()
+            .flatten()
+            .filter(|&&(name, ns)| (name, ns) != (head_name, head.target_namespace))
+            .map(|&(name, _)| local(name))
+            .collect();
+        assert_eq!(found, expected, "members of {}", local(head_name));
+        if !found.is_empty() {
+            found_by_head.insert(local(head_name), found.into_iter().collect::<Vec<_>>());
+        }
+    }
+    // The blocks the schema sets are the ones that keep members out.
+    let expect = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        found_by_head["h"],
+        expect(&["abs", "abs_te", "te", "te_te", "tr"])
+    );
+    assert_eq!(found_by_head["hx"], expect(&["hx_tr"]));
+    assert_eq!(found_by_head["hr"], expect(&["hr_e"]));
+    assert_eq!(found_by_head["hd2"], expect(&["hd2_i"]));
+    assert!(!found_by_head.contains_key("hs"));
+    assert!(!found_by_head.contains_key("hd"));
+}
+
 /// The siblings are collected for a group only when a wildcard that reads
 /// them has `##definedSibling`: a particle of the group, or of a group it
 /// refers to.

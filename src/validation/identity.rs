@@ -1287,6 +1287,18 @@ impl ConstraintStruct {
         indices
     }
 
+    /// Whether a field of the topmost collection frame selects the attribute
+    /// `(local_name, ns)`: whether [`matching_fields`](Self::matching_fields)
+    /// would return an index for it, without the list being built.
+    pub(crate) fn current_attribute_matches_field(&self, local_name: NameId, ns: NameId) -> bool {
+        self.collection_stack.last().is_some_and(|frame| {
+            frame
+                .fields
+                .iter()
+                .any(|field| field.matches_attribute(local_name, ns))
+        })
+    }
+
     /// Store a field value at the given index in the topmost collection frame.
     ///
     /// Returns `true` if this is a second (or later) match for the same field slot
@@ -1330,6 +1342,14 @@ impl ConstraintStruct {
             }
         }
         false
+    }
+
+    /// Whether the closing element matches any active field axis and will
+    /// therefore inspect `typed_value` during `end_element_with_text`.
+    pub(crate) fn current_element_matches_field(&self) -> bool {
+        self.collection_stack
+            .iter()
+            .any(|frame| frame.fields.iter().any(ActiveAxis::will_exit_element_match))
     }
 
     /// Handle an element end event with text content for element-field matching.

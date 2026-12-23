@@ -260,6 +260,47 @@ fn test_duplicate_attribute() {
     );
 }
 
+/// A repeated attribute is reported where the run takes no value of an
+/// attribute: the first is checked in its lexical form alone, the second is
+/// left to the full step, which reports it.
+#[test]
+fn a_repeated_attribute_is_reported_where_no_value_is_taken() {
+    let schema_set = load_schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="root">
+                <xs:complexType>
+                    <xs:simpleContent>
+                        <xs:extension base="xs:string">
+                            <xs:attribute name="id" type="xs:string"/>
+                        </xs:extension>
+                    </xs:simpleContent>
+                </xs:complexType>
+            </xs:element>
+        </xs:schema>"#,
+    );
+    let id = schema_set.name_table.add("id");
+
+    let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+    let mut v = validator.start_run(TestSink::new());
+    let ns = empty_ns_context();
+
+    v.validate_element("root", "", None, None, &ns);
+    v.validate_attribute_by_id_novalue(id, None, "val1");
+    v.validate_attribute_by_id_novalue(id, None, "val2");
+    v.validate_end_of_attributes_novalue();
+    v.validate_text("hello");
+    assert_eq!(v.validate_end_element_verdict().0, SchemaValidity::Invalid);
+    v.end_validation().ok();
+
+    let repeated: Vec<_> = v
+        .sink
+        .errors
+        .iter()
+        .filter(|e| e.constraint == "cvc-complex-type.3")
+        .collect();
+    assert_eq!(repeated.len(), 1, "{:?}", v.sink.errors);
+}
+
 #[test]
 fn test_text_in_empty_content() {
     let schema_set = load_schema(
@@ -11648,5 +11689,100 @@ mod run_clock_tests {
         );
         let facts = PreparedSchemaFacts::of(&schema_set);
         assert!(facts.has_xpath_expressions && !facts.has_clock_reading_facets);
+    }
+}
+
+/// The early-exit switch of the XPath static context is never on in the
+/// validator: an assertion or a type alternative whose test raises an error
+/// on a later node, after an earlier node decided it, is still evaluated to
+/// the error, which makes it false (Structures §3.13.4.1, §3.12.4).
+#[cfg(feature = "xsd11")]
+mod early_exit_is_off_in_the_validator {
+    use super::*;
+
+    fn errors(
+        schema_set: &SchemaSet,
+        run: impl FnOnce(&mut ValidationRuntime<'_, TestSink>),
+    ) -> Vec<ValidationError> {
+        let validator =
+            SchemaValidator::new_fragment_buffer(schema_set, ValidationFlags::default());
+        let mut v = validator.start_run(TestSink::new());
+        run(&mut v);
+        v.end_validation().ok();
+        v.sink.errors
+    }
+
+    const ORDER_SCHEMA: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="order">
+            <xs:complexType>
+                <xs:sequence>
+                    <xs:element name="item" maxOccurs="unbounded">
+                        <xs:complexType>
+                            <xs:attribute name="qty" type="xs:string"/>
+                        </xs:complexType>
+                    </xs:element>
+                </xs:sequence>
+                <xs:assert test="exists(item[xs:integer(@qty) gt 15])"/>
+            </xs:complexType>
+        </xs:element>
+    </xs:schema>"#;
+
+    fn order(schema_set: &SchemaSet, quantities: &[&str]) -> Vec<ValidationError> {
+        let ns = empty_ns_context();
+        errors(schema_set, |v| {
+            v.validate_element("order", "", None, None, &ns);
+            v.validate_end_of_attributes();
+            for qty in quantities {
+                v.validate_element("item", "", None, None, &ns);
+                v.validate_attribute("qty", "", qty);
+                v.validate_end_of_attributes();
+                v.validate_end_element();
+            }
+            v.validate_end_element();
+        })
+    }
+
+    #[test]
+    fn an_assertion_whose_later_item_raises_is_not_satisfied() {
+        let schema_set = load_schema_xsd11(ORDER_SCHEMA);
+        let failed =
+            |errors: &[ValidationError]| errors.iter().any(|e| e.constraint == "cvc-assertion");
+        // The first item passes, the second is no integer: the test raises
+        // FORG0001, so it is false.
+        assert!(failed(&order(&schema_set, &["20", "x"])));
+        assert!(failed(&order(&schema_set, &["x", "20"])));
+        // Controls: satisfied, and not satisfied without an error.
+        assert!(order(&schema_set, &["20", "3"]).is_empty());
+        assert!(failed(&order(&schema_set, &["1", "3"])));
+    }
+
+    #[test]
+    fn a_type_alternative_whose_later_attribute_raises_is_not_selected() {
+        let schema_set = load_schema_xsd11(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                <xs:element name="e">
+                    <xs:complexType>
+                        <xs:attribute name="a" type="xs:string"/>
+                        <xs:attribute name="b" type="xs:string"/>
+                    </xs:complexType>
+                    <xs:alternative test="exists(@*[xs:integer(.) gt 15])" type="xs:error"/>
+                </xs:element>
+            </xs:schema>"#,
+        );
+        let ns = empty_ns_context();
+        let e = |a: &str, b: &str| {
+            errors(&schema_set, |v| {
+                v.validate_element("e", "", None, None, &ns);
+                v.validate_attribute("a", "", a);
+                v.validate_attribute("b", "", b);
+                v.validate_end_of_attributes();
+                v.validate_end_element();
+            })
+        };
+        // `a` passes, `b` is no integer: the test raises, so it is false and
+        // the declared type is kept.
+        assert!(e("20", "x").is_empty());
+        // Control: the test holds, and `xs:error` is selected.
+        assert!(!e("20", "3").is_empty());
     }
 }

@@ -22,6 +22,7 @@ pub use self::roxmltree::RoXmlNavigator;
 use std::borrow::Cow;
 
 use crate::ids::{SimpleTypeKey, TypeKey};
+use crate::namespace::{NameTable, QNameIds};
 use crate::types::value::XmlValue;
 
 /// Error type for navigator operations
@@ -108,7 +109,8 @@ pub enum XmlNodeOrder {
     After,
     /// Nodes are the same position
     Same,
-    /// Order cannot be determined (different documents)
+    /// Order cannot be determined: the nodes are in two trees the navigator
+    /// does not order (see [`DomNavigator::compare_position`])
     Unknown,
 }
 
@@ -148,6 +150,25 @@ pub trait DomNavigator: Clone {
     fn is_same_position(&self, other: &Self) -> bool;
 
     /// Compare document order of this position with another
+    ///
+    /// For two nodes of one tree the answer is `Before`, `After` or `Same`.
+    /// For nodes of two trees, a navigator that can order the trees answers
+    /// `Before` or `After`, for every pair of their nodes alike (XPath 2.0
+    /// §2.4.1: all the nodes of one tree are before all the nodes of the
+    /// other); both navigators of this crate do. A navigator that cannot
+    /// answers [`XmlNodeOrder::Unknown`].
+    ///
+    /// The XPath engine then orders such trees itself, wherever it sorts
+    /// nodes in document order (path steps, `|`, `intersect`, `except`): one
+    /// tree's nodes after another's, each tree in the navigator's document
+    /// order. An evaluation places a tree the first time it sorts its nodes
+    /// together with a pair the navigator cannot order: after the trees
+    /// already placed (or before the first one whose root the navigator puts
+    /// after its root), in the order of the trees' first nodes in that
+    /// sort's input. A tree keeps its place for the rest of the evaluation,
+    /// so the order of two trees does not change during it. The operators
+    /// `<<` and `>>` are false for a pair the navigator answers `Unknown`
+    /// for.
     fn compare_position(&self, other: &Self) -> XmlNodeOrder;
 
     /// Move this navigator to the position of another
@@ -219,6 +240,37 @@ pub trait DomNavigator: Clone {
 
     /// Get the prefix of the current node
     fn prefix(&self) -> &str;
+
+    /// The name of the current node as ids of `names`, when this navigator
+    /// keeps its names as ids of that very table (the same object, compared
+    /// by address); `None` otherwise, which means only: read the strings.
+    ///
+    /// When it answers, the ids are those of exactly the strings
+    /// [`local_name`](Self::local_name), [`namespace_uri`](Self::namespace_uri)
+    /// and [`prefix`](Self::prefix) return, and
+    /// [`QNameIds::names`](crate::namespace::QNameIds::names) is `names`. A
+    /// navigator may answer for some nodes and not for others. A caller gets
+    /// no ids of a table it does not hold: over another table a navigator
+    /// answers `None`, and it can do so before it reads anything of the node.
+    ///
+    /// Within one [`NameTable`] two ids are equal exactly when their strings
+    /// are, so a host that keeps one table for its documents and for the names
+    /// it looks for compares names as integers. The XPath engine does so for
+    /// the name test of a path step (`child::item`, `@p:id`, `namespace::p`):
+    /// it asks with the table of the expression's static context, and when it
+    /// gets no ids it compares the strings, with the same result.
+    ///
+    /// The default returns `None`, so an existing navigator needs no change and
+    /// is read as before; the default is inlined, so for such a navigator a path
+    /// step's comparison of ids compiles away. `document::BufferDocNavigator` answers for elements,
+    /// attributes and namespace nodes when `names` is the table its document
+    /// was built over (`BufferDocument::names`); a namespace node's name is its
+    /// prefix, in no namespace and with no prefix, as the data model names it.
+    #[inline]
+    fn name_ids(&self, names: &NameTable) -> Option<QNameIds<'_>> {
+        let _ = names;
+        None
+    }
 
     /// Get the string value of the current node
     fn value(&self) -> String;
@@ -303,6 +355,21 @@ pub trait DomNavigator: Clone {
     /// Returns a [`TypedValue`] that distinguishes validated values, untyped
     /// nodes, nilled elements, and element-only complex content.
     fn typed_value(&self) -> TypedValue;
+
+    /// The XDM nilled property of the current node (XDM 1.0 §5.8,
+    /// `dm:nilled`): whether it is an element that schema validation found
+    /// nilled. `false` for every other node, and for every node of a tree
+    /// that was never validated.
+    ///
+    /// The answer is always `matches!(self.typed_value(), TypedValue::Nilled)`,
+    /// which is the default implementation. A navigator that holds the
+    /// property apart from the typed value overrides it, so that a reader of
+    /// the property alone — `fn:nilled`, and the nilled clause of the
+    /// `element(N, T)` and `schema-element(N)` tests — does not compute the
+    /// typed value.
+    fn is_nilled(&self) -> bool {
+        matches!(self.typed_value(), TypedValue::Nilled)
+    }
 
     /// The XDM is-idrefs property of the current node (XDM 1.0 §5.6):
     /// whether it is an element or attribute whose typed value holds an
@@ -402,6 +469,106 @@ pub trait DomNavigator: Clone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `RoXmlNavigator` keeps the default `is_nilled`: a tree that was never
+    /// validated has no nilled element, whatever `xsi:nil` says. The document
+    /// node, `r`, `e` and `f` with their `xsi:nil`, the text and the comment:
+    /// eight nodes.
+    #[test]
+    fn roxml_is_nilled_is_false_on_every_node() {
+        let xml = concat!(
+            "<r xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'>",
+            "<e xsi:nil='true'/><f xsi:nil='1'>t</f><!--c--></r>",
+        );
+        let doc = ::roxmltree::Document::parse(xml).expect("parse xml");
+        let mut checked = 0;
+        let mut pending = vec![RoXmlNavigator::new(&doc)];
+        while let Some(node) = pending.pop() {
+            assert!(
+                !node.is_nilled(),
+                "{:?} {}",
+                node.node_type(),
+                node.local_name()
+            );
+            let mut attribute = node.clone();
+            if attribute.move_to_first_attribute() {
+                loop {
+                    assert!(!attribute.is_nilled(), "@{}", attribute.local_name());
+                    checked += 1;
+                    if !attribute.move_to_next_attribute() {
+                        break;
+                    }
+                }
+            }
+            checked += 1;
+            let mut child = node.clone();
+            if child.move_to_first_child() {
+                loop {
+                    pending.push(child.clone());
+                    if !child.move_to_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 8);
+    }
+
+    /// `RoXmlNavigator::value_ref` is its `value` on every node: elements of
+    /// one text run, of several and of none, the document node, attributes,
+    /// namespace nodes, comments and processing instructions.
+    #[test]
+    fn roxml_value_ref_is_value_on_every_node() {
+        let xml = concat!(
+            "<!--before--><?pi one?>",
+            "<r xmlns='urn:d' xmlns:p='urn:p' k='1'>t1<a x='1' p:y=' 2 '/>t2<!-- c --><?p  d ?>",
+            "<![CDATA[x]]>  <b>in</b> \n<p:c><d>t<e/>u</d></p:c><f/></r><!--after-->",
+        );
+        let doc = ::roxmltree::Document::parse(xml).expect("parse xml");
+        let mut checked = 0;
+        let mut pending = vec![RoXmlNavigator::new(&doc)];
+        while let Some(node) = pending.pop() {
+            let mut cursors = vec![node.clone()];
+            let mut attribute = node.clone();
+            if attribute.move_to_first_attribute() {
+                loop {
+                    cursors.push(attribute.clone());
+                    if !attribute.move_to_next_attribute() {
+                        break;
+                    }
+                }
+            }
+            let mut namespace = node.clone();
+            if namespace.move_to_first_namespace(NamespaceAxisScope::All) {
+                loop {
+                    cursors.push(namespace.clone());
+                    if !namespace.move_to_next_namespace(NamespaceAxisScope::All) {
+                        break;
+                    }
+                }
+            }
+            for nav in cursors {
+                assert_eq!(
+                    nav.value_ref(),
+                    nav.value(),
+                    "{:?} {}",
+                    nav.node_type(),
+                    nav.local_name()
+                );
+                checked += 1;
+            }
+            let mut child = node.clone();
+            if child.move_to_first_child() {
+                loop {
+                    pending.push(child.clone());
+                    if !child.move_to_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(checked > 25, "{checked}");
+    }
 
     #[test]
     fn test_dom_node_type_equality() {

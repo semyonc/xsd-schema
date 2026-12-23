@@ -64,6 +64,7 @@ pub use nfa::{
     CounterId, MatchInfo, NfaState, NfaTable, NfaTerm, NfaTransition, StateId, StateSet,
     TransitionKind, MAX_ACTIVE_CONFIGS, MAX_CLOSURE_WORK,
 };
+pub(crate) use nfa::{check_config_limit, check_work_limit, dominates, step_counter_transition};
 pub use particle::{apply_occurs, MaxOccurs};
 pub use substitution::{
     build_substitution_group_map, build_substitution_group_map_with_abstract,

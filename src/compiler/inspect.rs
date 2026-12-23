@@ -28,15 +28,17 @@
 //!   hits), a full state table with per-state origins, and an *exposure* line
 //!   naming the models that can reach [`MAX_ACTIVE_CONFIGS`].
 //!
-//! # The compiled view is what runs
+//! # The compiled view is what the validator prepares
 //!
 //! [`inspect_content_model`] compiles through [`compile_content_model_matcher`]
 //! — the same function
 //! [`SchemaValidator`](crate::validation::SchemaValidator) calls at
 //! construction — and derives the frontier through
-//! [`ActiveStates::try_from_nfa`], the same constructor the runtime uses. It
+//! [`ActiveStates::try_from_nfa`], the same constructor the validator uses. It
 //! runs no alternative path and applies no simplification, so the state table
-//! is the automaton validation executes, state ids included.
+//! is the automaton the validator prepares, state ids included. A validation
+//! run executes that automaton, or tables derived from it (the names its
+//! terms accept, a DFA, counters kept inline) that give the same answers.
 //!
 //! [`SchemaValidator::describe_content_model`](crate::validation::SchemaValidator::describe_content_model)
 //! goes one better: it reads the *already prepared* model out of the validator

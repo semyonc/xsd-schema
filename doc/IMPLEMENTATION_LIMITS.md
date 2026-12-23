@@ -118,7 +118,11 @@ refuses the schema components that need it (`xs:assert`, `xs:assertion`,
 `xs:alternative`, `xs:explicitTimezone`, `xs:openContent`,
 `xs:defaultOpenContent`, `xs:override`, `xpathDefaultNamespace`, `notNamespace`
 and `notQName` on `xs:any` and `xs:anyAttribute`, and an `xs:all` extension of
-an `xs:all`). One difference is silent there: it does not give an element a
+an `xs:all`). It also refuses an `xs:all` that holds an
+`<xs:group ref>` to a named `xs:all` group, which Structures 1.1 §3.8.6.2 (All
+Group Limited, clause 1.3) allows, with `cos-nonambig` and the message "xs:all
+group can only contain element particles in XSD 1.0". One difference is silent
+there: it does not give an element a
 wildcard takes its ·locally declared type· (Structures 1.1 §3.4.4.1) nor
 check it against a declaration of its name in the content model (§3.4.4.2
 clause 5): with a local `a` of `xs:int` followed by a lax wildcard,
@@ -368,13 +372,13 @@ covers — is validated and compared on an ordinary 2 MiB thread. The time of
 these walks grows linearly with the depth as well: an element of a
 `BufferDocument` finds the namespaces in scope without visiting its ancestors
 (*Namespace scope* in `BUFFER_DOCUMENT_OVERVIEW.md`), so 100,000 nested levels
-are validated in about 0.05 s and serialized in about 0.015 s in an optimized
+are validated in about 0.03 s and serialized in about 0.015 s in an optimized
 build, whether one element declares the namespaces or every element declares
 the default namespace again. Two shapes still cost more. When each level adds
 a prefix, every element has that many namespace nodes, and the walks that read
 them (validation, serialization, the `namespace::` axis) take time quadratic in
 the depth. When the levels rebind two prefixes in turn, the walks are quadratic
-too (20,000 levels, about 1.4 s). A host that
+too (20,000 levels, about 1.5 s). A host that
 reads documents of untrusted depth sets `ParseLimits::max_depth` on the runtime
 or the document builder (§4), which bounds the depth of the text it reads and
 so of the trees it builds. The parser of a third-party tree is its own: roxmltree

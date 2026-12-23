@@ -725,6 +725,77 @@ pub struct PlanRef<'a> {
 }
 
 impl PlanData {
+    /// Gives back what the tables do not use: a plan kept in a running
+    /// program (`Plan`) holds its tables' lengths, not the spare capacity
+    /// the builder's appends left, which depends on the order they ran in.
+    /// The harness's `delegates` is left to the caller.
+    #[cfg(feature = "plan-build")]
+    pub(crate) fn shrink_to_fit(&mut self) {
+        // Every table, by name: a new one is a compile error here.
+        let PlanData {
+            namespaces,
+            names,
+            name_table,
+            roots,
+            globals,
+            global_attrs,
+            types,
+            children,
+            states,
+            transitions,
+            wilds,
+            attr_wilds,
+            wild_ns,
+            attrs,
+            uniques,
+            xsi_sets,
+            xsi_types,
+            checks,
+            bounds,
+            enum_literals,
+            members,
+            literals,
+            pattern_steps,
+            patterns,
+            pattern_trans,
+            alphabets,
+            excluded,
+            bytes,
+            hint_check: _,
+            skip_child: _,
+            lax_child: _,
+            delegates: _,
+        } = self;
+        namespaces.shrink_to_fit();
+        names.shrink_to_fit();
+        name_table.shrink_to_fit();
+        roots.shrink_to_fit();
+        globals.shrink_to_fit();
+        global_attrs.shrink_to_fit();
+        types.shrink_to_fit();
+        children.shrink_to_fit();
+        states.shrink_to_fit();
+        transitions.shrink_to_fit();
+        wilds.shrink_to_fit();
+        attr_wilds.shrink_to_fit();
+        wild_ns.shrink_to_fit();
+        attrs.shrink_to_fit();
+        uniques.shrink_to_fit();
+        xsi_sets.shrink_to_fit();
+        xsi_types.shrink_to_fit();
+        checks.shrink_to_fit();
+        bounds.shrink_to_fit();
+        enum_literals.shrink_to_fit();
+        members.shrink_to_fit();
+        literals.shrink_to_fit();
+        pattern_steps.shrink_to_fit();
+        patterns.shrink_to_fit();
+        pattern_trans.shrink_to_fit();
+        alphabets.shrink_to_fit();
+        excluded.shrink_to_fit();
+        bytes.shrink_to_fit();
+    }
+
     /// The plan as slices.
     pub fn as_ref(&self) -> PlanRef<'_> {
         PlanRef {

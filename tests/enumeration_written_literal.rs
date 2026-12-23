@@ -10,6 +10,10 @@ use xsd_schema::validation::{
 use xsd_schema::{SchemaSet, SchemaSetBuilder, XsdVersion};
 
 fn compile(version: XsdVersion, base: &str, values: &[&str]) -> SchemaSet {
+    try_compile(version, base, values).expect("schema compiles")
+}
+
+fn try_compile(version: XsdVersion, base: &str, values: &[&str]) -> Result<SchemaSet, String> {
     let enumeration: String = values
         .iter()
         .map(|v| format!(r#"<xs:enumeration value="{v}"/>"#))
@@ -23,8 +27,8 @@ fn compile(version: XsdVersion, base: &str, values: &[&str]) -> SchemaSet {
     SchemaSetBuilder::with_version(version)
         .add_source(&xsd, "file:///enumeration_written_literal.xsd")
         .and_then(|b| b.compile())
-        .expect("schema compiles")
-        .into_schema_set()
+        .map(|c| c.into_schema_set())
+        .map_err(|e| e.to_string())
 }
 
 fn valid(ss: &SchemaSet, value: &str) -> bool {
@@ -70,14 +74,6 @@ fn written_and_equal_values() {
                     ("PT25H", false),
                 ],
             ),
-            // `xs:boolean` admits no `enumeration` facet (Datatypes §3.3.2.3:
-            // "pattern assertions"); the crate compiles one, and this row
-            // checks only that the written literal and the value agree.
-            (
-                "xs:boolean",
-                &["true"],
-                &[("true", true), ("1", true), ("false", false)],
-            ),
             (
                 "xs:hexBinary",
                 &["0FB7"],
@@ -95,6 +91,17 @@ fn written_and_equal_values() {
                 assert_eq!(valid(&ss, value), *expected, "{version:?} {base} {value:?}");
             }
         }
+        // `xs:boolean` admits no `enumeration` facet (Datatypes §4.1.5,
+        // Applicable Facets: boolean takes "pattern, whiteSpace, assertions";
+        // §3.3.2.3: "pattern assertions"): the schema is refused.
+        let refused = try_compile(version, "xs:boolean", &["true"]);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("cos-applicable-facets")),
+            "{version:?} xs:boolean: {:?}",
+            refused.map(|_| ())
+        );
     }
 }
 

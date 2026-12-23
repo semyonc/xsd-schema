@@ -268,19 +268,41 @@ pub(super) fn validate_all_redefine_attribute_group_restrictions(
                 // must also have {value constraint} = (fixed, V). It cannot
                 // be relaxed to (default, V), nor removed entirely. The W3C
                 // `schM10` fixture exercises the fixed→default relaxation.
+                // V is a value, not a literal — §3.4.6.3, an attribute use G
+                // subsumes S when "5.2.2 SVC.{variety} = fixed and
+                // SVC.{value} is equal or identical to GVC.{value}" — so the
+                // two are compared as `validate_attribute_restriction`
+                // compares them for a complex type restriction: in the base
+                // use's type, each read with the namespace bindings it was
+                // written with (`1` and `01` are one `xs:int`, `p:x` and
+                // `q:x` one `xs:QName` when `p` and `q` are bound alike).
                 if let Some(ref base_fixed) = ba.fixed_value {
-                    let derived_matches =
-                        da.fixed_value.as_ref().is_some_and(|dv| dv == base_fixed);
+                    let derived_matches = da.fixed_value.as_deref().is_some_and(|dv| {
+                        crate::validation::simple::fixed_values_equal_in(
+                            dv,
+                            schema_set.value_constraint_namespaces(da.fixed_source.as_ref()),
+                            base_fixed,
+                            schema_set.value_constraint_namespaces(ba.fixed_source.as_ref()),
+                            ba.resolved_type,
+                            schema_set,
+                        )
+                    });
                     if !derived_matches {
                         let attr_name_str = schema_set.name_table.resolve(da.name).to_string();
+                        let what = match da.fixed_value {
+                            Some(ref dv) => format!(
+                                "changes the base 'fixed=\"{}\"' value to '{}'",
+                                base_fixed, dv,
+                            ),
+                            None => format!(
+                                "relaxes or removes the base 'fixed=\"{}\"' value constraint",
+                                base_fixed,
+                            ),
+                        };
                         errors.push(make_redefine_attr_group_restriction_error(
                             schema_set,
                             derived,
-                            &format!(
-                                "attribute '{}' relaxes or removes the base 'fixed=\"{}\"' \
-                                 value constraint",
-                                attr_name_str, base_fixed,
-                            ),
+                            &format!("attribute '{}' {}", attr_name_str, what),
                         ));
                         stats.errors += 1;
                         failed = true;

@@ -1,16 +1,19 @@
-//! Element index by local-name hash for the document buffer.
+//! An index of node references by a hash of a local name.
 //!
 //! [`ElementIndex`] maps [`QNameAtom::local_name_hash`](super::qname::QNameAtom::local_name_hash)
 //! values to lists of node references, giving O(1) lookup by element name.
 //! Callers **must** filter results by full QName because hash collisions are expected.
+//!
+//! No document holds one: the document builder files nothing in an index of
+//! this kind, and the navigator and XPath find elements by walking the tree.
 
 use ahash::RandomState;
 use std::collections::HashMap;
 
 /// Index from `local_name_hash` → list of node references.
 ///
-/// Used by the navigator to quickly locate elements by name without a
-/// full document scan.  Because different QNames may share the same
+/// A host that keeps one fills it itself: no document holds one (see the
+/// [module documentation](self)). Because different QNames may share the same
 /// `local_name_hash`, callers must perform a secondary equality check
 /// against the full [`QNameAtom`](super::qname::QNameAtom).
 ///

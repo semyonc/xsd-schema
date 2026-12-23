@@ -1,5 +1,6 @@
-//! Validation modules generated at build time: what they answer, and the
-//! interpreter they run on (feature `plan`).
+//! Validation tables: modules generated at build time and plans built at
+//! start-up, what they answer, and the interpreter they run on (feature
+//! `plan`).
 //!
 //! A usual business application works with a fixed set of schemas that is
 //! known when the project is created. The invoices, orders, tax messages or
@@ -14,11 +15,16 @@
 //! start-up, and a valid document is answered without a
 //! [`SchemaSet`](crate::SchemaSet).
 //!
-//! A program that receives its schemas while it runs is not served by this:
-//! it compiles them with [`SchemaSetBuilder`](crate::SchemaSetBuilder) and
-//! validates with [`SchemaValidator`](crate::validation::SchemaValidator),
-//! the dynamic validator, which stays the complete one. A generated module
-//! uses that same validator for every document its tables do not decide.
+//! A program that reads its schema when it starts, not when it is built, can
+//! build the same tables then, from the set it compiled: `Plan` (feature
+//! `plan-build`, [below](#a-plan-built-at-start-up)). A program that meets
+//! a new schema every few documents (an editor, a validation service for any
+//! schema) compiles it with [`SchemaSetBuilder`](crate::SchemaSetBuilder)
+//! and validates with [`SchemaValidator`](crate::validation::SchemaValidator),
+//! the dynamic validator, which stays the complete one: tables pay for their
+//! building only over many documents of one schema. A generated module, and
+//! a program with a `Plan`, use that same validator for every document the
+//! tables do not decide.
 //!
 //! # A generated module
 //!
@@ -31,21 +37,38 @@
 //! | `invoice::with_schema_set(\|set\| …) -> Result<R, SchemaUnavailable>` | This thread's [`SchemaSet`](crate::SchemaSet), the one `validate` falls back to, for typed values, other validation flags or other parse limits |
 //!
 //! A [`Scratch`] holds the buffers of `check` between calls: one per thread
-//! or task; any module's calls may share it. Its tables are plain `static`
-//! data, read by every thread at once (the module asserts that they are
-//! `Sync`).
+//! or task; any module's or plan's calls may share it. A module's tables are
+//! plain `static` data, read by every thread at once (the module asserts
+//! that they are `Sync`).
+//!
+//! # A plan built at start-up
+//!
+//! With the feature `plan-build`, `Plan::build(&set)` (every global element)
+//! or `Plan::build_for_roots(&set, &[(namespace, local)])` builds the tables
+//! in the running program, from a [`SchemaSet`](crate::SchemaSet) it has
+//! compiled, and returns them with a `PlanReport` (what they leave to the
+//! dynamic validator). `plan.check(&[u8], &mut Scratch) -> Verdict` answers
+//! as a module's `check` does. A plan has no `validate`: the program has the
+//! set, and on [`Verdict::Unknown`] runs its own
+//! [`SchemaValidator`](crate::validation::SchemaValidator) over it. The plan
+//! does not borrow the set (a plan is `Send` and `Sync`; a `SchemaSet` is
+//! `Send` but not `Sync`), so nothing stops a program from pairing it with
+//! another set: its `Valid` holds for the set it was built from. A plan for
+//! an XSD 1.1 set needs the `xsd11` feature, as a generated module does;
+//! without it, building one is an error (`PlanError::NeedsXsd11`).
 //!
 //! # What `Valid` means
 //!
-//! `check` answers [`Verdict::Valid`] only for a document that the dynamic
-//! validator of the program's own build accepts: `drive_quick_xml_bytes`
-//! over the same bytes, against the set compiled from the schema documents
-//! the module embeds, with the flags of the module's `validate`
-//! ([`ValidationFlags::default`], and for an XSD 1.1 module also
-//! `PROCESS_ASSERTIONS`) and the default
-//! [`ParseLimits`](crate::xml::ParseLimits) (which bound nothing), returns
-//! `Ok`, reports no error, and finds the root valid, provided this build
-//! compiles the module's schema. A build with `xsd11` does (the generator is
+//! `check`, a module's or a `Plan`'s, answers [`Verdict::Valid`] only for a
+//! document that the dynamic validator of the program's own build accepts:
+//! `drive_quick_xml_bytes` over the same bytes, against the set compiled
+//! from the schema documents the module embeds (for a `Plan`, the set it was
+//! built from), with the flags of a module's `validate`
+//! ([`ValidationFlags::default`], and for XSD 1.1 also `PROCESS_ASSERTIONS`)
+//! and the default [`ParseLimits`](crate::xml::ParseLimits) (which bound
+//! nothing), returns `Ok`, reports no error, and finds the root valid,
+//! provided this build compiles the module's schema (a `Plan`'s set is
+//! compiled by this build). A build with `xsd11` does (the generator is
 //! that build, and it compiled the same documents the same way before it
 //! wrote the module); a build without it compiles them with its own regular
 //! expression engine, and when that refuses one (a pattern beyond its size
@@ -56,7 +79,7 @@
 //! structure), not why a document would be invalid. So:
 //!
 //! - `Unknown` is not "invalid": every error message comes from the dynamic
-//!   validator, through `validate`;
+//!   validator, through a module's `validate` or the program's own run of it;
 //! - `check` reports no warnings;
 //! - a caller that validates with other flags (`STRICT_MODE`,
 //!   `ALLOW_XML_ATTRIBUTES`) or other parse limits does not take `check`'s
@@ -112,6 +135,9 @@ pub mod delegate;
 #[cfg(feature = "plan-build")]
 #[doc(hidden)]
 pub mod emit;
+// A plan built in a running program: `Plan`, re-exported below.
+#[cfg(feature = "plan-build")]
+mod load;
 #[cfg(feature = "plan-build")]
 #[doc(hidden)]
 pub mod pattern;
@@ -122,14 +148,16 @@ mod t8;
 mod tests;
 
 pub use interp::{Scratch, UnknownReason, Verdict};
+#[cfg(feature = "plan-build")]
+pub use load::{Plan, PlanError, PlanReport};
 // The harness's value tiers and pattern checks.
 #[doc(hidden)]
 pub use interp::{check_with, in_alphabet, table_accepts, Shipped, Stop, ValueTier};
 
-// A plan built and run in a program (a load-time plan) is not part of the
-// public API in this release: these are support for the generator, for
-// generated modules and for this crate's tests, and may change. A program
-// limits a module to chosen roots with `codegen::Configuration::root`.
+// The raw tables and the functions over them: support for the generator, for
+// generated modules, for `Plan` and for this crate's tests, and may change. A
+// program builds and runs a plan through `Plan`, and limits a generated
+// module to chosen roots with `codegen::Configuration::root`.
 #[cfg(feature = "plan-build")]
 #[doc(hidden)]
 pub use builder::{build, build_roots, BuildReport};

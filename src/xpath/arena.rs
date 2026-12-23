@@ -6,7 +6,12 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use num_bigint::BigInt;
+use rust_decimal::Decimal;
+
 use crate::xpath::ast::AstNode;
+use crate::xpath::eval::KeptStep;
+use crate::xpath::optimize::Form;
 
 /// Unique identifier for an AST node within an arena.
 ///
@@ -70,9 +75,39 @@ impl SourceSpan {
 /// This enables efficient allocation and avoids recursive Box structures.
 pub struct AstArena {
     nodes: Vec<AstNode>,
+    /// The values of numeric literals, converted when the expression is
+    /// bound, by node id in ascending order: an evaluation copies the value
+    /// instead of converting the literal's text. A node handed out mutably
+    /// loses its value, and then is converted when it is evaluated.
+    literals: Vec<(AstNodeId, NumericLiteral)>,
+    /// What an evaluation of a path step or a filter expression would
+    /// compute from the tree alone, by node id in ascending order; kept once
+    /// the whole expression is bound. A step's kept data depends on the nodes
+    /// below it, so it is valid only while the arena is unchanged: while
+    /// `steps_serial` is [`serial`](Self::serial).
+    steps: Vec<(AstNodeId, KeptStep)>,
+    /// The serial `steps` was kept at.
+    steps_serial: u64,
+    /// What compiling decided about each node, by node id: work its handler
+    /// can skip ([`Form`]). Empty when nothing was decided, and shorter than
+    /// `nodes` when the last nodes are plain. Like `steps`, valid only while
+    /// `forms_serial` is [`serial`](Self::serial): after any change of the
+    /// arena every node reads as plain.
+    forms: Vec<Form>,
+    /// The serial `forms` was installed at.
+    forms_serial: u64,
     /// What this arena's node ids mean, as a number no other arena — live or
     /// dropped — ever carries; see [`serial`](Self::serial).
     serial: u64,
+}
+
+/// The value of a numeric literal, kept by [`AstArena`] when the expression
+/// is bound.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NumericLiteral {
+    Integer(BigInt),
+    Decimal(Decimal),
+    Double(f64),
 }
 
 /// Source of [`AstArena::serial`]. Starts at 1, so that 0 can stand for "no
@@ -103,9 +138,21 @@ impl Clone for AstArena {
     /// A clone can be changed independently of the original, so it is a
     /// different arena and gets its own serial.
     fn clone(&self) -> Self {
+        let serial = next_arena_serial();
+        let kept = self.steps_serial == self.serial;
+        let decided = self.forms_serial == self.serial;
         Self {
             nodes: self.nodes.clone(),
-            serial: next_arena_serial(),
+            literals: self.literals.clone(),
+            steps: if kept { self.steps.clone() } else { Vec::new() },
+            steps_serial: if kept { serial } else { 0 },
+            forms: if decided {
+                self.forms.clone()
+            } else {
+                Vec::new()
+            },
+            forms_serial: if decided { serial } else { 0 },
+            serial,
         }
     }
 }
@@ -116,6 +163,11 @@ impl AstArena {
     pub fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            literals: Vec::new(),
+            steps: Vec::new(),
+            steps_serial: 0,
+            forms: Vec::new(),
+            forms_serial: 0,
             serial: next_arena_serial(),
         }
     }
@@ -125,6 +177,11 @@ impl AstArena {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             nodes: Vec::with_capacity(capacity),
+            literals: Vec::new(),
+            steps: Vec::new(),
+            steps_serial: 0,
+            forms: Vec::new(),
+            forms_serial: 0,
             serial: next_arena_serial(),
         }
     }
@@ -167,6 +224,7 @@ impl AstArena {
     #[inline]
     pub fn get_mut(&mut self, id: AstNodeId) -> &mut AstNode {
         self.serial = next_arena_serial();
+        self.forget_literal(id);
         &mut self.nodes[id as usize]
     }
 
@@ -180,7 +238,80 @@ impl AstArena {
     #[inline]
     pub fn try_get_mut(&mut self, id: AstNodeId) -> Option<&mut AstNode> {
         self.serial = next_arena_serial();
+        self.forget_literal(id);
         self.nodes.get_mut(id as usize)
+    }
+
+    /// Keep `value` as the value of the numeric literal `id`, for its
+    /// evaluations to copy. The node keeps its text, and its meaning does not
+    /// change, so the serial stays.
+    pub(crate) fn set_literal(&mut self, id: AstNodeId, value: NumericLiteral) {
+        match self.literals.binary_search_by_key(&id, |(at, _)| *at) {
+            Ok(index) => self.literals[index].1 = value,
+            Err(index) => self.literals.insert(index, (id, value)),
+        }
+    }
+
+    /// The value kept for the numeric literal `id`, if any.
+    #[inline]
+    pub(crate) fn literal(&self, id: AstNodeId) -> Option<&NumericLiteral> {
+        self.literals
+            .binary_search_by_key(&id, |(at, _)| *at)
+            .ok()
+            .map(|index| &self.literals[index].1)
+    }
+
+    /// Keep `steps` for the arena as it is now (see `steps`).
+    pub(crate) fn set_kept_steps(&mut self, steps: Vec<(AstNodeId, KeptStep)>) {
+        self.steps = steps;
+        self.steps_serial = self.serial;
+    }
+
+    /// What was kept for the path step or filter expression `id`, if the
+    /// arena has not changed since.
+    #[inline]
+    pub(crate) fn kept_step(&self, id: AstNodeId) -> Option<&KeptStep> {
+        if self.steps_serial != self.serial {
+            return None;
+        }
+        self.steps
+            .binary_search_by_key(&id, |(at, _)| *at)
+            .ok()
+            .map(|index| &self.steps[index].1)
+    }
+
+    /// Install `forms`, by node id, as what compiling decided about the arena
+    /// as it is now, in place of every earlier decision (a node past the end
+    /// of `forms` is plain; nothing is kept when every node is). Unlike
+    /// [`get_mut`](Self::get_mut) this changes no node, so the serial stays,
+    /// and with it the kept literals and steps; the next change of the arena
+    /// makes every node plain again.
+    pub(crate) fn set_forms(&mut self, forms: Vec<Form>) {
+        self.forms = if forms.iter().all(|form| *form == Form::Plain) {
+            Vec::new()
+        } else {
+            forms
+        };
+        self.forms_serial = self.serial;
+    }
+
+    /// What compiling decided about the node `id`: [`Form::Plain`] when
+    /// nothing was decided, and for every node once the arena has changed
+    /// since.
+    #[inline]
+    pub(crate) fn form(&self, id: AstNodeId) -> Form {
+        if self.forms_serial != self.serial {
+            return Form::Plain;
+        }
+        self.forms.get(id as usize).copied().unwrap_or(Form::Plain)
+    }
+
+    /// Drop the value kept for `id`: its node is being handed out mutably.
+    #[inline]
+    fn forget_literal(&mut self, id: AstNodeId) {
+        if let Ok(index) = self.literals.binary_search_by_key(&id, |(at, _)| *at) {
+            self.literals.remove(index);
+        }
     }
 
     /// Get the number of nodes in the arena.
@@ -199,6 +330,9 @@ impl AstArena {
     #[inline]
     pub fn clear(&mut self) {
         self.nodes.clear();
+        self.literals.clear();
+        self.steps.clear();
+        self.forms.clear();
         self.serial = next_arena_serial();
     }
 
@@ -268,6 +402,100 @@ mod tests {
         let arena = AstArena::new();
         assert!(arena.try_get(0).is_none());
         assert!(arena.try_get(100).is_none());
+    }
+
+    /// An arena of three nodes with the forms the compiler could decide for
+    /// `(1)`: the `Expr` forwards to the literal.
+    fn decided() -> AstArena {
+        let mut arena = AstArena::new();
+        let one = arena.add(AstNode::Value(ValueNode::Integer("1".to_string())));
+        let expr = arena.add(AstNode::Expr(crate::xpath::ast::ExprNode::single(
+            one,
+            SourceSpan::new(0, 3),
+        )));
+        arena.add(AstNode::Value(ValueNode::Empty));
+        arena.set_forms(vec![Form::Plain, Form::Forward(one), Form::Plain]);
+        assert_eq!(arena.form(expr), Form::Forward(one));
+        arena
+    }
+
+    #[test]
+    fn forms_read_as_installed_and_plain_past_the_end() {
+        let arena = decided();
+        assert_eq!(arena.form(0), Form::Plain);
+        assert_eq!(arena.form(1), Form::Forward(0));
+        assert_eq!(arena.form(2), Form::Plain);
+        assert_eq!(arena.form(3), Form::Plain);
+        assert_eq!(arena.form(NO_NODE), Form::Plain);
+    }
+
+    #[test]
+    fn every_change_of_the_arena_makes_every_node_plain() {
+        let mut arena = decided();
+        arena.add(AstNode::Value(ValueNode::Empty));
+        assert_eq!(arena.form(1), Form::Plain);
+
+        let mut arena = decided();
+        let _ = arena.get_mut(2);
+        assert_eq!(arena.form(1), Form::Plain, "get_mut of another node");
+
+        let mut arena = decided();
+        let _ = arena.try_get_mut(0);
+        assert_eq!(arena.form(1), Form::Plain);
+
+        let mut arena = decided();
+        let _ = arena.try_get_mut(99);
+        assert_eq!(arena.form(1), Form::Plain, "even a miss");
+
+        let mut arena = decided();
+        arena.clear();
+        arena.add(AstNode::Value(ValueNode::Empty));
+        arena.add(AstNode::Value(ValueNode::Empty));
+        assert_eq!(arena.form(1), Form::Plain, "cleared and filled again");
+    }
+
+    #[test]
+    fn kept_values_do_not_touch_the_forms() {
+        let mut arena = decided();
+        arena.set_literal(0, NumericLiteral::Integer(1.into()));
+        arena.set_kept_steps(Vec::new());
+        assert_eq!(arena.form(1), Form::Forward(0));
+    }
+
+    #[test]
+    fn a_new_decision_replaces_every_earlier_one() {
+        let mut arena = decided();
+        arena.set_forms(vec![Form::Plain, Form::Plain, Form::Forward(0)]);
+        assert_eq!(arena.form(1), Form::Plain);
+        assert_eq!(arena.form(2), Form::Forward(0));
+        arena.set_forms(Vec::new());
+        assert_eq!(arena.form(2), Form::Plain);
+    }
+
+    #[test]
+    fn a_clone_carries_only_valid_forms() {
+        let arena = decided();
+        let clone = arena.clone();
+        assert_ne!(clone.serial(), arena.serial());
+        assert_eq!(clone.form(1), Form::Forward(0));
+
+        // Changing the clone leaves the original's decisions alone.
+        let mut changed = clone.clone();
+        changed.add(AstNode::Value(ValueNode::Empty));
+        assert_eq!(changed.form(1), Form::Plain);
+        assert_eq!(arena.form(1), Form::Forward(0));
+
+        // A clone of a changed arena has none, not even after its serial
+        // moves on.
+        let stale = changed.clone();
+        assert_eq!(stale.form(1), Form::Plain);
+    }
+
+    #[test]
+    fn the_arena_stays_send_and_sync() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<AstArena>();
+        send_sync::<Form>();
     }
 
     #[test]

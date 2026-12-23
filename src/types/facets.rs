@@ -749,20 +749,31 @@ impl FacetSet {
 
     /// Check if the facet set is empty (no facets defined)
     pub fn is_empty(&self) -> bool {
-        self.length.is_none()
-            && self.min_length.is_none()
-            && self.max_length.is_none()
-            && self.patterns.iter().all(|step| step.is_empty())
-            && self.enumeration.is_none()
-            && self.whitespace.is_none()
-            && self.min_inclusive.is_none()
-            && self.max_inclusive.is_none()
-            && self.min_exclusive.is_none()
-            && self.max_exclusive.is_none()
-            && self.total_digits.is_none()
-            && self.fraction_digits.is_none()
-            && self.assertions.is_empty()
-            && self.explicit_timezone.is_none()
+        self.whitespace.is_none() && !self.has_non_whitespace_facets()
+    }
+
+    /// Whether the set has a constraining facet other than `whiteSpace`.
+    ///
+    /// The built-in types (`xs:string`, `xs:token`, `xs:boolean`, `xs:date`,
+    /// `xs:decimal`, …) all have a `whiteSpace` facet, so [`is_empty`](Self::is_empty)
+    /// is `false` for them. A caller that needs the verdict on a value and
+    /// not its normalized form asks this instead: without such a facet the
+    /// type's lexical space alone decides.
+    #[inline]
+    pub(crate) fn has_non_whitespace_facets(&self) -> bool {
+        self.length.is_some()
+            || self.min_length.is_some()
+            || self.max_length.is_some()
+            || self.patterns.iter().any(|step| !step.is_empty())
+            || self.enumeration.is_some()
+            || self.min_inclusive.is_some()
+            || self.max_inclusive.is_some()
+            || self.min_exclusive.is_some()
+            || self.max_exclusive.is_some()
+            || self.total_digits.is_some()
+            || self.fraction_digits.is_some()
+            || !self.assertions.is_empty()
+            || self.explicit_timezone.is_some()
     }
 
     /// Set length facet
@@ -1706,8 +1717,13 @@ impl FacetSet {
             Some(ws) => normalize_whitespace(value, ws.value),
             None => Cow::Borrowed(value),
         };
-        let check_value: &str = &normalized;
+        self.validate_normalized_string(&normalized)
+    }
 
+    /// Validate length, pattern, and enumeration facets on a string that has
+    /// already been whitespace-normalized according to the type's effective
+    /// `whiteSpace` mode (avoiding a second normalization pass).
+    pub(crate) fn validate_normalized_string(&self, check_value: &str) -> FacetResult<()> {
         // Check length facet
         if let Some(ref length) = self.length {
             let len = check_value.chars().count() as u64;
@@ -1741,18 +1757,7 @@ impl FacetSet {
             }
         }
 
-        // Check all pattern steps (each step's alternatives are OR'd; all
-        // steps must match).
-        self.check_patterns(check_value)?;
-
-        // Check enumeration
-        if let Some(ref enumeration) = self.enumeration {
-            if !enumeration.values.contains(check_value) {
-                return Err(FacetError::enumeration(check_value));
-            }
-        }
-
-        Ok(())
+        self.validate_normalized_patterns_enums(check_value)
     }
 
     /// Validate only pattern and enumeration facets on a string value.
@@ -1762,8 +1767,12 @@ impl FacetSet {
             Some(ws) => normalize_whitespace(value, ws.value),
             None => Cow::Borrowed(value),
         };
-        let check_value: &str = &normalized;
+        self.validate_normalized_patterns_enums(&normalized)
+    }
 
+    /// Validate only pattern and enumeration facets on an already
+    /// whitespace-normalized string (avoiding a second normalization pass).
+    pub(crate) fn validate_normalized_patterns_enums(&self, check_value: &str) -> FacetResult<()> {
         self.check_patterns(check_value)?;
 
         if let Some(ref enumeration) = self.enumeration {
@@ -2320,6 +2329,11 @@ fn is_xsd_ws(b: u8) -> bool {
 /// once and bulk-copies the unchanged runs around each replaced byte.
 fn replace_whitespace(s: &str) -> Cow<'_, str> {
     let bytes = s.as_bytes();
+    // Single-pass fast path: #x9, #xA, #xD are all < 0x20, while #x20 and
+    // every multi-byte UTF-8 byte are >= 0x20.
+    if bytes.iter().all(|&b| b >= b' ') {
+        return Cow::Borrowed(s);
+    }
     if !bytes.iter().any(|&b| matches!(b, b'\t' | b'\r' | b'\n')) {
         return Cow::Borrowed(s);
     }
@@ -2350,6 +2364,13 @@ fn replace_whitespace(s: &str) -> Cow<'_, str> {
 /// than one `char` at a time.
 fn collapse_whitespace(s: &str) -> Cow<'_, str> {
     let bytes = s.as_bytes();
+    // Single-pass fast path: every XSD whitespace byte (#x20/#x9/#xA/#xD) is
+    // <= 0x20, while all non-whitespace printable ASCII and UTF-8 bytes are >
+    // 0x20. Clean values (and empty strings) borrow immediately without the
+    // trim + core scan below.
+    if bytes.iter().all(|&b| b > b' ') {
+        return Cow::Borrowed(s);
+    }
     // Trim XSD whitespace from both ends. The cut points are ASCII bytes, hence
     // always char boundaries.
     let Some(start) = bytes.iter().position(|&b| !is_xsd_ws(b)) else {
@@ -2566,6 +2587,14 @@ impl FacetKind {
 }
 
 /// Check if a facet is applicable to a type (using XmlTypeCode)
+///
+/// Datatypes §4.1.5, Applicable Facets: "If {variety} is list, then the
+/// applicable facets are assertions, length, minLength, maxLength, pattern,
+/// enumeration, and whiteSpace. … In all other cases ({variety} is atomic and
+/// {primitive type definition} is not absent), then the applicable facets are
+/// shown in the table below." The built-in list types (`NMTOKENS`, `IDREFS`,
+/// `ENTITIES`) answer the list case, every other built-in type the row of its
+/// primitive.
 pub fn facet_applicable_for_type(facet: FacetKind, type_code: XmlTypeCode) -> FacetApplicability {
     use FacetApplicability::*;
     use FacetKind::*;
@@ -2580,9 +2609,30 @@ pub fn facet_applicable_for_type(facet: FacetKind, type_code: XmlTypeCode) -> Fa
             _ => NotApplicable,
         },
 
-        // Pattern and enumeration apply to all atomic types
-        Pattern | Enumeration => {
-            if type_code.is_atomic() || type_code == AnySimpleType || type_code == AnyAtomicType {
+        // Pattern applies to all atomic types and to lists
+        Pattern => {
+            if type_code.is_atomic()
+                || matches!(type_code, NmTokens | IdRefs | Entities)
+                || type_code == AnySimpleType
+                || type_code == AnyAtomicType
+            {
+                Applicable
+            } else {
+                NotApplicable
+            }
+        }
+
+        // Enumeration applies to all atomic types but boolean (Datatypes
+        // §4.1.5, Applicable Facets: "boolean | pattern, whiteSpace,
+        // assertions"; §3.3.2.3), and to lists.
+        Enumeration => {
+            if type_code == Boolean {
+                NotApplicable
+            } else if type_code.is_atomic()
+                || matches!(type_code, NmTokens | IdRefs | Entities)
+                || type_code == AnySimpleType
+                || type_code == AnyAtomicType
+            {
                 Applicable
             } else {
                 NotApplicable
@@ -2595,8 +2645,9 @@ pub fn facet_applicable_for_type(facet: FacetKind, type_code: XmlTypeCode) -> Fa
             NormalizedString | Token | Language | NmToken | Name | NCName | Id | IdRef | Entity => {
                 Applicable
             }
-            // All other atomic types can have whitespace
+            // All other atomic types can have whitespace, and lists
             _ if type_code.is_atomic() => Applicable,
+            NmTokens | IdRefs | Entities => Applicable,
             _ => NotApplicable,
         },
 

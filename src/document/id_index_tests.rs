@@ -233,7 +233,7 @@ fn replacing_an_xml_id_with_a_non_ncname_leaves_nothing_filed() {
     assert_eq!(xml_of(&doc), r#"<e xml:id="1bad"/>"#);
     assert_eq!(id_refs(&doc, "old"), Vec::<u32>::new());
     assert_eq!(doc.get_element_by_id("1bad"), None);
-    assert!(doc.id_elements.is_empty(), "no stale key is left behind");
+    assert_eq!(doc.id_elements.len(), 0, "no stale key is left behind");
 }
 
 /// Replacing a value by one that normalizes to the same key keeps the element
@@ -382,13 +382,17 @@ fn rebinding_hands_a_shared_id_to_the_next_element_in_document_order() {
 
     let id = simple_binding(&schema_set, XmlTypeCode::Id);
     let string = simple_binding(&schema_set, XmlTypeCode::String);
+    let filed = |builder: &BufferDocumentBuilder<'_>| {
+        let slot = builder.doc.id_elements.get("dup")?;
+        Some(slot.claims().first())
+    };
     builder.set_node_binding(a_key, id).unwrap();
     builder.set_node_binding(b_key, id).unwrap();
-    assert_eq!(builder.doc.get_element_by_id("dup"), Some(a));
+    assert_eq!(filed(&builder), Some(a));
     builder.set_node_binding(a_key, string).unwrap();
-    assert_eq!(builder.doc.get_element_by_id("dup"), Some(b));
+    assert_eq!(filed(&builder), Some(b));
     builder.set_node_binding(b_key, string).unwrap();
-    assert_eq!(builder.doc.get_element_by_id("dup"), None);
+    assert_eq!(filed(&builder), None);
     builder.set_node_binding(a_key, id).unwrap();
     let doc = builder.finalize().unwrap();
     assert_eq!(id_refs(&doc, "dup"), vec![a]);
@@ -532,7 +536,7 @@ fn a_union_value_of_the_integer_member_is_not_an_id() {
     let doc = typed(r#"<root><item u="12"/></root>"#, &arena, &schema_set);
     assert!(eval_bool(&doc, "data(//item/@u) instance of xs:integer"));
     assert_eq!(id_refs(&doc, "12"), Vec::<u32>::new());
-    assert!(doc.id_elements.is_empty());
+    assert_eq!(doc.id_elements.len(), 0);
 }
 
 /// A union that *involves* `xs:ID` is recognised only when the actual value is
@@ -580,7 +584,7 @@ fn a_two_item_list_of_id_is_not_an_id() {
     }
     assert_eq!(id_refs(&doc, "alpha"), Vec::<u32>::new());
     assert_eq!(id_refs(&doc, "beta"), Vec::<u32>::new());
-    assert!(doc.id_elements.is_empty());
+    assert_eq!(doc.id_elements.len(), 0);
 }
 
 /// A type derived from `xs:ID` by restriction is an id type; a value it

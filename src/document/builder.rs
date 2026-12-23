@@ -5,9 +5,7 @@
 //! the `build()` method which drives the push API from a quick-xml event stream.
 
 use std::borrow::Cow;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::io::BufRead;
 
 use bumpalo::Bump;
@@ -15,7 +13,7 @@ use quick_xml::events::Event;
 
 use crate::ids::{NameId, SimpleTypeKey, TypeKey};
 use crate::namespace::table::XML_NAMESPACE;
-use crate::namespace::NameTable;
+use crate::namespace::{NameTable, QNameIds};
 use crate::parser::frames::SimpleTypeVariety;
 use crate::parser::location::SourceSpan;
 use crate::schema::SchemaSet;
@@ -26,15 +24,14 @@ use crate::xml::reader::{AttrKind, NextEvent, SliceWfReader, WfError, WfReader};
 use crate::xml_entity::resolve_general_ref;
 
 use super::buffer::{
-    file_id_claim, id_index_key, next_document_serial, withdraw_id_claim, BufferDocument, IdClaim,
-    IdSlot,
+    file_id_claim, id_index_key, withdraw_id_claim, BufferDocument, IdClaim, IdSlot,
 };
+use super::draft::DraftDocument;
 use super::error::BufferDocumentError;
-use super::namespace::{prefix_bit, NamespaceScopes};
+use super::namespace::prefix_bit;
 use super::{
-    BindingRemapTable, BufferDocumentOptions, DocumentKind, ElementIndex, NamespaceNode,
-    NamespacePageFactory, Node, NodePages, NodeSchemaBinding, NodeSourceSpans, NodeType, NsRef,
-    QNameAtom, QNameTable, StringStore, NULL,
+    BufferDocumentOptions, DocumentKind, NamespaceNode, Node, NodeSchemaBinding, NodeType, NsRef,
+    QNameAtom, NULL,
 };
 
 // ── ElementBuildState ─────────────────────────────────────────────────
@@ -55,32 +52,34 @@ struct ElementBuildState {
 /// the container that is currently being filled: whether it already has a
 /// child (an attribute may not follow one) and whether the item appended last
 /// was an atomic value (two adjacent atomic values are separated by a single
-/// space). Both are per-container, so the builder keeps one of these for every
-/// open element plus one for the document level.
+/// space). The second is kept per container, one of these for every open
+/// element plus one for the document level; the first is the builder's
+/// `content_started`, one flag for every level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ContentState {
-    /// A text, element, comment, processing-instruction or atomic item has
-    /// been appended to this container.
-    pub(crate) children_started: bool,
     /// The item appended last was an atomic value, so the next atomic value
     /// needs a separating space.
     pub(crate) last_atomic: bool,
 }
 
-// ── hash_name ─────────────────────────────────────────────────────────
-
-/// Compute a `u32` hash of a local name string (same hasher as `QNameTable`).
-fn hash_name(name: &str) -> u32 {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    hasher.finish() as u32
+/// The refusal of an attribute after content, with the attribute's
+/// qualified name. Kept out of [`BufferDocumentBuilder::attribute`]'s code.
+#[cold]
+#[inline(never)]
+fn attribute_after_content(local_name: &str, prefix: &str) -> BufferDocumentError {
+    let name = if prefix.is_empty() {
+        local_name.to_owned()
+    } else {
+        format!("{prefix}:{local_name}")
+    };
+    BufferDocumentError::AttributeAfterContent { name }
 }
 
 // ── BufferDocumentBuilder ─────────────────────────────────────────────
 
 /// Builds a [`BufferDocument`] incrementally via a push API.
 pub struct BufferDocumentBuilder<'a> {
-    doc: BufferDocument<'a>,
+    doc: DraftDocument<'a>,
     parent: u32,
     last_sibling: u32,
     last_attr: u32,
@@ -91,6 +90,12 @@ pub struct BufferDocumentBuilder<'a> {
     element_stack: Vec<ElementBuildState>,
     /// One entry per open container, the document level first. Never empty.
     content_states: Vec<ContentState>,
+    /// Whether the container being filled (the open element, or the document
+    /// with no element open) has content: a child element, text, a comment, a
+    /// processing instruction or an atomic item. An attribute may not follow
+    /// content. One flag serves every level: an element starts without
+    /// content, and an element that ends is content of its parent.
+    content_started: bool,
     pending_spans: Vec<(u32, usize)>,
     #[allow(dead_code)]
     options: BufferDocumentOptions,
@@ -116,6 +121,242 @@ pub struct BufferDocumentBuilder<'a> {
     parse_limits: crate::xml::ParseLimits,
 }
 
+/// The rest of an element start once its name is interned, from the lookup
+/// of its qualified name on: [`BufferDocumentBuilder::start_element`] and
+/// [`BufferDocumentBuilder::start_element_interned`] both expand it.
+///
+/// A macro, not a function: going on in a function, even one inlined, made
+/// the parse from text dearer (about 0.5 % of its instructions), the code
+/// around it compiling otherwise. Its parameters are the caller's own
+/// variables, as identifiers, so that the text entry expands to the code it
+/// had when the code was its own; with expressions bound to variables of the
+/// macro, the text entry compiled to other code (40 bytes more).
+macro_rules! element_tail {
+    (
+        $self:ident,
+        $local_name:ident,
+        $prefix:ident,
+        $local_id:ident,
+        $uri_id:ident,
+        $prefix_id:ident,
+        $prev_namespace:ident,
+        $first_declaration:ident,
+        $own_prefixes:ident $(,)?
+    ) => {{
+        // Dedup the qname BEFORE materializing its qualified-name string. The
+        // qualified name is fully determined by prefix+local_name, so a table hit
+        // reuses the first occurrence's stored string. Storing unconditionally
+        // (as before) left one orphaned `StringStore` entry per element
+        // occurrence — the atom dedups, but the string does not.
+        let probe = QNameAtom {
+            local_name: $local_id,
+            namespace_uri: $uri_id,
+            prefix: $prefix_id,
+            local_name_hash: 0,
+            qualified_name_idx: 0,
+        };
+        let qname_idx = match $self.doc.qname_table.lookup(&probe) {
+            Some(idx) => idx,
+            None => {
+                let qualified_name_idx = if $prefix.is_empty() {
+                    $self.doc.strings.store($local_name)
+                } else {
+                    $self.doc.strings.store(&format!(
+                        "{prefix}:{local_name}",
+                        prefix = $prefix,
+                        local_name = $local_name
+                    ))
+                };
+                $self.doc.qname_table.atomize(QNameAtom {
+                    qualified_name_idx,
+                    ..probe
+                })
+            }
+        };
+
+        // Allocate element node
+        let elem_ref = $self.doc.nodes.alloc()?;
+        let mut elem_node = Node::default();
+        elem_node.set_node_type(NodeType::Element);
+        elem_node.parent = $self.parent;
+        elem_node.next_sibling = NULL;
+        elem_node.value = qname_idx;
+        $self.doc.nodes.set(elem_ref, elem_node);
+
+        // Link from last sibling
+        if $self.last_sibling != NULL {
+            $self.doc.nodes.update($self.last_sibling, |n| {
+                n.next_sibling = elem_ref;
+            });
+        }
+
+        // Set HAS_CHILDREN on parent
+        $self
+            .doc
+            .nodes
+            .update($self.parent, |n| n.set_flag(Node::HAS_CHILDREN));
+
+        // Namespace scope changed?
+        if $self.current_namespace != $prev_namespace {
+            $self.namespace_stack.push((elem_ref, $prev_namespace));
+            $self.doc.nodes.update(elem_ref, |n| {
+                n.set_flag(Node::HAS_NMSP_DECLS);
+            });
+            $self.doc.ns_scopes.declared(
+                &$self.doc.namespace_pages,
+                elem_ref,
+                $prev_namespace,
+                $self.current_namespace,
+                Some(($first_declaration, $own_prefixes)),
+            );
+        }
+
+        // Push element state, descend
+        $self.element_stack.push(ElementBuildState {
+            node_ref: elem_ref,
+            has_attrs: false,
+        });
+        $self.content_states.push(ContentState::default());
+        $self.content_started = false;
+        $self.parent = elem_ref;
+        $self.last_sibling = NULL;
+        $self.last_attr = NULL;
+
+        Ok(elem_ref)
+    }};
+}
+
+/// The rest of an attribute once its name is interned, from its `xml:id` test
+/// on: [`BufferDocumentBuilder::attribute`] and
+/// [`BufferDocumentBuilder::attribute_interned`] both expand it, for the
+/// reasons `element_tail` gives.
+macro_rules! attribute_tail {
+    (
+        $self:ident,
+        $local_name:ident,
+        $prefix:ident,
+        $local_id:ident,
+        $uri_id:ident,
+        $prefix_id:ident,
+        $value:ident $(,)?
+    ) => {{
+        // The namespace is tested first: almost every attribute is in no
+        // namespace, so this fails on the first comparison.
+        let is_xml_id = $uri_id == $self.xml_id_name.1 && $local_id == $self.xml_id_name.0;
+
+        // Same dedup-before-store as element starts: avoid an orphaned
+        // `StringStore` entry per attribute occurrence (only the first sighting
+        // of a unique qname materializes its qualified-name string).
+        let probe = QNameAtom {
+            local_name: $local_id,
+            namespace_uri: $uri_id,
+            prefix: $prefix_id,
+            local_name_hash: 0,
+            qualified_name_idx: 0,
+        };
+        let qname_idx = match $self.doc.qname_table.lookup(&probe) {
+            Some(idx) => idx,
+            None => {
+                let qualified_name_idx = if $prefix.is_empty() {
+                    $self.doc.strings.store($local_name)
+                } else {
+                    $self.doc.strings.store(&format!(
+                        "{prefix}:{local_name}",
+                        prefix = $prefix,
+                        local_name = $local_name
+                    ))
+                };
+                $self.doc.qname_table.atomize(QNameAtom {
+                    qualified_name_idx,
+                    ..probe
+                })
+            }
+        };
+
+        // Attribute node
+        let attr_ref = $self.doc.nodes.alloc()?;
+        let mut attr_node = Node::default();
+        attr_node.set_node_type(NodeType::Attribute);
+        attr_node.parent = $self.parent;
+        attr_node.next_sibling = NULL;
+        attr_node.$value = qname_idx;
+        $self.doc.nodes.set(attr_ref, attr_node);
+
+        // ChildValue node
+        let val_idx = $self.doc.strings.store($value);
+        let cv_ref = $self.doc.nodes.alloc()?;
+        let mut cv_node = Node::default();
+        cv_node.set_node_type(NodeType::ChildValue);
+        cv_node.parent = attr_ref; // parent is the Attribute node
+        cv_node.next_sibling = NULL;
+        cv_node.$value = val_idx;
+        $self.doc.nodes.set(cv_ref, cv_node);
+
+        // Chain attributes
+        if $self.last_attr != NULL {
+            $self.doc.nodes.update($self.last_attr, |n| {
+                n.next_sibling = attr_ref;
+            });
+        }
+        $self.last_attr = attr_ref;
+
+        // Set HAS_ATTRIBUTE on parent
+        $self
+            .doc
+            .nodes
+            .update($self.parent, |n| n.set_flag(Node::HAS_ATTRIBUTE));
+
+        // Mark element as having attrs
+        if let Some(state) = $self.element_stack.last_mut() {
+            state.has_attrs = true;
+        }
+
+        if is_xml_id {
+            if let (Some(owner), Some(key)) = ($self.id_owner(attr_ref), id_index_key($value)) {
+                let claim = IdClaim {
+                    tree: $self.tree_of(owner),
+                    elem: owner,
+                    attr: attr_ref,
+                };
+                if file_id_claim(&mut $self.doc.id_elements, &key, claim) {
+                    $self.dropped_duplicate_id = Some(key.into());
+                }
+            }
+        }
+
+        Ok(attr_ref)
+    }};
+}
+
+/// A namespace node for a declaration whose prefix and URI are interned,
+/// chained to the builder's `current_namespace`; gives the prefix's id. The
+/// declaration helpers of the text entry and of the id entry both expand it,
+/// for the reasons `element_tail` gives.
+macro_rules! namespace_node {
+    (
+        $self:ident,
+        $prefix_id:ident,
+        $uri_id:ident $(,)?
+    ) => {{
+        let ns_ref = $self
+            .doc
+            .namespace_pages
+            .alloc()
+            .ok_or(BufferDocumentError::Overflow)?;
+        $self.doc.namespace_pages.set(
+            ns_ref,
+            NamespaceNode::new($prefix_id, $uri_id, $self.current_namespace),
+        );
+        $self
+            .doc
+            .ns_scopes
+            .allocated(ns_ref, $self.current_namespace);
+        $self.current_namespace = ns_ref;
+
+        Ok($prefix_id)
+    }};
+}
+
 impl<'a> BufferDocumentBuilder<'a> {
     // ── Constructor ───────────────────────────────────────────────────
 
@@ -132,54 +373,31 @@ impl<'a> BufferDocumentBuilder<'a> {
             .map(|ss| &ss.name_table as &'a NameTable)
             .unwrap_or(names);
 
-        // Namespace pages + implicit xml: binding at slot 0
-        let mut namespace_pages = NamespacePageFactory::new(arena);
-        let xml_ns_ref = namespace_pages
+        let mut doc = DraftDocument::new(arena, effective_names, schema_set, options);
+
+        // Implicit xml: binding at namespace slot 0
+        let xml_ns_ref = doc
+            .namespace_pages
             .alloc()
             .ok_or(BufferDocumentError::Overflow)?;
         let xml_prefix_id = effective_names.add("xml");
         let xml_uri_id = effective_names.add(XML_NAMESPACE);
-        namespace_pages.set(
+        doc.namespace_pages.set(
             xml_ns_ref,
             NamespaceNode::new(xml_prefix_id, xml_uri_id, NsRef::NULL),
         );
 
-        // Node pages + root node at index 0
-        let mut nodes = NodePages::new(arena);
-        let root_ref = nodes.alloc()?;
+        doc.ns_scopes.allocated(xml_ns_ref, NsRef::NULL);
+        doc.xml_namespace = xml_ns_ref;
+
+        // Root node at index 0
+        let root_ref = doc.nodes.alloc()?;
         let mut root_node = Node::default();
         root_node.set_node_type(NodeType::Root);
         root_node.parent = NULL;
         root_node.next_sibling = NULL;
-        nodes.set(root_ref, root_node);
-
-        let mut ns_scopes = NamespaceScopes::default();
-        ns_scopes.allocated(xml_ns_ref, NsRef::NULL);
-
-        let doc = BufferDocument {
-            arena,
-            serial: next_document_serial(),
-            kind: options.kind,
-            names: effective_names,
-            nodes,
-            qname_table: QNameTable::new(),
-            strings: StringStore::new(arena),
-            binding_remap: BindingRemapTable::new(),
-            has_type_annotations: false,
-            root: root_ref,
-            options,
-            namespace_pages,
-            xml_namespace: xml_ns_ref,
-            element_namespaces: HashMap::new(),
-            ns_scopes,
-            element_index: ElementIndex::new(),
-            source_spans: NodeSourceSpans::new(),
-            id_elements: HashMap::new(),
-            idrefs: HashMap::new(),
-            schema_set,
-            fragment_base_uri: None,
-            xml_declaration: None,
-        };
+        doc.nodes.set(root_ref, root_node);
+        doc.root = root_ref;
 
         Ok(Self {
             doc,
@@ -192,6 +410,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             current_namespace: NsRef::NULL,
             element_stack: Vec::new(),
             content_states: vec![ContentState::default()],
+            content_started: false,
             pending_spans: Vec::new(),
             options,
             xml_id_name: (effective_names.add("id"), xml_uri_id),
@@ -251,96 +470,160 @@ impl<'a> BufferDocumentBuilder<'a> {
         let local_id = self.doc.names.add(local_name);
         let uri_id = self.doc.names.add(ns_uri);
         let prefix_id = self.doc.names.add(prefix);
-        let local_hash = hash_name(local_name);
 
-        // Dedup the qname BEFORE materializing its qualified-name string. The
-        // qualified name is fully determined by prefix+local_name, so a table hit
-        // reuses the first occurrence's stored string. Storing unconditionally
-        // (as before) left one orphaned `StringStore` entry per element
-        // occurrence — the atom dedups, but the string does not.
-        let probe = QNameAtom {
-            local_name: local_id,
-            namespace_uri: uri_id,
-            prefix: prefix_id,
-            local_name_hash: local_hash,
-            qualified_name_idx: 0,
-        };
-        let qname_idx = match self.doc.qname_table.lookup(&probe) {
-            Some(idx) => idx,
-            None => {
-                let qualified_name_idx = if prefix.is_empty() {
-                    self.doc.strings.store(local_name)
-                } else {
-                    self.doc.strings.store(&format!("{prefix}:{local_name}"))
-                };
-                self.doc.qname_table.atomize(QNameAtom {
-                    qualified_name_idx,
-                    ..probe
-                })
-            }
-        };
+        element_tail!(
+            self,
+            local_name,
+            prefix,
+            local_id,
+            uri_id,
+            prefix_id,
+            prev_namespace,
+            first_declaration,
+            own_prefixes,
+        )
+    }
 
-        // Allocate element node
-        let elem_ref = self.doc.nodes.alloc()?;
-        let mut elem_node = Node::default();
-        elem_node.set_node_type(NodeType::Element);
-        elem_node.parent = self.parent;
-        elem_node.next_sibling = NULL;
-        elem_node.value = qname_idx;
-        self.doc.nodes.set(elem_ref, elem_node);
+    /// The name table this builder interns names into, which the document it
+    /// builds keeps ([`BufferDocument::names`]): the schema set's table when
+    /// [`new`](Self::new) was given a schema set, the `names` it was given
+    /// otherwise. [`start_element_interned`](Self::start_element_interned) and
+    /// [`attribute_interned`](Self::attribute_interned) take ids of this table.
+    pub fn names(&self) -> &'a NameTable {
+        self.doc.names
+    }
 
-        // Link from last sibling
-        if self.last_sibling != NULL {
-            self.doc.nodes.update(self.last_sibling, |n| {
-                n.next_sibling = elem_ref;
-            });
+    /// Opens an element node whose name is already interned: what
+    /// [`start_element`](Self::start_element) does, with the name and the
+    /// declarations given as ids of the builder's table
+    /// ([`names`](Self::names)) instead of strings.
+    ///
+    /// For a host that keeps that table for its own names and so has the ids
+    /// at hand: from a navigator over a document of the same table, asked with
+    /// that table
+    /// ([`DomNavigator::name_ids`](crate::navigator::DomNavigator::name_ids)),
+    /// or interned once for many elements ([`QNameIds::intern`]).
+    /// `start_element` looks each of its strings up in the table; this checks
+    /// only that each id is in it.
+    ///
+    /// `ns_declarations` are `(prefix, namespace_uri)` pairs as for
+    /// `start_element`, as ids of the same table: `(EMPTY, uri)` declares the
+    /// default namespace and `(EMPTY, EMPTY)` undeclares it
+    /// ([`well_known::EMPTY`](crate::namespace::well_known::EMPTY)).
+    ///
+    /// The element is the one `start_element` builds from the ids' strings,
+    /// and the call checks what `start_element` checks, which is nothing of
+    /// the prefix or the declarations: that the prefix is declared and that a
+    /// prefix is not declared twice are the caller's to keep, as for the text
+    /// entry. It is refused, the builder left as it was, with
+    /// [`BufferDocumentError::ForeignNameIds`] when `name.names` is not the
+    /// builder's table (the same table, compared by address) or an id of the
+    /// name or of a declaration is not in it.
+    ///
+    /// ```
+    /// use xsd_schema::document::{
+    ///     serialize, BufferDocumentBuilder, BufferDocumentError, BufferDocumentOptions,
+    /// };
+    /// use xsd_schema::namespace::NameTable;
+    /// use xsd_schema::navigator::DomNavigator;
+    ///
+    /// let names = NameTable::new();
+    /// let arena = bumpalo::Bump::new();
+    /// let source = BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::default())?
+    ///     .build_bytes(br#"<p:a xmlns:p="urn:p" k="1"/>"#)?;
+    /// let mut element = source.create_navigator();
+    /// element.move_to_first_child();
+    /// let mut attribute = element.clone();
+    /// attribute.move_to_first_attribute();
+    ///
+    /// // A second document over the same table takes the source's ids as they are.
+    /// let copy_arena = bumpalo::Bump::new();
+    /// let mut builder =
+    ///     BufferDocumentBuilder::new(&copy_arena, &names, None, BufferDocumentOptions::default())?;
+    /// let declaration = (names.add("p"), names.add("urn:p"));
+    /// builder.start_element_interned(element.name_ids(&names).unwrap(), &[declaration])?;
+    /// builder.attribute_interned(attribute.name_ids(&names).unwrap(), &attribute.value())?;
+    /// builder.end_of_attributes();
+    /// builder.end_element()?;
+    /// let copy = builder.finalize()?;
+    /// assert_eq!(
+    ///     serialize::to_string(&copy.create_navigator(), &Default::default())?,
+    ///     serialize::to_string(&source.create_navigator(), &Default::default())?,
+    /// );
+    ///
+    /// // The source gives no ids of another table; a builder over another
+    /// // table refuses the source's.
+    /// let other = NameTable::new();
+    /// assert!(element.name_ids(&other).is_none());
+    /// let other_arena = bumpalo::Bump::new();
+    /// let mut builder =
+    ///     BufferDocumentBuilder::new(&other_arena, &other, None, BufferDocumentOptions::default())?;
+    /// assert!(matches!(
+    ///     builder.start_element_interned(element.name_ids(&names).unwrap(), &[]),
+    ///     Err(BufferDocumentError::ForeignNameIds)
+    /// ));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn start_element_interned(
+        &mut self,
+        name: QNameIds<'_>,
+        ns_declarations: &[(NameId, NameId)],
+    ) -> Result<u32, BufferDocumentError> {
+        let (local_name, prefix) = self.resolve(name)?;
+        let names = self.doc.names;
+        if ns_declarations.iter().any(|&(prefix, uri)| {
+            names.try_resolve_ref(prefix).is_none() || names.try_resolve_ref(uri).is_none()
+        }) {
+            return Err(BufferDocumentError::ForeignNameIds);
         }
 
-        // Set HAS_CHILDREN on parent
-        self.doc
-            .nodes
-            .update(self.parent, |n| n.set_flag(Node::HAS_CHILDREN));
-
-        // Element index (Full mode)
-        if self.doc.kind == DocumentKind::Full {
-            self.doc.element_index.add(local_hash, elem_ref);
+        self.flush_text()?;
+        self.note_child_appended();
+        let prev_namespace = self.current_namespace;
+        let first_declaration = NsRef(self.doc.namespace_pages.len());
+        let mut own_prefixes = 0u64;
+        for &(ns_prefix, ns_uri_decl) in ns_declarations {
+            let prefix = self.declare_namespace(ns_prefix, ns_uri_decl)?;
+            own_prefixes |= prefix_bit(prefix);
         }
+        let (local_id, uri_id, prefix_id) = (name.local_name, name.namespace_uri, name.prefix);
+        element_tail!(
+            self,
+            local_name,
+            prefix,
+            local_id,
+            uri_id,
+            prefix_id,
+            prev_namespace,
+            first_declaration,
+            own_prefixes,
+        )
+    }
 
-        // Namespace scope changed?
-        if self.current_namespace != prev_namespace {
-            self.namespace_stack.push((elem_ref, prev_namespace));
-            self.doc.nodes.update(elem_ref, |n| {
-                n.set_flag(Node::HAS_NMSP_DECLS);
-            });
-            self.doc
-                .element_namespaces
-                .insert(elem_ref, self.current_namespace);
-            self.doc.ns_scopes.declared(
-                &self.doc.namespace_pages,
-                elem_ref,
-                prev_namespace,
-                self.current_namespace,
-                Some((first_declaration, own_prefixes)),
-            );
+    /// The local name and prefix the ids of `name` spell in the builder's
+    /// table, or [`BufferDocumentError::ForeignNameIds`] when they are not
+    /// ids of it.
+    fn resolve(&self, name: QNameIds<'_>) -> Result<(&'a str, &'a str), BufferDocumentError> {
+        let names = self.doc.names;
+        if !std::ptr::eq(name.names, names) {
+            return Err(BufferDocumentError::ForeignNameIds);
         }
-
-        // Push element state, descend
-        self.element_stack.push(ElementBuildState {
-            node_ref: elem_ref,
-            has_attrs: false,
-        });
-        self.content_states.push(ContentState::default());
-        self.parent = elem_ref;
-        self.last_sibling = NULL;
-        self.last_attr = NULL;
-
-        Ok(elem_ref)
+        match (
+            names.try_resolve_ref(name.local_name),
+            names.try_resolve_ref(name.namespace_uri),
+            names.try_resolve_ref(name.prefix),
+        ) {
+            (Some(local_name), Some(_), Some(prefix)) => Ok((local_name, prefix)),
+            _ => Err(BufferDocumentError::ForeignNameIds),
+        }
     }
 
     /// Adds an attribute to the current element (two-node pair).
     ///
-    /// This is the one place an attribute node is created, so it is also where
-    /// an `xml:id` is filed in the document's id index — for a document parsed
+    /// This is the one place an attribute node is created (with
+    /// [`attribute_interned`](Self::attribute_interned), which expands the
+    /// same code), so it is also where an `xml:id` is filed in the document's id
+    /// index — for a document parsed
     /// from text, for a typed one, for a copy and for a tree a host builds
     /// through this API alike. The cost is two integer comparisons per
     /// attribute (the name is interned either way). An attribute that is an id
@@ -352,6 +635,14 @@ impl<'a> BufferDocumentBuilder<'a> {
     ///
     /// The builder does not look for an attribute of the same name already on
     /// the element: calling this twice with one name makes two attribute nodes.
+    ///
+    /// An element's attributes come before its content: the call is refused
+    /// with [`BufferDocumentError::AttributeAfterContent`] once the open
+    /// element has a child element, text, a comment or a processing
+    /// instruction (with no element open, once the document has one), as
+    /// [`copy_attribute`](Self::copy_attribute) refuses it with
+    /// [`CopyError::AttributeAfterContent`](super::CopyError::AttributeAfterContent).
+    /// A refused call leaves the builder as it was.
     pub fn attribute(
         &mut self,
         local_name: &str,
@@ -359,96 +650,51 @@ impl<'a> BufferDocumentBuilder<'a> {
         prefix: &str,
         value: &str,
     ) -> Result<u32, BufferDocumentError> {
+        // The navigation of the buffer finds an element's content after its
+        // last attribute pair, so an attribute cannot follow content. One
+        // flag test: the reader and the typed builder never get here after
+        // content.
+        if self.has_content() {
+            return Err(attribute_after_content(local_name, prefix));
+        }
         let local_id = self.doc.names.add(local_name);
         let uri_id = self.doc.names.add(ns_uri);
         let prefix_id = self.doc.names.add(prefix);
 
-        // The namespace is tested first: almost every attribute is in no
-        // namespace, so this fails on the first comparison.
-        let is_xml_id = uri_id == self.xml_id_name.1 && local_id == self.xml_id_name.0;
+        attribute_tail!(self, local_name, prefix, local_id, uri_id, prefix_id, value)
+    }
 
-        // Same dedup-before-store as element starts: avoid an orphaned
-        // `StringStore` entry per attribute occurrence (only the first sighting
-        // of a unique qname materializes its qualified-name string).
-        let probe = QNameAtom {
-            local_name: local_id,
-            namespace_uri: uri_id,
-            prefix: prefix_id,
-            local_name_hash: 0, // attrs not indexed
-            qualified_name_idx: 0,
-        };
-        let qname_idx = match self.doc.qname_table.lookup(&probe) {
-            Some(idx) => idx,
-            None => {
-                let qualified_name_idx = if prefix.is_empty() {
-                    self.doc.strings.store(local_name)
-                } else {
-                    self.doc.strings.store(&format!("{prefix}:{local_name}"))
-                };
-                self.doc.qname_table.atomize(QNameAtom {
-                    qualified_name_idx,
-                    ..probe
-                })
-            }
-        };
-
-        // Attribute node
-        let attr_ref = self.doc.nodes.alloc()?;
-        let mut attr_node = Node::default();
-        attr_node.set_node_type(NodeType::Attribute);
-        attr_node.parent = self.parent;
-        attr_node.next_sibling = NULL;
-        attr_node.value = qname_idx;
-        self.doc.nodes.set(attr_ref, attr_node);
-
-        // ChildValue node
-        let val_idx = self.doc.strings.store(value);
-        let cv_ref = self.doc.nodes.alloc()?;
-        let mut cv_node = Node::default();
-        cv_node.set_node_type(NodeType::ChildValue);
-        cv_node.parent = attr_ref; // parent is the Attribute node
-        cv_node.next_sibling = NULL;
-        cv_node.value = val_idx;
-        self.doc.nodes.set(cv_ref, cv_node);
-
-        // Chain attributes
-        if self.last_attr != NULL {
-            self.doc.nodes.update(self.last_attr, |n| {
-                n.next_sibling = attr_ref;
-            });
+    /// Adds an attribute whose name is already interned: what
+    /// [`attribute`](Self::attribute) does, with the name given as ids of the
+    /// builder's table ([`names`](Self::names)) instead of strings.
+    ///
+    /// The checks are `attribute`'s: refused after content with
+    /// [`BufferDocumentError::AttributeAfterContent`] (the name in the error
+    /// is the qualified name the ids spell), an `xml:id` is filed in the id
+    /// index, and a second attribute of the same name is not looked for. In
+    /// addition the call is refused with
+    /// [`BufferDocumentError::ForeignNameIds`], the builder left as it was,
+    /// when `name.names` is not the builder's table or an id is not in it;
+    /// that check comes first.
+    pub fn attribute_interned(
+        &mut self,
+        name: QNameIds<'_>,
+        value: &str,
+    ) -> Result<u32, BufferDocumentError> {
+        let (local_name, prefix) = self.resolve(name)?;
+        if self.has_content() {
+            return Err(attribute_after_content(local_name, prefix));
         }
-        self.last_attr = attr_ref;
-
-        // Set HAS_ATTRIBUTE on parent
-        self.doc
-            .nodes
-            .update(self.parent, |n| n.set_flag(Node::HAS_ATTRIBUTE));
-
-        // Mark element as having attrs
-        if let Some(state) = self.element_stack.last_mut() {
-            state.has_attrs = true;
-        }
-
-        if is_xml_id {
-            if let (Some(owner), Some(key)) = (self.id_owner(attr_ref), id_index_key(value)) {
-                let claim = IdClaim {
-                    tree: self.tree_of(owner),
-                    elem: owner,
-                    attr: attr_ref,
-                };
-                if file_id_claim(&mut self.doc.id_elements, &key, claim) {
-                    self.dropped_duplicate_id = Some(key.into());
-                }
-            }
-        }
-
-        Ok(attr_ref)
+        let (local_id, uri_id, prefix_id) = (name.local_name, name.namespace_uri, name.prefix);
+        attribute_tail!(self, local_name, prefix, local_id, uri_id, prefix_id, value)
     }
 
     /// Marks the end of attributes; subsequent content nodes are children.
+    ///
+    /// Until the element's first content node, [`attribute`](Self::attribute)
+    /// still adds an attribute to it, after the ones it has.
     pub fn end_of_attributes(&mut self) {
         self.last_sibling = NULL;
-        self.last_attr = NULL;
     }
 
     /// Accumulates text content; coalesced on the next structural event.
@@ -722,6 +968,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         if self.content_states.len() > 1 {
             self.content_states.pop();
         }
+        self.content_started = true;
 
         // If element has namespace declarations, restore previous scope
         let elem_node = self.doc.nodes.get(self.parent);
@@ -741,6 +988,9 @@ impl<'a> BufferDocumentBuilder<'a> {
     }
 
     /// Finalizes the document, appending the Nul sentinel.
+    ///
+    /// The tables that grew with the build are copied into the arena, each at
+    /// its final length, so the document holds no other memory.
     pub fn finalize(mut self) -> Result<BufferDocument<'a>, BufferDocumentError> {
         self.flush_text()?;
 
@@ -749,11 +999,7 @@ impl<'a> BufferDocumentBuilder<'a> {
         let nul_node = Node::default(); // NodeType::Nul by default
         self.doc.nodes.set(nul_ref, nul_node);
 
-        // No more strings will be added — return the index vector's
-        // geometric-growth slack to the allocator.
-        self.doc.strings.shrink_to_fit();
-
-        Ok(self.doc)
+        Ok(self.doc.finish())
     }
 
     /// Sets the schema binding on a node, returning `true` if the type is complex.
@@ -945,7 +1191,7 @@ impl<'a> BufferDocumentBuilder<'a> {
             attr: NULL,
         };
         match self.doc.id_elements.get_mut(key.as_ref()) {
-            Some(slot) => match slot.in_tree(tree) {
+            Some(slot) => match slot.claims().in_tree(tree) {
                 Some(first) if first != elem_ref => {
                     Err(BufferDocumentError::DuplicateId(key.into_owned()))
                 }
@@ -1059,9 +1305,15 @@ impl<'a> BufferDocumentBuilder<'a> {
     /// attribute may no longer follow, and an atomic run is broken.
     #[inline]
     fn note_child_appended(&mut self) {
-        let state = self.content_state_mut();
-        state.children_started = true;
-        state.last_atomic = false;
+        self.content_started = true;
+        self.content_state_mut().last_atomic = false;
+    }
+
+    /// Whether the container being filled already has content, so that an
+    /// attribute may no longer be added to it.
+    #[inline]
+    pub(crate) fn has_content(&self) -> bool {
+        self.content_started
     }
 
     /// Whether an element is open, i.e. whether content is being added to an
@@ -1115,7 +1367,7 @@ impl<'a> BufferDocumentBuilder<'a> {
     ) -> Result<(), BufferDocumentError> {
         debug_assert!(self.has_open_element(), "no element is open");
         debug_assert!(
-            !self.content_state().children_started,
+            !self.has_content(),
             "a child was already added to this element"
         );
         let elem_ref = self.parent;
@@ -1130,9 +1382,6 @@ impl<'a> BufferDocumentBuilder<'a> {
                 n.set_flag(Node::HAS_NMSP_DECLS);
             });
         }
-        self.doc
-            .element_namespaces
-            .insert(elem_ref, self.current_namespace);
         // The chain in scope at the parent, which the element's own
         // declarations run into.
         let outer = match self.namespace_stack.last() {
@@ -1147,35 +1396,6 @@ impl<'a> BufferDocumentBuilder<'a> {
             None,
         );
         Ok(())
-    }
-
-    /// Points `last_attr` at the last attribute of the open element, so that a
-    /// further [`attribute`](Self::attribute) chains onto it.
-    ///
-    /// [`end_of_attributes`](Self::end_of_attributes) clears that cursor; a
-    /// host that appends an attribute item after it (perfectly legal as long as
-    /// the element has no children yet) would otherwise orphan the new node.
-    pub(crate) fn sync_last_attribute(&mut self) {
-        if self.last_attr != NULL || !self.has_open_element() {
-            return;
-        }
-        if !self
-            .doc
-            .nodes
-            .get(self.parent)
-            .has_flag(Node::HAS_ATTRIBUTE)
-        {
-            return;
-        }
-        let mut cursor = self.doc.first_child_of(self.parent);
-        loop {
-            let next = self.doc.nodes.get(cursor).next_sibling;
-            if next == NULL || self.doc.nodes.get(next).node_type() != NodeType::Attribute {
-                break;
-            }
-            cursor = next;
-        }
-        self.last_attr = cursor;
     }
 
     /// The open element's attribute with this expanded name, if it has one.
@@ -1644,19 +1864,17 @@ impl<'a> BufferDocumentBuilder<'a> {
         let prefix_id = self.doc.names.add(prefix);
         let uri_id = self.doc.names.add(uri);
 
-        let ns_ref = self
-            .doc
-            .namespace_pages
-            .alloc()
-            .ok_or(BufferDocumentError::Overflow)?;
-        self.doc.namespace_pages.set(
-            ns_ref,
-            NamespaceNode::new(prefix_id, uri_id, self.current_namespace),
-        );
-        self.doc.ns_scopes.allocated(ns_ref, self.current_namespace);
-        self.current_namespace = ns_ref;
+        namespace_node!(self, prefix_id, uri_id)
+    }
 
-        Ok(prefix_id)
+    /// [`handle_namespace_decl`](Self::handle_namespace_decl) with the prefix
+    /// and the URI as ids of the builder's table.
+    fn declare_namespace(
+        &mut self,
+        prefix_id: NameId,
+        uri_id: NameId,
+    ) -> Result<NameId, BufferDocumentError> {
+        namespace_node!(self, prefix_id, uri_id)
     }
 
     // ── quick-xml adapter ─────────────────────────────────────────────
@@ -2244,7 +2462,7 @@ fn typed_is_idrefs(
 /// QNames) can fail where validation accepted it, and a later `xs:ID` /
 /// `xs:IDREF` member win.
 struct InScope<'d, 'a> {
-    doc: &'d BufferDocument<'a>,
+    doc: &'d DraftDocument<'a>,
     /// The chain of the nearest element at or above the node that declares
     /// namespaces.
     head: NsRef,
@@ -2252,7 +2470,7 @@ struct InScope<'d, 'a> {
 
 impl<'d, 'a> InScope<'d, 'a> {
     /// The bindings in scope at `node` (an attribute's are its element's).
-    fn at(doc: &'d BufferDocument<'a>, node: u32) -> Self {
+    fn at(doc: &'d DraftDocument<'a>, node: u32) -> Self {
         Self {
             doc,
             head: doc.namespace_scope(node),
@@ -2597,7 +2815,7 @@ mod tests {
 
         let elem = doc.nodes.get(1);
         assert!(elem.has_flag(Node::HAS_NMSP_DECLS));
-        assert!(doc.element_namespaces.contains_key(&1));
+        assert!(!doc.namespace_scope(1).is_null());
     }
 
     #[test]
@@ -2664,7 +2882,7 @@ mod tests {
             &names,
         )
         .unwrap();
-        let c_head = doc.element_namespaces[&3];
+        let c_head = doc.namespace_scope(3);
         assert_eq!(
             doc.ns_scopes.changes_for_test(),
             &[(3, c_head), (7, NsRef::NULL)],
@@ -2696,7 +2914,7 @@ mod tests {
             text.push_str("</e>");
         }
         let doc = BufferDocument::from_reader_default(text.as_bytes(), &arena, &names).unwrap();
-        let innermost = doc.element_namespaces[&101];
+        let innermost = doc.namespace_scope(101);
         let walked: Vec<(String, String)> = doc
             .scope_walk(innermost)
             .map(|(_, ns)| {
@@ -2716,23 +2934,6 @@ mod tests {
         );
         // The chain itself still holds every declaration, for the local axis.
         assert_eq!(doc.namespace_pages.iter_chain(innermost).count(), 102);
-    }
-
-    #[test]
-    fn test_element_index_full_mode() {
-        let arena = Bump::new();
-        let names = NameTable::new();
-        let mut builder = make_builder_full(&arena, &names);
-
-        let elem = builder.start_element("item", "", "", &[]).unwrap();
-        builder.end_of_attributes();
-        builder.end_element().unwrap();
-
-        let doc = builder.finalize().unwrap();
-
-        let h = hash_name("item");
-        let found = doc.element_index.find(h);
-        assert_eq!(found, &[elem]);
     }
 
     #[test]
@@ -2808,64 +3009,78 @@ mod tests {
         builder.build(xml.as_bytes()).unwrap()
     }
 
-    /// Arena bytes a fresh arena reserves for one document, with the page
-    /// payload those documents need. Pages were 4,096 slots before (64 KB of
+    /// Arena bytes one document takes: its pages and its tables, without the
+    /// rest of the arena's last chunk. Pages were 4,096 slots before (64 KB of
     /// nodes + 48 KB of namespace bindings per document, whatever its size);
     /// these bounds hold only with the small pages and would fail on the old
-    /// sizes, chunk rounding included.
-    fn arena_for(xml: &str) -> (usize, u32) {
-        let arena = Bump::new();
+    /// sizes.
+    ///
+    /// The first figure is that of the default options, the second that with
+    /// source spans.
+    fn arena_for(xml: &str) -> ([usize; 2], u32) {
         let names = NameTable::new();
-        let doc = BufferDocumentBuilder::new(&arena, &names, None, BufferDocumentOptions::full())
-            .unwrap()
-            .build(xml.as_bytes())
-            .unwrap();
-        (arena.allocated_bytes(), doc.nodes.len())
+        let mut nodes = 0;
+        let used = [
+            BufferDocumentOptions::default(),
+            BufferDocumentOptions::full(),
+        ]
+        .map(|options| {
+            let mut arena = Bump::new();
+            let doc = BufferDocument::from_reader(xml.as_bytes(), &arena, &names, options, None);
+            let doc = doc.unwrap();
+            assert_eq!(doc.has_source_spans(), options.track_source_locations);
+            nodes = doc.nodes.len();
+            arena.iter_allocated_chunks().map(|chunk| chunk.len()).sum()
+        });
+        (used, nodes)
     }
 
     #[test]
-    fn small_document_reserves_little_arena() {
-        let (bytes, nodes) = arena_for(r#"<r xmlns:a="urn:a"><e a="1">text</e><e>more</e></r>"#);
+    fn small_document_takes_little_arena() {
+        let ([bytes, with_spans], nodes) =
+            arena_for(r#"<r xmlns:a="urn:a"><e a="1">text</e><e>more</e></r>"#);
         assert_eq!(nodes, 9); // root, r, e, a, value, text, e, text, nul
         assert!(
-            bytes < 16 * 1024,
-            "small document reserved {bytes} bytes of arena"
+            bytes < 8 * 1024 && with_spans < 8 * 1024,
+            "small document took {bytes} bytes of arena, {with_spans} with spans"
         );
     }
 
     #[test]
-    fn medium_document_reserves_proportional_arena() {
+    fn medium_document_takes_proportional_arena() {
         // 2,049 children: 2,052 nodes = 9 node pages (36 KB). Before: 64 KB of
-        // nodes + 48 KB of namespace bindings before chunk rounding.
+        // nodes + 48 KB of namespace bindings. The spans: 33 pages (34 KB).
         let mut xml = String::from("<r>");
         for _ in 0..2049 {
             xml.push_str("<e/>");
         }
         xml.push_str("</r>");
-        let (bytes, nodes) = arena_for(&xml);
+        let ([bytes, with_spans], nodes) = arena_for(&xml);
         assert_eq!(nodes, 2052);
         assert!(
-            bytes < 96 * 1024,
-            "2,049-element document reserved {bytes} bytes"
+            bytes < 48 * 1024 && with_spans < 80 * 1024,
+            "2,049-element document took {bytes} bytes, {with_spans} with spans"
         );
     }
 
     #[test]
-    fn repeated_namespace_declarations_reserve_proportional_arena() {
+    fn repeated_namespace_declarations_take_proportional_arena() {
         // One binding per declaration (the builder does not dedup against the
         // parent), so 3,001 bindings = 47 namespace pages (35 KB) plus 3,003
-        // nodes = 12 node pages (47 KB). Before: a 48 KB namespace page plus
-        // 64 KB of nodes for the same document.
+        // nodes = 12 node pages (47 KB), and the scope table: 4 bytes per
+        // binding, 8 per change of scope (35 KB). Before: a 48 KB namespace
+        // page plus 64 KB of nodes for the same document, and the scope table.
+        // The spans: 47 pages (48 KB).
         let mut xml = String::from("<r>");
         for _ in 0..3000 {
             xml.push_str("<e xmlns:p='urn:p'/>");
         }
         xml.push_str("</r>");
-        let (bytes, nodes) = arena_for(&xml);
+        let ([bytes, with_spans], nodes) = arena_for(&xml);
         assert_eq!(nodes, 3003);
         assert!(
-            bytes < 160 * 1024,
-            "3,000 repeated declarations reserved {bytes} bytes"
+            bytes < 128 * 1024 && with_spans < 176 * 1024,
+            "3,000 repeated declarations took {bytes} bytes, {with_spans} with spans"
         );
     }
 
@@ -3167,23 +3382,79 @@ mod tests {
         assert!(!nav.move_to_parent()); // boundary — Root has parent=NULL
     }
 
+    /// A `Full` document and a fragment document of the same content answer
+    /// the same queries by name.
     #[test]
-    fn fragment_skips_element_index() {
-        let arena = Bump::new();
+    fn full_and_fragment_documents_answer_the_same_queries() {
         let names = NameTable::new();
-        let mut builder = make_builder_fragment(&arena, &names);
-
-        builder.start_element("item", "", "", &[]).unwrap();
-        builder.end_of_attributes();
-        builder.end_element().unwrap();
-
-        let doc = builder.finalize().unwrap();
-
-        let h = hash_name("item");
-        assert!(
-            doc.element_index.find(h).is_empty(),
-            "Fragment mode should not populate element_index"
-        );
+        let queries = [
+            ("string(count(//item))", "3"),
+            ("string-join(//item/@n, ',')", "1,2,3"),
+            ("string(count(//*:item))", "4"),
+            ("string-join(//*:item/name(), '|')", "item|item|p:item|item"),
+            ("string((//item)[2]/@n)", "2"),
+            ("string(count(//item[1]))", "2"),
+            (
+                "string-join(//*/local-name(), ' ')",
+                "r item b g item item item",
+            ),
+            ("string(id('x')/@n)", "2"),
+            ("string(count(//nomatch))", "0"),
+            ("string-join(//b/ancestor::*/local-name(), ' ')", "r item"),
+        ];
+        let ctx = crate::xpath::context::XPathContext::new(&names);
+        for full in [true, false] {
+            let arena = Bump::new();
+            let mut b = if full {
+                make_builder_full(&arena, &names)
+            } else {
+                make_builder_fragment(&arena, &names)
+            };
+            b.start_element("r", "", "", &[("p", "urn:p")]).unwrap();
+            b.end_of_attributes();
+            for (local, ns, prefix, attrs, child) in [
+                ("item", "", "", &[("n", "1")][..], true),
+                ("g", "", "", &[][..], false),
+                ("item", "", "", &[("n", "3")][..], false),
+            ] {
+                b.start_element(local, ns, prefix, &[]).unwrap();
+                for &(name, value) in attrs {
+                    b.attribute(name, "", "", value).unwrap();
+                }
+                b.end_of_attributes();
+                if child {
+                    b.start_element("b", "", "", &[]).unwrap();
+                    b.end_of_attributes();
+                    b.end_element().unwrap();
+                }
+                if local == "g" {
+                    b.start_element("item", "", "", &[]).unwrap();
+                    b.attribute("n", "", "", "2").unwrap();
+                    b.attribute("id", XML_NAMESPACE, "xml", "x").unwrap();
+                    b.end_of_attributes();
+                    b.end_element().unwrap();
+                    b.start_element("item", "urn:p", "p", &[]).unwrap();
+                    b.attribute("n", "", "", "p").unwrap();
+                    b.end_of_attributes();
+                    b.end_element().unwrap();
+                }
+                b.end_element().unwrap();
+            }
+            b.end_element().unwrap();
+            let doc = b.finalize().unwrap();
+            for (query, expected) in queries {
+                let result = crate::xpath::XPathExpr::compile(query, &ctx)
+                    .unwrap()
+                    .evaluator(&ctx)
+                    .run_with_node(doc.create_navigator())
+                    .unwrap();
+                assert_eq!(
+                    result.to_owned_string().as_deref(),
+                    Some(expected),
+                    "{query} (full: {full})"
+                );
+            }
+        }
     }
 
     /// A fragment document registers ids too.
@@ -3292,7 +3563,7 @@ mod tests {
         let arena = Bump::new();
         let names = NameTable::new();
         let mut builder = make_builder_full(&arena, &names);
-        assert_eq!(builder.doc.kind(), DocumentKind::Full);
+        assert_eq!(builder.doc.kind, DocumentKind::Full);
 
         builder.start_element("a", "", "", &[]).unwrap();
         builder.end_of_attributes();
@@ -3670,6 +3941,136 @@ mod tests {
         let doc = builder.finalize().unwrap();
         assert_eq!(doc.get_element_by_id("doc"), None);
         assert_eq!(doc.get_element_by_id("txt"), None);
+    }
+
+    // ── An attribute after content ────────────────────────────────────
+
+    /// The message of a refused [`attribute`](BufferDocumentBuilder::attribute).
+    fn refusal(result: Result<u32, BufferDocumentError>) -> String {
+        let error = result.expect_err("an attribute after content is refused");
+        assert!(
+            matches!(error, BufferDocumentError::AttributeAfterContent { .. }),
+            "{error:?}"
+        );
+        error.to_string()
+    }
+
+    fn serialized(doc: &BufferDocument<'_>) -> String {
+        crate::document::serialize::to_string(&doc.create_navigator(), &Default::default()).unwrap()
+    }
+
+    /// An element's attributes come right after it in the node array, before
+    /// its content, and navigation relies on it; an attribute after a child
+    /// element is refused, and the builder goes on as if it had not been
+    /// asked.
+    #[test]
+    fn an_attribute_after_a_child_element_is_refused() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut builder = make_builder(&arena, &names);
+        builder.start_element("r", "", "", &[]).unwrap();
+        builder.end_of_attributes();
+        builder.start_element("c", "", "", &[]).unwrap();
+        builder.end_of_attributes();
+        builder.end_element().unwrap();
+        assert_eq!(
+            refusal(builder.attribute("k", "", "", "v")),
+            "attribute \"k\" cannot be added after the element already has content"
+        );
+        builder.end_element().unwrap();
+        let doc = builder.finalize().unwrap();
+
+        let mut nav = doc.create_navigator();
+        assert!(nav.move_to_first_child());
+        assert_eq!(nav.local_name(), "r");
+        assert!(!nav.move_to_first_attribute());
+        assert!(nav.move_to_first_child());
+        assert_eq!(nav.node_type(), crate::navigator::DomNodeType::Element);
+        assert_eq!(nav.local_name(), "c");
+        assert_eq!(serialized(&doc), "<r><c/></r>");
+    }
+
+    /// Text, a comment and a processing instruction are content too; the
+    /// text is still in the builder's buffer when the attribute comes. The
+    /// name in the message is the qualified name.
+    #[test]
+    fn an_attribute_after_text_a_comment_or_a_processing_instruction_is_refused() {
+        type Content = fn(&mut BufferDocumentBuilder<'_>);
+        let contents: [(Content, &str); 3] = [
+            (|b| b.text("t"), "<r>t</r>"),
+            (|b| b.comment("c").unwrap(), "<r><!--c--></r>"),
+            (
+                |b| b.processing_instruction("p", "d").unwrap(),
+                "<r><?p d?></r>",
+            ),
+        ];
+        for (content, want) in contents {
+            let arena = Bump::new();
+            let names = NameTable::new();
+            let mut builder = make_builder(&arena, &names);
+            builder.start_element("r", "", "", &[]).unwrap();
+            builder.attribute("a", "", "", "1").unwrap();
+            builder.end_of_attributes();
+            content(&mut builder);
+            assert_eq!(
+                refusal(builder.attribute("k", "urn:x", "p", "v")),
+                "attribute \"p:k\" cannot be added after the element already has content"
+            );
+            builder.end_element().unwrap();
+            let doc = builder.finalize().unwrap();
+            assert_eq!(serialized(&doc), want.replace("<r>", "<r a=\"1\">"));
+        }
+    }
+
+    /// At document level, an attribute after the root element is refused
+    /// for the same reason.
+    #[test]
+    fn an_attribute_at_document_level_after_content_is_refused() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut builder = make_builder(&arena, &names);
+        builder.start_element("r", "", "", &[]).unwrap();
+        builder.end_of_attributes();
+        builder.end_element().unwrap();
+        assert_eq!(
+            refusal(builder.attribute("k", "", "", "v")),
+            "attribute \"k\" cannot be added after the element already has content"
+        );
+        let doc = builder.finalize().unwrap();
+        assert_eq!(serialized(&doc), "<r/>");
+    }
+
+    /// Before content, an attribute is accepted after
+    /// [`end_of_attributes`](BufferDocumentBuilder::end_of_attributes) too,
+    /// and the element has both.
+    #[test]
+    fn an_attribute_after_end_of_attributes_before_content_is_kept() {
+        let arena = Bump::new();
+        let names = NameTable::new();
+        let mut builder = make_builder(&arena, &names);
+        builder.start_element("r", "", "", &[]).unwrap();
+        builder.attribute("a", "", "", "1").unwrap();
+        builder.end_of_attributes();
+        builder.attribute("b", "", "", "2").unwrap();
+        builder.text("t");
+        builder.end_element().unwrap();
+        let doc = builder.finalize().unwrap();
+        let mut nav = doc.create_navigator();
+        assert!(nav.move_to_first_child());
+        let mut attributes = Vec::new();
+        let mut attr = nav.clone();
+        if attr.move_to_first_attribute() {
+            loop {
+                attributes.push(attr.local_name().to_string());
+                if !attr.move_to_next_attribute() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(attributes, ["a", "b"]);
+        assert!(nav.move_to_first_child());
+        assert_eq!(nav.node_type(), crate::navigator::DomNodeType::Text);
+        assert_eq!(serialized(&doc), "<r a=\"1\" b=\"2\">t</r>");
     }
 }
 

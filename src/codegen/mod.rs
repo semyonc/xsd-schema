@@ -199,8 +199,11 @@ impl Configuration {
 
     /// Also write `$OUT_DIR/<module>.report`: the types, declarations and
     /// value checks the tables do not cover, and why (a document that needs
-    /// one of them is left to the dynamic validator), and the pattern facets
-    /// without a table. The build prints a warning naming the file.
+    /// one of them is left to the dynamic validator), and the distinct
+    /// pattern steps: how many have a table, and each one without, with the
+    /// reason. The patterns of one restriction step, taken together, are one
+    /// step, counted once however many types share it. The build prints a
+    /// warning naming the file.
     pub fn emit_report(&mut self, on: bool) -> &mut Self {
         self.emit_report = on;
         self
@@ -976,7 +979,7 @@ fn report_text(module: &str, report: &BuildReport, documents: &[(String, Vec<u8>
     }
     let _ = writeln!(
         out,
-        "\npattern facets: {} with a table, {} without:",
+        "\npattern steps: {} with a table, {} without:",
         report.patterns_built,
         report.patterns_refused.len()
     );

@@ -103,7 +103,9 @@ that returns a `Form<'a>` needs nothing but `c: &Composer<'a>`.
 The price is the other half of that sentence: **nothing is freed before the
 composer and its arena go away**. There is no way to release one intermediate
 document early. The model is therefore one composer per request, per document,
-or per batch — create it, compose, serialize, drop the lot.
+or per batch — create it, compose, serialize, drop the lot. Dropping or
+resetting the arena then frees every document whole; only the name table, if
+you keep it for the next composer, keeps the names it has seen.
 
 Every method takes `&self`: the arena allocates through a shared reference, the
 name table is interior-mutable, and the cache is a `RefCell`. So `xpath!` and

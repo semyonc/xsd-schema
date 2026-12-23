@@ -151,7 +151,7 @@ bitflags! {
         /// identity constraint, or an XSD 1.1 assertion — so validity is
         /// unaffected. The only observable change is that `typed_value` /
         /// `normalized_value` may be `None` on the returned `SchemaInfo` for
-        /// nodes whose value nothing else needed. See `PERF_LAZY_PSVI.md`.
+        /// nodes whose value nothing else needed.
         ///
         /// `SchemaInfo::typed_value` is kept, whatever this bit says, for an
         /// element that took its declaration's `default` / `fixed` value and

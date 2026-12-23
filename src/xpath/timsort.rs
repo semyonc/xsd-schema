@@ -31,6 +31,11 @@
 //! temporary storage space for n/2 object references; in the best case,
 //! it requires only a small constant amount of space.
 //!
+//! A comparator that is not a consistent total order (one that is not
+//! transitive, say) cannot sort: the elements then come back in an
+//! unspecified order, each one exactly once. The sort does not panic on
+//! such a comparator.
+//!
 //! This implementation was adapted from Tim Peters's list sort for Python,
 //! which is described in detail here:
 //!   <http://svn.python.org/projects/python/trunk/Objects/listsort.txt>
@@ -526,7 +531,11 @@ where
             }
             self.a[dest + len2] = self.tmp[cursor1].clone();
         } else if len1 == 0 {
-            panic!("Comparison method violates its general contract!");
+            // Only a comparator that is not a consistent order gets here: the
+            // first run's last element, which belongs after the whole second
+            // run, was taken before it. The rest of the second run is already
+            // in place (`dest == cursor2`), so every element is still there
+            // once; their order is the comparator's, not a sorted one.
         } else {
             debug_assert!(len2 == 0);
             debug_assert!(len1 > 1);
@@ -696,7 +705,11 @@ where
             }
             self.a[dest] = self.tmp[cursor2].clone();
         } else if len2 == 0 {
-            panic!("Comparison method violates its general contract!");
+            // Only a comparator that is not a consistent order gets here: the
+            // second run's first element, which belongs before the whole
+            // first run, was taken after it. The rest of the first run is
+            // already in place (`dest == cursor1`), so every element is still
+            // there once; their order is the comparator's, not a sorted one.
         } else {
             debug_assert!(len1 == 0);
             debug_assert!(len2 > 0);
@@ -1187,6 +1200,33 @@ mod tests {
         timsort_slice_with_comparer(&mut arr, &comparer);
         assert_eq!(arr, [1, 2, 5, 8, 9]);
     }
+    /// A comparator that is not a consistent order, such as one that answers
+    /// at random, cannot sort; the sort still returns every element exactly
+    /// once, whatever the length (merges start at 32 elements), instead of
+    /// stopping with a panic where a merge sees the inconsistency.
+    #[test]
+    fn an_inconsistent_comparator_still_gives_every_element_once() {
+        let mut state = 1u64;
+        let mut answer = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            match (state >> 33) % 3 {
+                0 => Ordering::Less,
+                1 => Ordering::Equal,
+                _ => Ordering::Greater,
+            }
+        };
+        for len in [2usize, 31, 32, 33, 64, 100, 257, 1000, 5000] {
+            for _ in 0..20 {
+                let data: Vec<u32> = (0..len as u32).collect();
+                let mut back = TimSort::sort(data.clone(), |_, _| answer());
+                back.sort_unstable();
+                assert_eq!(back, data, "{len} elements");
+            }
+        }
+    }
+
     /// `merge_hi` walks its cursors backwards and lets them run one past the
     /// front of the array, which used to panic in a debug build. This input
     /// reaches that path: a long descending prefix (one run) followed by a

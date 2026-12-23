@@ -72,6 +72,71 @@ impl QualifiedName {
     }
 }
 
+/// A qualified name as ids of one [`NameTable`]: what
+/// [`DomNavigator::name_ids`](crate::navigator::DomNavigator::name_ids) gives
+/// for a node.
+///
+/// The ids mean something only in `names`. Within one table two ids are equal
+/// exactly when their strings are, so two `QNameIds` of the same table (the
+/// same table, `std::ptr::eq(a.names, b.names)`, not two tables with equal
+/// contents) name the same expanded name when their `local_name` and
+/// `namespace_uri` are equal. No namespace and no prefix are the id of `""`,
+/// [`well_known::EMPTY`](super::well_known::EMPTY).
+#[derive(Clone, Copy)]
+pub struct QNameIds<'t> {
+    /// The table the three ids belong to.
+    pub names: &'t NameTable,
+    /// The local name.
+    pub local_name: NameId,
+    /// The namespace URI, `well_known::EMPTY` for no namespace.
+    pub namespace_uri: NameId,
+    /// The prefix, `well_known::EMPTY` for none.
+    pub prefix: NameId,
+}
+
+impl<'t> QNameIds<'t> {
+    /// The ids of `local_name`, `namespace_uri` and `prefix` in `names`,
+    /// interned there if they are not yet.
+    ///
+    /// ```
+    /// use xsd_schema::namespace::{NameTable, QNameIds};
+    ///
+    /// let names = NameTable::new();
+    /// let item = QNameIds::intern(&names, "item", "urn:x", "x");
+    /// assert_eq!(names.resolve_ref(item.local_name), "item");
+    /// assert_eq!(
+    ///     item.local_name,
+    ///     QNameIds::intern(&names, "item", "urn:x", "y").local_name
+    /// );
+    /// ```
+    pub fn intern(
+        names: &'t NameTable,
+        local_name: &str,
+        namespace_uri: &str,
+        prefix: &str,
+    ) -> Self {
+        Self {
+            names,
+            local_name: names.add(local_name),
+            namespace_uri: names.add(namespace_uri),
+            prefix: names.add(prefix),
+        }
+    }
+}
+
+/// The three ids and their text; not the table, whose `Debug` lists every
+/// entry.
+impl fmt::Debug for QNameIds<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let part = |id: NameId| (id, self.names.try_resolve_ref(id));
+        f.debug_struct("QNameIds")
+            .field("local_name", &part(self.local_name))
+            .field("namespace_uri", &part(self.namespace_uri))
+            .field("prefix", &part(self.prefix))
+            .finish()
+    }
+}
+
 /// Error type for QName parsing
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QNameError {
