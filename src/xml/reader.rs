@@ -283,6 +283,12 @@ struct Scope {
     /// default namespace), the innermost declaration in force with that key;
     /// the older ones follow through [`Binding::older`].
     heads: HashMap<u64, usize, BuildHasherDefault<KeyHasher>>,
+    /// The largest `heads.capacity()` seen after an insertion, for
+    /// [`retained_bytes`](Self::retained_bytes). The capacity a map reports
+    /// falls when entries are removed (an XML 1.1 undeclaration removes one)
+    /// while its table stays as large as it was, and clearing a map that is
+    /// already empty does not bring it back.
+    heads_cap_peak: usize,
     /// The hash key of the prefixes: random per scope, so that no input
     /// chooses its collisions.
     keys: ahash::RandomState,
@@ -303,13 +309,39 @@ impl Scope {
 
     /// Forgets every declaration and keeps the buffers: the scope of the
     /// next document.
-    #[cfg(feature = "plan")]
     fn clear(&mut self) {
         self.bindings.clear();
         self.bytes.clear();
         self.heads.clear();
         self.marks.clear();
         self.active = 0;
+    }
+
+    /// About how many bytes of heap the buffers of this scope hold: an
+    /// estimate that is not below what they hold.
+    fn retained_bytes(&self) -> usize {
+        let heads_cap = self.heads.capacity().max(self.heads_cap_peak);
+        let heads_bytes = if heads_cap == 0 {
+            0
+        } else {
+            // The table of a map with this capacity: a power of two of
+            // buckets, of which seven in eight are filled at most, each with
+            // one control byte, and 16 control bytes more at the end.
+            let buckets = (heads_cap.saturating_mul(8) / 7).max(4).next_power_of_two();
+            buckets
+                .saturating_mul(std::mem::size_of::<(u64, usize)>() + 1)
+                .saturating_add(16)
+        };
+        self.bindings
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Binding>())
+            .saturating_add(self.bytes.capacity())
+            .saturating_add(heads_bytes)
+            .saturating_add(
+                self.marks
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            )
     }
 
     /// The key of a prefix in `heads`.
@@ -337,6 +369,7 @@ impl Scope {
         }
         let key = self.key(prefix);
         let older = self.heads.insert(key, self.bindings.len());
+        self.heads_cap_peak = self.heads_cap_peak.max(self.heads.capacity());
         // Whether the prefix counts towards `active` before and after.
         let counted = prefix != b"xml";
         let was = counted && self.find(older, prefix).is_some_and(|b| b.mid != b.end);
@@ -546,19 +579,30 @@ enum Raw<'a> {
 }
 
 impl<'a> Raw<'a> {
+    /// The bytes of an event that quick-xml returned.
+    ///
+    /// The checks do not look at the encoding of these bytes again
+    /// ([`WfState::check`] with `utf8_checked`), on the ground that quick-xml
+    /// holds the content of an event as `str`. Each is therefore taken here
+    /// through a `&str`: with a quick-xml whose events hold bytes this does
+    /// not compile, and the checks are not left without their ground.
     #[inline]
     fn of(event: &'a Event<'_>) -> Self {
+        #[inline(always)]
+        fn utf8(text: &str) -> &[u8] {
+            text.as_bytes()
+        }
         match event {
-            Event::Text(t) => Raw::Text(t.as_bytes()),
-            Event::GeneralRef(r) => Raw::Ref(r.as_bytes()),
-            Event::Start(e) => Raw::Start(e.as_bytes()),
-            Event::Empty(e) => Raw::Empty(e.as_bytes()),
+            Event::Text(t) => Raw::Text(utf8(t)),
+            Event::GeneralRef(r) => Raw::Ref(utf8(r)),
+            Event::Start(e) => Raw::Start(utf8(e)),
+            Event::Empty(e) => Raw::Empty(utf8(e)),
             Event::End(_) => Raw::End,
-            Event::CData(c) => Raw::CData(c.as_bytes()),
-            Event::Comment(c) => Raw::Comment(c.as_bytes()),
-            Event::PI(p) => Raw::Pi(p.as_bytes()),
-            Event::Decl(d) => Raw::Decl(d.as_bytes()),
-            Event::DocType(t) => Raw::DocType(t.as_bytes()),
+            Event::CData(c) => Raw::CData(utf8(c)),
+            Event::Comment(c) => Raw::Comment(utf8(c)),
+            Event::PI(p) => Raw::Pi(utf8(p)),
+            Event::Decl(d) => Raw::Decl(utf8(d)),
+            Event::DocType(t) => Raw::DocType(utf8(t)),
             Event::Eof => Raw::Eof,
         }
     }
@@ -636,6 +680,14 @@ struct WfState {
     decl_text: String,
     /// Where the last event's markup starts, in quick-xml offsets.
     last_start: u64,
+    /// What `check_text` found in the text event checked last, inside the
+    /// root element: `TEXT_NON_WS` for a byte that is not white space,
+    /// `TEXT_CR` for a carriage return. Both are set for every text of an
+    /// XML 1.1 document, whose line ends are not looked for here. The
+    /// streaming driver reads it
+    /// ([`last_text_has_cr_and_all_ws`](WfReader::last_text_has_cr_and_all_ws))
+    /// and does not scan the text again.
+    last_text_flags: u8,
     /// The qualified names of the open elements, as written, one after the
     /// other (`open_at` has where each starts): for naming the innermost one
     /// when the input ends inside it.
@@ -651,9 +703,9 @@ struct WfState {
 
 /// The growable buffers of a reader. A caller that reads one document after
 /// another takes them from the reader that is done (`WfReader::into_buffers`)
-/// and gives them to the next ([`SliceWfReader::from_slice_reusing`]): this
-/// layer then allocates nothing for a document like the ones read before it.
-/// Empty by default.
+/// and gives them to the next ([`SliceWfReader::from_slice_reusing`] /
+/// [`WfReader::new_reusing`]): this layer then allocates nothing for a
+/// document like the ones read before it. Empty by default.
 #[derive(Debug, Default)]
 pub(crate) struct WfBuffers {
     scope: Scope,
@@ -661,6 +713,74 @@ pub(crate) struct WfBuffers {
     open: Vec<u8>,
     open_at: Vec<usize>,
     decl_text: String,
+}
+
+/// How many [`WfBuffers`] a [`WfBufferPool`] keeps.
+const MAX_POOLED_WF_BUFFERS: usize = 4;
+/// The most a [`WfBuffers`] may hold ([`WfBuffers::retained_bytes`]) to be
+/// kept by a [`WfBufferPool`].
+const MAX_POOLED_WF_RETAINED_BYTES: usize = 64 * 1024;
+
+impl WfBuffers {
+    /// About how many bytes of heap the buffers hold together: an estimate
+    /// that is not below what they hold.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.scope
+            .retained_bytes()
+            .saturating_add(
+                self.attrs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<AttrSpan>()),
+            )
+            .saturating_add(self.open.capacity())
+            .saturating_add(
+                self.open_at
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(self.decl_text.capacity())
+    }
+}
+
+/// The [`WfBuffers`] of the readers of earlier documents, kept by a validator
+/// for the readers of the next ones: a reader that gets them allocates
+/// nothing for a document like those read before, and does not draw a new
+/// random key for its namespace scope.
+///
+/// At most [`MAX_POOLED_WF_BUFFERS`] are kept, one for each document read at
+/// the same time, and none that holds more than
+/// [`MAX_POOLED_WF_RETAINED_BYTES`]: what a very deep document, or one with
+/// very many attributes or namespace declarations, made its reader allocate
+/// is freed with that reader.
+#[derive(Debug, Default)]
+pub(crate) struct WfBufferPool {
+    idle: std::sync::Mutex<Vec<WfBuffers>>,
+}
+
+impl WfBufferPool {
+    /// Buffers for a new reader: kept ones, or empty ones.
+    pub(crate) fn lend(&self) -> WfBuffers {
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// Keeps `buffers` (emptied: [`WfReader::into_buffers`]) for a later
+    /// reader, unless they are too large or enough are kept already.
+    pub(crate) fn give_back(&self, buffers: WfBuffers) {
+        if buffers.retained_bytes() > MAX_POOLED_WF_RETAINED_BYTES {
+            return;
+        }
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if idle.len() < MAX_POOLED_WF_BUFFERS {
+            idle.push(buffers);
+        }
+    }
 }
 
 /// What the reader keeps of the XML declaration (the text is in
@@ -727,11 +847,22 @@ impl<B: BufRead> WfReader<B> {
     /// option (white space before character data and markup is skipped); the
     /// instance readers keep it off, the schema-document reader on.
     pub(crate) fn new(reader: B, limits: &ParseLimits, trim_text_start: bool) -> Self {
+        Self::new_reusing(reader, limits, trim_text_start, WfBuffers::default())
+    }
+
+    /// [`new`](Self::new) with the buffers of a reader that is done
+    /// ([`WfReader::into_buffers`]).
+    pub(crate) fn new_reusing(
+        reader: B,
+        limits: &ParseLimits,
+        trim_text_start: bool,
+        buffers: WfBuffers,
+    ) -> Self {
         WfReader::with_parts(
             configured(Reader::from_reader(reader), trim_text_start),
             (),
             limits,
-            WfBuffers::default(),
+            buffers,
             false,
         )
     }
@@ -1018,6 +1149,7 @@ impl<B: BufRead, W> WfReader<B, W> {
                 declaration: None,
                 decl_text,
                 last_start: 0,
+                last_text_flags: 0,
                 open,
                 open_at,
                 names_in_input,
@@ -1026,8 +1158,7 @@ impl<B: BufRead, W> WfReader<B, W> {
     }
 
     /// The reader's buffers, emptied, for the reader of the next document
-    /// ([`SliceWfReader::from_slice_reusing`]).
-    #[cfg(feature = "plan")]
+    /// ([`SliceWfReader::from_slice_reusing`] / [`WfReader::new_reusing`]).
     pub(crate) fn into_buffers(self) -> WfBuffers {
         let WfState {
             mut scope,
@@ -1052,18 +1183,33 @@ impl<B: BufRead, W> WfReader<B, W> {
     }
 
     /// Checks the event just read from the quick-xml offset `before` and
-    /// counts it.
+    /// counts it. The bytes of an event that quick-xml returns are UTF-8 (it
+    /// holds them as `str`: [`Raw::of`]), so the checks do not look at the
+    /// encoding again.
     #[inline(always)]
     fn accept(&mut self, event: &Event<'_>, before: u64) -> Result<(), WfError> {
         let after = self.inner.buffer_position();
         let st = &mut self.st;
-        st.check(Raw::of(event), before, after)?;
+        st.check(Raw::of(event), before, after, true)?;
         if st.count_event {
             st.events += 1;
         } else {
             st.count_event = true;
         }
         Ok(())
+    }
+
+    /// Of the text event returned last, inside the root element: whether it
+    /// has a carriage return, and whether all of it is white space (space,
+    /// tab, line feed, carriage return). For a text of an XML 1.1 document
+    /// the answer is `(true, false)` whatever it holds: its line ends are for
+    /// the caller to find.
+    #[inline]
+    pub(crate) fn last_text_has_cr_and_all_ws(&self) -> (bool, bool) {
+        (
+            self.st.last_text_flags & TEXT_CR != 0,
+            self.st.last_text_flags & TEXT_NON_WS == 0,
+        )
     }
 
     /// The attributes of the start tag returned last (offsets into its
@@ -1338,7 +1484,7 @@ impl WfState {
             _ => Ok(Raw::Text(raw)),
         };
         let found = match event {
-            Ok(event) => self.check(event, before, after),
+            Ok(event) => self.check(event, before, after, false),
             Err((e, pos)) => Err(self.quick_xml_error_at(e, pos)),
         };
         match found {
@@ -1450,14 +1596,20 @@ impl WfState {
     // ── Dispatch ─────────────────────────────────────────────────────────
 
     #[inline]
-    fn check(&mut self, event: Raw<'_>, before: u64, after: u64) -> Result<(), WfError> {
+    fn check(
+        &mut self,
+        event: Raw<'_>,
+        before: u64,
+        after: u64,
+        utf8_checked: bool,
+    ) -> Result<(), WfError> {
         // Offsets of an event's content: quick-xml hands out what is between
         // the markup delimiters, so the start is the end less the length.
         let len = |b: &[u8]| b.len() as u64;
         match event {
             Raw::Text(t) => {
                 self.last_start = after - len(t);
-                self.check_text(t, self.last_start)
+                self.check_text(t, self.last_start, utf8_checked)
             }
             Raw::Ref(r) => {
                 self.last_start = after - len(r) - 2;
@@ -1466,12 +1618,12 @@ impl WfState {
             Raw::Start(e) => {
                 self.run = None;
                 self.last_start = after - len(e) - 2;
-                self.check_start(e, self.last_start, false)
+                self.check_start(e, self.last_start, false, utf8_checked)
             }
             Raw::Empty(e) => {
                 self.run = None;
                 self.last_start = after - len(e) - 3;
-                self.check_start(e, self.last_start, true)
+                self.check_start(e, self.last_start, true, utf8_checked)
             }
             Raw::End => {
                 self.run = None;
@@ -1490,26 +1642,32 @@ impl WfState {
             }
             _ => {
                 self.run = None;
-                self.check_other(event, before, after)
+                self.check_other(event, before, after, utf8_checked)
             }
         }
     }
 
     /// The events other than text, references and tags.
-    fn check_other(&mut self, event: Raw<'_>, before: u64, after: u64) -> Result<(), WfError> {
+    fn check_other(
+        &mut self,
+        event: Raw<'_>,
+        before: u64,
+        after: u64,
+        utf8_checked: bool,
+    ) -> Result<(), WfError> {
         let len = |b: &[u8]| b.len() as u64;
         match event {
             Raw::CData(c) => {
                 self.last_start = after - len(c) - 12;
-                self.check_cdata(c, self.last_start)
+                self.check_cdata(c, self.last_start, utf8_checked)
             }
             Raw::Comment(c) => {
                 self.last_start = after - len(c) - 7;
-                self.check_comment(c, self.last_start)
+                self.check_comment(c, self.last_start, utf8_checked)
             }
             Raw::Pi(p) => {
                 self.last_start = after - len(p) - 4;
-                self.check_pi(p, self.last_start)
+                self.check_pi(p, self.last_start, utf8_checked)
             }
             Raw::Decl(d) => {
                 self.last_start = after - len(d) - 4;
@@ -1517,7 +1675,7 @@ impl WfState {
             }
             Raw::DocType(t) => {
                 self.last_start = before;
-                self.check_doctype(t, before, after)
+                self.check_doctype(t, before, after, utf8_checked)
             }
             Raw::Eof => {
                 self.last_start = after;
@@ -1542,17 +1700,27 @@ impl WfState {
     // ── Character data ───────────────────────────────────────────────────
 
     #[inline]
-    fn check_text(&mut self, t: &[u8], start: u64) -> Result<(), WfError> {
+    fn check_text(&mut self, t: &[u8], start: u64, utf8_checked: bool) -> Result<(), WfError> {
         if self.depth == 0 {
             return self.check_misc_space(t, start);
         }
         let issue = if self.version == XmlVersion::V1_1 {
-            if let Some(i) = find_bad_utf8(t) {
-                return Err(self.bad_utf8(start + i as u64));
+            self.last_text_flags = TEXT_CR | TEXT_NON_WS;
+            if !utf8_checked {
+                if let Some(i) = find_bad_utf8(t) {
+                    return Err(self.bad_utf8(start + i as u64));
+                }
             }
             find_text_issue11(t)
+        } else if utf8_checked {
+            // One pass for the characters XML 1.0 refuses, `]]>`, and what
+            // the driver asks of the text afterwards.
+            let (issue, flags) = find_text_issue_utf8(t);
+            self.last_text_flags = flags;
+            issue
         } else {
-            // One pass: the scan also says whether a byte beyond ASCII came.
+            // Bytes that quick-xml refused to decode (`not_utf8`): the
+            // encoding is checked here too.
             let (issue, high) = find_text_issue(t);
             if high {
                 if let Some(i) = find_bad_utf8(t) {
@@ -1698,7 +1866,7 @@ impl WfState {
         }
     }
 
-    fn check_cdata(&mut self, c: &[u8], start: u64) -> Result<(), WfError> {
+    fn check_cdata(&mut self, c: &[u8], start: u64, utf8_checked: bool) -> Result<(), WfError> {
         if self.depth == 0 {
             return Err(self.nwf(
                 R::Document,
@@ -1706,8 +1874,10 @@ impl WfState {
                 "a CDATA section outside the root element",
             ));
         }
-        if let Some(i) = find_bad_utf8(c) {
-            return Err(self.bad_utf8(start + 9 + i as u64));
+        if !utf8_checked {
+            if let Some(i) = find_bad_utf8(c) {
+                return Err(self.bad_utf8(start + 9 + i as u64));
+            }
         }
         if let Some(i) = self.find_raw_non_char(c) {
             return Err(self.nwf(R::Char, start + 9 + i as u64, non_char_message(c, i)));
@@ -1719,9 +1889,11 @@ impl WfState {
         Ok(())
     }
 
-    fn check_comment(&mut self, c: &[u8], start: u64) -> Result<(), WfError> {
-        if let Some(i) = find_bad_utf8(c) {
-            return Err(self.bad_utf8(start + 4 + i as u64));
+    fn check_comment(&mut self, c: &[u8], start: u64, utf8_checked: bool) -> Result<(), WfError> {
+        if !utf8_checked {
+            if let Some(i) = find_bad_utf8(c) {
+                return Err(self.bad_utf8(start + 4 + i as u64));
+            }
         }
         let issue = if self.version == XmlVersion::V1_1 {
             find_comment_issue11(c)
@@ -1738,10 +1910,12 @@ impl WfState {
         Ok(())
     }
 
-    fn check_pi(&mut self, p: &[u8], start: u64) -> Result<(), WfError> {
+    fn check_pi(&mut self, p: &[u8], start: u64, utf8_checked: bool) -> Result<(), WfError> {
         let base = start + 2;
-        if let Some(i) = find_bad_utf8(p) {
-            return Err(self.bad_utf8(base + i as u64));
+        if !utf8_checked {
+            if let Some(i) = find_bad_utf8(p) {
+                return Err(self.bad_utf8(base + i as u64));
+            }
         }
         self.check_pi_content(p, base)?;
         let target_len = p.iter().position(|&b| is_space(b)).unwrap_or(p.len());
@@ -1921,7 +2095,13 @@ impl WfState {
     }
 
     /// `t` is the declaration after `<!DOCTYPE` and white space, up to `>`.
-    fn check_doctype(&mut self, t: &[u8], before: u64, after: u64) -> Result<(), WfError> {
+    fn check_doctype(
+        &mut self,
+        t: &[u8],
+        before: u64,
+        after: u64,
+        utf8_checked: bool,
+    ) -> Result<(), WfError> {
         let name_pos = after - 1 - t.len() as u64;
         let trimming = self.trim;
         // With white space skipped before markup, `before` is where that
@@ -1958,8 +2138,10 @@ impl WfState {
         if t.len() > self.max.text {
             return Err(self.limit(ParseLimit::TextSize, self.max.text, t.len(), name_pos));
         }
-        if let Some(i) = find_bad_utf8(t) {
-            return Err(self.bad_utf8(name_pos + i as u64));
+        if !utf8_checked {
+            if let Some(i) = find_bad_utf8(t) {
+                return Err(self.bad_utf8(name_pos + i as u64));
+            }
         }
         if let Some(i) = self.find_raw_non_char(t) {
             return Err(self.nwf(R::Char, name_pos + i as u64, non_char_message(t, i)));
@@ -2242,7 +2424,13 @@ impl WfState {
     // ── Start tags ───────────────────────────────────────────────────────
 
     /// `c` is the tag between `<` and `>` (or `/>`); `start` is its `<`.
-    fn check_start(&mut self, c: &[u8], start: u64, is_empty: bool) -> Result<(), WfError> {
+    fn check_start(
+        &mut self,
+        c: &[u8],
+        start: u64,
+        is_empty: bool,
+        utf8_checked: bool,
+    ) -> Result<(), WfError> {
         let base = start + 1;
         if self.depth == 0 && self.phase == Phase::Epilog {
             return Err(self.nwf(
@@ -2265,6 +2453,39 @@ impl WfState {
                 ),
             ));
         };
+        // A tag that is all name, without a prefix (`<price>`, `<item/>`):
+        // there is no attribute to check, no namespace declaration, and no
+        // prefix to find a binding for. The limits are checked in the order
+        // of the general path below.
+        if name.end == c.len() && name.first_colon.is_none() {
+            if name.end > self.max.name {
+                return Err(self.limit(ParseLimit::NameLength, self.max.name, name.end, base));
+            }
+            if self.depth + 1 > self.max.depth {
+                return Err(self.limit(ParseLimit::Depth, self.max.depth, self.depth + 1, start));
+            }
+            self.count_node(start)?;
+            if !self.attrs.is_empty() {
+                self.attrs.clear();
+            }
+            self.name_colon = None;
+            self.declarations = 0;
+            if is_empty {
+                if self.depth == 0 {
+                    self.phase = Phase::Epilog;
+                }
+            } else {
+                self.depth += 1;
+                self.phase = Phase::Root;
+                if self.names_in_input {
+                    self.open_at.push((start + 1 + self.bom) as usize);
+                } else {
+                    self.open_at.push(self.open.len());
+                    self.open.extend_from_slice(&c[..name.end]);
+                }
+            }
+            return Ok(());
+        }
         if name.end < c.len() && !is_space(c[name.end]) {
             return Err(self.unexpected(
                 c,
@@ -2376,8 +2597,10 @@ impl WfState {
             let value_start = i + 1;
             let (value_end, needs_normalization) = if self.version == XmlVersion::V1_1 {
                 self.scan_value11(c, value_start, quote, base)?
-            } else {
+            } else if utf8_checked {
                 self.scan_value(c, value_start, quote, base)?
+            } else {
+                self.scan_value_unchecked_utf8(c, value_start, quote, base)?
             };
             i = value_end + 1;
             self.check_qname(c, key_start, &key, "attribute", base)?;
@@ -2476,7 +2699,9 @@ impl WfState {
             self.check_attributes_unique(c, base)?;
         }
         if is_empty {
-            self.scope.pop(depth);
+            if declarations > 0 {
+                self.scope.pop(depth);
+            }
             if self.depth == 0 {
                 self.phase = Phase::Epilog;
             }
@@ -2528,12 +2753,91 @@ impl WfState {
         ))
     }
 
-    /// An attribute value from `c[start]` to the closing `quote`: the offset
-    /// of that quote, and whether the value needs normalization (it holds a
-    /// reference, tab, line feed or carriage return). Checks `<`, every
-    /// reference, \[2\] `Char` and UTF-8.
+    /// An attribute value from `c[start]` to the closing `quote`, in bytes
+    /// that are UTF-8: the offset of that quote, and whether the value needs
+    /// normalization (it holds a reference, tab, line feed or carriage
+    /// return). Checks `<`, every reference, and \[2\] `Char`: of the
+    /// characters beyond ASCII only U+FFFE and U+FFFF are refused, and both
+    /// start with the byte `0xEF`, so no other byte from `0x80` is looked at.
     #[inline]
     fn scan_value(
+        &self,
+        c: &[u8],
+        start: usize,
+        quote: u8,
+        base: u64,
+    ) -> Result<(usize, bool), WfError> {
+        let stop = if quote == b'"' {
+            &ATTR_DQUOTE_STOP
+        } else {
+            &ATTR_SQUOTE_STOP
+        };
+        let len = c.len();
+        let mut j = start;
+        let mut normalize = false;
+        loop {
+            // Sixteen bytes at a time while none of them needs a look (a
+            // loop the compiler turns into vector instructions), then byte
+            // by byte to the one that does.
+            let (chunks, _) = c[j..].as_chunks::<16>();
+            for chunk in chunks {
+                let mut flag = false;
+                for &b in chunk {
+                    flag |= (b == quote) | (b == b'<') | (b == b'&') | (b < 0x20) | (b == 0xEF);
+                }
+                if flag {
+                    break;
+                }
+                j += 16;
+            }
+            while j < len && stop[c[j] as usize] == 0 {
+                j += 1;
+            }
+            if j >= len {
+                return Err(self.nwf(
+                    R::StartTag,
+                    base + start as u64 - 1,
+                    "an attribute value is not terminated",
+                ));
+            }
+            let b = c[j];
+            if b == quote {
+                return Ok((j, normalize));
+            }
+            match b {
+                b'<' => {
+                    return Err(self.nwf(
+                        R::AttributeValue,
+                        base + j as u64,
+                        "'<' in an attribute value (it is written '&lt;')",
+                    ))
+                }
+                b'&' => {
+                    normalize = true;
+                    j = self.check_value_reference(c, j, quote, base)?;
+                }
+                b'\t' | b'\n' | b'\r' => {
+                    normalize = true;
+                    j += 1;
+                }
+                0..=0x1F => return Err(self.nwf(R::Char, base + j as u64, non_char_message(c, j))),
+                0xEF => {
+                    if c.get(j + 1) == Some(&0xBF) && matches!(c.get(j + 2), Some(0xBE | 0xBF)) {
+                        return Err(self.nwf(R::Char, base + j as u64, non_char_message(c, j)));
+                    }
+                    j += 1;
+                }
+                _ => unreachable!("the stop table has no other byte"),
+            }
+        }
+    }
+
+    /// [`scan_value`](Self::scan_value) for bytes that quick-xml refused to
+    /// decode (`not_utf8`): every sequence beyond ASCII is decoded, and the
+    /// first that is not UTF-8 is reported where it starts (`R::Encoding`).
+    #[cold]
+    #[inline(never)]
+    fn scan_value_unchecked_utf8(
         &self,
         c: &[u8],
         start: usize,
@@ -2993,10 +3297,143 @@ fn pseudo_value(b: &[u8], i: usize) -> Option<(&[u8], usize)> {
     Some((&b[i + 1..i + 1 + len], i + len + 2))
 }
 
+/// What [`find_text_issue_utf8`] notes of a byte of text. A byte that may
+/// start what the text must not have: a control character, `]` (of `]]>`),
+/// or `0xEF` (the first byte of U+FFFE and U+FFFF).
+const TEXT_SUSPECT: u8 = 1;
+/// A byte that is not white space (space, tab, line feed, carriage return).
+const TEXT_NON_WS: u8 = 2;
+/// A carriage return.
+const TEXT_CR: u8 = 4;
+
+/// By byte of XML 1.0 text that is UTF-8, what [`find_text_issue_utf8`]
+/// notes of it:
+/// - space, tab, line feed: nothing;
+/// - carriage return: `TEXT_CR`;
+/// - another control character below `0x20`, `]`, `0xEF`:
+///   `TEXT_SUSPECT | TEXT_NON_WS`;
+/// - every other byte: `TEXT_NON_WS`.
+const TEXT_CLASS: [u8; 256] = {
+    let mut t = [TEXT_NON_WS; 256];
+    t[b' ' as usize] = 0;
+    t[b'\t' as usize] = 0;
+    t[b'\n' as usize] = 0;
+    t[b'\r' as usize] = TEXT_CR;
+    let mut i = 0;
+    while i < 0x20 {
+        if i != b'\t' as usize && i != b'\n' as usize && i != b'\r' as usize {
+            t[i] = TEXT_SUSPECT | TEXT_NON_WS;
+        }
+        i += 1;
+    }
+    t[b']' as usize] = TEXT_SUSPECT | TEXT_NON_WS;
+    t[0xEF] = TEXT_SUSPECT | TEXT_NON_WS;
+    t
+};
+
+/// By byte, whether [`WfState::scan_value`] stops at it in a value closed by
+/// `quote`: the quote, `<`, `&`, a byte below `0x20`, and `0xEF`.
+const fn attr_stop_table(quote: u8) -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[quote as usize] = 1;
+    t[b'<' as usize] = 1;
+    t[b'&' as usize] = 1;
+    t[0xEF] = 1;
+    t
+}
+
+const ATTR_DQUOTE_STOP: [u8; 256] = attr_stop_table(b'"');
+const ATTR_SQUOTE_STOP: [u8; 256] = attr_stop_table(b'\'');
+
+/// Of XML 1.0 text that is UTF-8: the first character that is not a \[2\]
+/// `Char`, or the first `]]>` (\[14\] `CharData`), and whether the text has
+/// a byte that is not white space (`TEXT_NON_WS`) and a carriage return
+/// (`TEXT_CR`). The flags are those of the whole text when nothing is found;
+/// with a finding they are not to be used.
+#[inline]
+fn find_text_issue_utf8(b: &[u8]) -> (Option<(usize, R)>, u8) {
+    if b.len() < 32 {
+        let mut flags = 0u8;
+        for &c in b {
+            flags |= TEXT_CLASS[c as usize];
+        }
+        let issue = if flags & TEXT_SUSPECT != 0 {
+            find_text_issue_slow(b, 0, b.len())
+        } else {
+            None
+        };
+        return (issue, flags);
+    }
+    let mut i = 0;
+    let mut any_non_ws = false;
+    let mut any_cr = false;
+    let (chunks, rem) = b.as_chunks::<32>();
+    for chunk in chunks {
+        let mut suspect = false;
+        let mut non_ws = false;
+        let mut has_cr = false;
+        for &c in chunk {
+            let is_tab = c == b'\t';
+            let is_lf = c == b'\n';
+            let is_cr = c == b'\r';
+            let is_ws = (c == b' ') | is_tab | is_lf | is_cr;
+            suspect |= ((c < 0x20) & !(is_tab | is_lf | is_cr)) | (c == 0xEF) | (c == b']');
+            non_ws |= !is_ws;
+            has_cr |= is_cr;
+        }
+        any_non_ws |= non_ws;
+        any_cr |= has_cr;
+        if suspect {
+            if let Some(issue) = find_text_issue_slow(b, i, i + 32) {
+                return (Some(issue), TEXT_NON_WS | TEXT_CR);
+            }
+        }
+        i += 32;
+    }
+    let mut flags = (if any_non_ws { TEXT_NON_WS } else { 0 }) | (if any_cr { TEXT_CR } else { 0 });
+    if !rem.is_empty() {
+        let mut rem_flags = 0u8;
+        for &c in rem {
+            rem_flags |= TEXT_CLASS[c as usize];
+        }
+        flags |= rem_flags;
+        if rem_flags & TEXT_SUSPECT != 0 {
+            if let Some(issue) = find_text_issue_slow(b, i, b.len()) {
+                return (Some(issue), flags);
+            }
+        }
+    }
+    (None, flags)
+}
+
+#[cold]
+#[inline(never)]
+fn find_text_issue_slow(b: &[u8], start: usize, end: usize) -> Option<(usize, R)> {
+    for j in start..end {
+        match b[j] {
+            b']' if b[j..].starts_with(b"]]>") => return Some((j, R::CharData)),
+            b'\t' | b'\n' | b'\r' => {}
+            0..=0x1F => return Some((j, R::Char)),
+            0xEF if b.get(j + 1) == Some(&0xBF) && matches!(b.get(j + 2), Some(0xBE | 0xBF)) => {
+                return Some((j, R::Char))
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The first character of a text run that is not a \[2\] `Char`, or the first
 /// `]]>` (\[14\] `CharData`), in one pass — and whether the run has a byte
-/// beyond ASCII (then its UTF-8 is checked).
-#[inline]
+/// beyond ASCII (then its UTF-8 is checked). For bytes that quick-xml
+/// refused to decode (`not_utf8`).
+#[cold]
+#[inline(never)]
 fn find_text_issue(b: &[u8]) -> (Option<(usize, R)>, bool) {
     let mut i = 0;
     let mut high = 0u8;
@@ -3330,5 +3767,265 @@ mod cdata_tests {
                 "{text:?} {version:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    /// A sequence of numbers that is the same in every run (xorshift64).
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        /// A string of up to `max` of `pieces`: UTF-8, as every piece is.
+        fn string(&mut self, pieces: &[&str], max: usize) -> String {
+            let count = self.below(max + 1);
+            (0..count)
+                .map(|_| pieces[self.below(pieces.len())])
+                .collect()
+        }
+    }
+
+    /// What a text or an attribute value is made of here: mostly bytes the
+    /// scans pass over in blocks, then every byte they stop at, alone and in
+    /// the sequences they look for, and characters of two, three and four
+    /// bytes (some starting with `0xEF`).
+    const PIECES: &[&str] = &[
+        "a",
+        "a",
+        "a",
+        "a",
+        "bcdefgh",
+        " ",
+        " ",
+        " ",
+        "    ",
+        "\t",
+        "\n",
+        "\r",
+        "\r\n",
+        "]",
+        "]]",
+        "]]>",
+        ">",
+        "]>",
+        "\u{0}",
+        "\u{1}",
+        "\u{8}",
+        "\u{b}",
+        "\u{c}",
+        "\u{1f}",
+        "\u{7f}",
+        "\u{e9}",
+        "\u{85}",
+        "\u{20ac}",
+        "\u{2028}",
+        "\u{f000}",
+        "\u{feff}",
+        "\u{fffd}",
+        "\u{fffe}",
+        "\u{ffff}",
+        "\u{1f600}",
+    ];
+
+    /// The scan of text that is UTF-8 finds what the scan for undecoded
+    /// bytes finds, and its two flags are those of the whole text: over
+    /// 40,000 texts of every length up to some 300 bytes, so with a finding
+    /// at every place of a block of 32, of the rest, and across their ends,
+    /// and with white space alone, with a carriage return, and with neither.
+    #[test]
+    fn the_scan_of_decoded_text_agrees_with_the_scan_of_bytes() {
+        // Nothing to find, unless `]`, `]` and `>` come together.
+        let clean: &[&str] = &[
+            "a", "a", " ", "\t", "\n", "bcdefgh", "\u{e9}", "\u{20ac}", "\u{f000}", "\u{fffd}",
+            "]", ">",
+        ];
+        let space: &[&str] = &[" ", " ", "\t", "\n", "    "];
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut found, mut all_space, mut with_cr) = (0, 0, 0);
+        for round in 0..40_000 {
+            let text = match round % 4 {
+                0 => rng.string(PIECES, 70),
+                // A finding after blocks that have none.
+                1 => rng.string(clean, 90) + &rng.string(PIECES, 8),
+                2 => rng.string(clean, 120) + ["", "", "\r", "\r\n"][rng.below(4)],
+                _ => rng.string(space, 80) + ["", "", "", "\r", "\r\n ", "a"][rng.below(6)],
+            };
+            let bytes = text.as_bytes();
+            let (issue, flags) = find_text_issue_utf8(bytes);
+            let (want, _) = find_text_issue(bytes);
+            assert_eq!(issue, want, "{text:?}");
+            if want.is_some() {
+                found += 1;
+                continue;
+            }
+            let has_cr = bytes.contains(&b'\r');
+            let is_space_only = bytes.iter().all(|&b| is_space(b));
+            assert_eq!(flags & TEXT_CR != 0, has_cr, "{text:?}");
+            assert_eq!(flags & TEXT_NON_WS == 0, is_space_only, "{text:?}");
+            with_cr += usize::from(has_cr);
+            all_space += usize::from(is_space_only);
+        }
+        assert!(found > 10_000 && found < 25_000, "{found}");
+        assert!(
+            all_space > 5_000 && with_cr > 5_000,
+            "{all_space} {with_cr}"
+        );
+    }
+
+    /// The scan of an attribute value in bytes that are UTF-8 returns what
+    /// the scan that decodes returns (the end, whether to normalize, or the
+    /// same error at the same place), for both quotes.
+    #[test]
+    fn the_scan_of_a_decoded_value_agrees_with_the_scan_that_decodes() {
+        let limits = ParseLimits::none();
+        let reader = SliceWfReader::from_slice(b"", &limits, false);
+        let st = &reader.st;
+        let extra = &[
+            "\"", "\"", "'", "<", "&", "&amp;", "&lt;", "&#9;", "&#x41;", "&#0;", "&#xFFFE;",
+            "&x;", "&amp", ";",
+        ];
+        let pieces: Vec<&str> = PIECES.iter().chain(extra).copied().collect();
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let (mut ends, mut errors) = (0, 0);
+        for round in 0..40_000 {
+            let mut value = if round % 4 == 0 {
+                rng.string(&["a", " ", "\u{e9}", "\u{20ac}", "bcdefgh"], 60)
+            } else {
+                String::new()
+            };
+            value.push_str(&rng.string(&pieces, 40));
+            let bytes = value.as_bytes();
+            for &quote in b"\"'" {
+                let got = st.scan_value(bytes, 0, quote, 100);
+                let want = st.scan_value_unchecked_utf8(bytes, 0, quote, 100);
+                assert_eq!(
+                    format!("{got:?}"),
+                    format!("{want:?}"),
+                    "{value:?} {}",
+                    quote as char
+                );
+                match got {
+                    Ok(_) => ends += 1,
+                    Err(_) => errors += 1,
+                }
+            }
+        }
+        assert!(ends > 5_000 && errors > 5_000, "{ends} {errors}");
+    }
+
+    #[test]
+    fn find_text_issue_utf8_matches_reference_and_flags() {
+        let samples: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"   \t\n  ".to_vec(),
+            b"   \r\n  ".to_vec(),
+            b"hello world".to_vec(),
+            b"hello\rworld".to_vec(),
+            "Açúcar Café \u{FEFF}\u{FFFD}".as_bytes().to_vec(),
+            b"abc]]>def".to_vec(),
+            b"abc\x00def".to_vec(),
+            b"abc\x0Bdef".to_vec(),
+            b"abc\xEF\xBF\xBEdef".to_vec(),
+            b"abc\xEF\xBF\xBFdef".to_vec(),
+            // 32-byte chunk boundary cases:
+            [b' '; 32].to_vec(),
+            [b' '; 33].to_vec(),
+            [&[b' '; 31][..], b"\r"].concat(),
+            [&[b' '; 31][..], b"]]>"].concat(),
+            [&[b'a'; 30][..], b"]]>tail"].concat(),
+            [&[b'a'; 31][..], b"\xEF\xBF\xBE"].concat(),
+            [&[b'a'; 64][..], b"\xEF\xBF\xBD"].concat(),
+            [&[b'a'; 63][..], b"\x08"].concat(),
+        ];
+        for s in &samples {
+            let (got_issue, flags) = find_text_issue_utf8(s);
+            let (want_issue, _) = find_text_issue(s);
+            assert_eq!(got_issue, want_issue, "issue mismatch for {s:?}");
+            if want_issue.is_none() {
+                let want_cr = s.contains(&b'\r');
+                let want_all_ws = s.iter().all(|&b| is_space(b));
+                assert_eq!(flags & TEXT_CR != 0, want_cr, "has_cr mismatch for {s:?}");
+                assert_eq!(
+                    flags & TEXT_NON_WS == 0,
+                    want_all_ws,
+                    "all_ws mismatch for {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wf_buffer_pool_reuses_normal_and_drops_oversized() {
+        let pool = WfBufferPool::default();
+        let mut buf = pool.lend();
+        buf.open_at.reserve(32);
+        let cap = buf.open_at.capacity();
+        pool.give_back(buf);
+        let reused = pool.lend();
+        assert_eq!(reused.open_at.capacity(), cap);
+
+        // Oversized open_at is dropped.
+        let mut deep = WfBuffers::default();
+        deep.open_at
+            .reserve(MAX_POOLED_WF_RETAINED_BYTES / std::mem::size_of::<usize>() + 16);
+        pool.give_back(deep);
+        assert_eq!(pool.lend().open_at.capacity(), 0);
+
+        // Oversized namespace scope (4,096 nested elements redeclaring 8
+        // single-character prefixes each) is dropped rather than pinned.
+        let mut xml = String::new();
+        for _ in 0..4_096 {
+            xml.push_str(
+                "<a xmlns:a=\"u\" xmlns:b=\"u\" xmlns:c=\"u\" xmlns:d=\"u\" \
+                 xmlns:e=\"u\" xmlns:f=\"u\" xmlns:g=\"u\" xmlns:h=\"u\">",
+            );
+        }
+        for _ in 0..4_096 {
+            xml.push_str("</a>");
+        }
+        let limits = ParseLimits::none();
+        let mut reader = SliceWfReader::from_slice(xml.as_bytes(), &limits, false);
+        while !matches!(reader.read_event().unwrap(), Event::Eof) {}
+        let ns_heavy = reader.into_buffers();
+        assert!(ns_heavy.retained_bytes() > MAX_POOLED_WF_RETAINED_BYTES);
+        pool.give_back(ns_heavy);
+        assert_eq!(pool.lend().retained_bytes(), 0);
+
+        // XML 1.1 document with 32 nested elements × 28 distinct namespace
+        // undeclarations each: `remove()` tombstones shrink `heads.capacity()`
+        // while keeping the bucket table allocated, so `heads_cap_peak` must
+        // keep `retained_bytes()` honest against the 64 KiB budget.
+        let mut xml11 = String::from("<?xml version=\"1.1\"?>");
+        for lvl in 0..32 {
+            xml11.push_str("<a");
+            for p in 0..28 {
+                use std::fmt::Write;
+                let _ = write!(xml11, " xmlns:p{lvl}_{p}=\"\"");
+            }
+            xml11.push('>');
+        }
+        for _ in 0..32 {
+            xml11.push_str("</a>");
+        }
+        let mut reader11 = SliceWfReader::from_slice(xml11.as_bytes(), &limits, false);
+        while !matches!(reader11.read_event().unwrap(), Event::Eof) {}
+        let undecl_bufs = reader11.into_buffers();
+        assert!(
+            undecl_bufs.retained_bytes() > MAX_POOLED_WF_RETAINED_BYTES,
+            "expected XML 1.1 undeclaration buffers ({}) to exceed {} B budget",
+            undecl_bufs.retained_bytes(),
+            MAX_POOLED_WF_RETAINED_BYTES
+        );
+        pool.give_back(undecl_bufs);
+        assert_eq!(pool.lend().retained_bytes(), 0);
     }
 }

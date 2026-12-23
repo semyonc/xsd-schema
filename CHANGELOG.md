@@ -472,7 +472,7 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
 ### Performance
 
 Figures compare 0.4.0 with this release in a release build with `xsd11`, on
-one machine. The first three entries are on validation; the third says how
+one machine. The first four entries are on validation; the fourth says how
 their figures were taken. In the others, instructions are those of the whole
 process that runs the
 expression, building its document included (median of two runs); times are of
@@ -555,42 +555,79 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   ones, over a buffer and over the bytes, on several hundred generated
   documents that are valid, invalid and not well-formed
   ([Validator Overview](doc/VALIDATOR_OVERVIEW.md#drivers)).
+- Validation: the reader under the streaming drivers goes over a document's
+  bytes once less, and a run keeps less for each open element. The drivers
+  check that a document is well-formed as they read it. quick-xml hands the
+  content of every event out as text it has decoded, and the reader of 0.4.0
+  checked the encoding of the same bytes again before it looked for the
+  characters XML refuses. It now takes the content of an event as the text it
+  is, and checks the encoding itself only of an event that quick-xml refused
+  for it, so that such an error has the rule, the message and the position it
+  had. It looks at text and at attribute values a block of bytes at a time,
+  and byte by byte only in a block that has a byte to look at more closely;
+  in the same pass it notes whether a text has a carriage return and whether
+  all of it is white space, which the drivers found in a pass of their own.
+  A start tag that is a name alone, without a prefix and without attributes,
+  is checked on a short path. And a validator keeps the emptied buffers of a
+  reader for the reader of the document it validates next: at most four
+  sets, none of more than 64 KiB. A plan and the tables of a generated
+  module read through the same reader: `Plan::check` executes about 8 % fewer
+  instructions on the NF-e, UBL and FatturaPA documents below.
 
-  The figures of these three entries: times are medians of eight runs of each
+  For every open element a run kept a state of 552 bytes (456 without
+  `xsd11`), allocated on its own. It now keeps 160 bytes (152) in the stack
+  of open elements itself, and allocates the rest only for an element that
+  has it: an error code, a value that is kept, a base URI, a `schemaLocation`
+  hint, a notation or, under XSD 1.1, an attribute held for a type
+  alternative, an assertion or an inheritable attribute. The end of an
+  element does nothing for identity constraints while none is active. A
+  process that validates a document of 100,000 nested elements once takes
+  48.6 MB at its highest instead of 96.6 MB, and the document takes 15.3 ms
+  instead of 26.6 ms. On macOS a process that validates several documents
+  nested deeper than some 10,000 levels shows more than it did, 157 MB after
+  four of 100,000 levels instead of 97 MB: the stack of open elements is one
+  block that grows with the depth, and the system allocator keeps the blocks
+  it outgrew in its cache of large blocks (with `MallocLargeCache=0` in the
+  environment the figure stays at 42 MB). Every verdict and every diagnostic
+  is the same, with the same positions: new tests compare each new pass with
+  the one it replaces over made-up texts, values and names, and the reader
+  and the drivers on documents that differ in their white space, their line
+  ends and their start tags, and a validator that has read one document
+  reports of the next what a new validator reports
+  ([Validator Overview](doc/VALIDATOR_OVERVIEW.md#drivers)).
+
+  The figures of these four entries: times are medians of eight runs of each
   build, alternating, over a valid document in memory
   (`drive_quick_xml_bytes`), with one validator for all documents of a run;
   instructions are per document. An NF-e 4.00 document of 990 items (762 KB)
-  takes 13.6 ms instead of 31.0 ms (233 million instructions instead of 534
-  million), and one of 10 items 185 µs instead of 403 µs. A UBL 2.1 invoice of
-  1,000 lines (1.88 MB) takes 13.7 ms instead of 22.8 ms (236 million
+  takes 12.7 ms instead of 30.4 ms (218 million instructions instead of 534
+  million), and one of 10 items 173 µs instead of 396 µs. A UBL 2.1 invoice of
+  1,000 lines (1.88 MB) takes 12.8 ms instead of 22.2 ms (218 million
   instructions instead of 383 million), a FatturaPA 1.2 invoice of 1,000 lines
-  2.34 ms instead of 3.56 ms (44.7 million instead of 67.7 million), and the
-  README's catalog of 100,000 records (15.56 MB) 119 ms instead of 227 ms
-  (2.32 billion instead of 4.20 billion). With the first two entries alone the
-  four take 14.9 ms, 18.1 ms, 2.77 ms and 155 ms. Entry by entry, in million
-  instructions per document from 0.4.0 on: NF-e 534, 298, 262 and 233; UBL
-  383, 352, 316 and 236; FatturaPA 67.7, 64.0, 53.2 and 44.7; the catalog
-  4,200, 3,942, 2,952 and 2,320. The content models give most of the gain on
-  NF-e, whose models are large, and the other two entries most of it on the
-  other three documents. The handler-driven drivers gain less from the third
-  entry: on the NF-e, UBL and catalog documents they execute 4 to 9 % fewer
-  instructions than with the first two entries alone, with a handler that
-  does nothing, and the drivers that take no handler 10 to 25 % fewer. The
-  gain of the content models grows with the number of names a model offers at
-  once: 65,536 children of a repeated choice take 9.2 ms instead of 30.5 ms
-  for 64 names and 10.4 ms instead of 101 ms for 300, and as many children in
-  records of 300 optional elements 13.7 ms instead of 55.9 ms.
+  2.13 ms instead of 3.53 ms (40.6 million instead of 67.7 million), and the
+  README's catalog of 100,000 records (15.56 MB) 104 ms instead of 221 ms
+  (2.03 billion instead of 4.20 billion). With the first three entries alone
+  the four take 13.2 ms, 13.5 ms, 2.30 ms and 116 ms. Entry by entry, in
+  million instructions per document from 0.4.0 on: NF-e 534, 298, 262, 233 and
+  218; UBL 383, 352, 316, 236 and 218; FatturaPA 67.7, 64.0, 53.2, 44.7 and
+  40.6; the catalog 4,200, 3,942, 2,952, 2,320 and 2,031. The content models
+  give most of the gain on NF-e, whose models are large, and the other three
+  entries most of it on the other three documents. The handler-driven drivers
+  gain less from the third entry: on the NF-e, UBL and catalog documents they
+  execute 4 to 9 % fewer instructions than with the first two entries alone,
+  with a handler that does nothing, and the drivers that take no handler 10
+  to 25 % fewer. The fourth entry gives every streaming driver 5 to 12 %
+  fewer on the four documents, with a handler or without. The gain of the
+  content models grows with the number of names a model offers at once:
+  65,536 children of a repeated choice take 8.5 ms instead of 30.1 ms for 64
+  names and 9.7 ms instead of 97.9 ms for 300, and as many children in
+  records of 300 optional elements 12.6 ms instead of 54.9 ms.
 
-  Two things cost more, both for the content models. `SchemaValidator::new`
+  One thing costs more, for the content models. `SchemaValidator::new`
   executes 3 to 5 % more instructions, so a document that gets a validator of
   its own gains less: with the validator made for each document, the NF-e
-  document of 10 items takes 543 µs instead of 717 µs, and the UBL 2.1 example
-  invoice (19.6 KB) 853 µs instead of 910 µs. And an open element takes 80
-  bytes more in the run: a process that validates a document of 100,000 nested
-  elements once takes 98.4 MB at its highest instead of 96.5 MB. The
-  streaming drivers give part of that back, as they no longer keep an entry
-  for an element that declares no namespace, and the document takes 26.8 ms
-  instead of 27.2 ms.
+  document of 10 items takes 526 µs instead of 704 µs, and the UBL 2.1 example
+  invoice (19.6 KB) 835 µs instead of 889 µs.
 - XPath: `|`, `intersect` and `except` sort their operands once and decide
   membership in one merge pass, instead of testing every node against every
   node already taken. `count(//row | //cell)` over a document of 600,000 nodes

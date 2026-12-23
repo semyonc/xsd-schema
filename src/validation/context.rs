@@ -1,8 +1,13 @@
 //! Per-element validation state and validator state machine
 //!
-//! `ElementValidationState` holds all per-element context that is pushed/popped
-//! as the validator enters/exits elements. `ValidatorState` enforces the correct
-//! sequence of push-API calls.
+//! A run of [`ValidationRuntime`](super::ValidationRuntime) keeps a
+//! `RuntimeElementState` (private) for each open element. What few elements
+//! have (an error, a value that is kept, a base URI, a notation and, under
+//! XSD 1.1, what type alternatives, assertions and inheritable attributes
+//! need) is in an `ElementColdState`, allocated when it is first written.
+//! [`ElementValidationState`] is the public struct with the same fields in
+//! one piece; the runtime does not use it. [`ValidatorState`] enforces the
+//! correct sequence of push-API calls.
 
 use std::collections::HashSet;
 
@@ -57,10 +62,11 @@ pub struct InheritedAttributeValue {
     pub attribute_key: Option<AttributeKey>,
 }
 
-/// Per-element state pushed onto the validation stack
+/// The state of one open element, as a public type.
 ///
-/// Each time `validate_element` is called, a new `ElementValidationState` is
-/// created and pushed. It is popped on `validate_end_element`.
+/// A run of [`ValidationRuntime`](super::ValidationRuntime) keeps the same
+/// information in a smaller private form and hands out no value of this type.
+/// The type is kept so that code that names it still compiles.
 #[derive(Debug, Clone)]
 pub struct ElementValidationState {
     /// Local name of the element
@@ -230,16 +236,14 @@ impl ElementValidationState {
         }
     }
 
-    /// Reset this state for reuse by the element-state pool, leaving it exactly
-    /// as a fresh [`new`](Self::new) for `local_name`/`namespace` — but keeping
-    /// the heap capacity of the per-element collections so the next element
-    /// avoids re-allocating them.
+    /// Reset this state for reuse, leaving it exactly as a fresh
+    /// [`new`](Self::new) for `local_name`/`namespace` — but keeping the heap
+    /// capacity of the per-element collections.
     ///
     /// Implemented by rebuilding through `Self::new` and then re-injecting only
     /// the (cleared) capacity-bearing collections. This is deliberately robust
     /// against future struct changes: any field added later is reset correctly
-    /// by `Self::new` with no edit here, so pooled reuse can never silently
-    /// carry stale state from a previous element.
+    /// by `Self::new` with no edit here.
     pub fn reset(&mut self, local_name: NameId, namespace: Option<NameId>) {
         // Salvage the capacity-bearing allocations before the wholesale reset,
         // clearing each so no value survives into the next element.
@@ -282,6 +286,322 @@ impl ElementValidationState {
             self.incoming_inherited = incoming_inherited;
             self.outgoing_inherited = outgoing_inherited;
         }
+    }
+}
+
+/// The fields of a [`RuntimeElementState`] that few elements write.
+///
+/// An element has none (`RuntimeElementState::cold` is `None`) until it gets
+/// an error code, a typed or normalized value that is kept, a base URI (from
+/// the run's `instance_base_uri` or an `xml:base`), a `schemaLocation` hint
+/// before it, a notation or, under XSD 1.1, an attribute held for a type
+/// alternative, an assertion or an inheritable attribute. A state taken from
+/// the pool keeps the box and the capacity of its collections
+/// ([`reset`](Self::reset)).
+#[derive(Debug, Default)]
+pub(crate) struct ElementColdState {
+    pub(crate) member_type: Option<TypeKey>,
+    pub(crate) typed_value: Option<XmlValue>,
+    pub(crate) normalized_value: Option<String>,
+    pub(crate) error_codes: Vec<&'static str>,
+    pub(crate) notation: Option<crate::ids::NotationKey>,
+    pub(crate) base_uri: String,
+    pub(crate) base_uri_set_by_xml_base: bool,
+    pub(crate) schema_location_hint_start: usize,
+    pub(crate) no_namespace_schema_location_hint_start: usize,
+    #[cfg(feature = "xsd11")]
+    pub(crate) collected_attributes: Vec<(Option<NameId>, NameId, String)>,
+    #[cfg(feature = "xsd11")]
+    pub(crate) assertion_element_ref: Option<u32>,
+    #[cfg(feature = "xsd11")]
+    pub(crate) incoming_inherited: AttrNameMap<InheritedAttributeValue>,
+    #[cfg(feature = "xsd11")]
+    pub(crate) outgoing_inherited: AttrNameMap<InheritedAttributeValue>,
+}
+
+impl ElementColdState {
+    /// Every field as in a new value, the capacity of the collections kept.
+    pub(crate) fn reset(&mut self) {
+        self.member_type = None;
+        self.typed_value = None;
+        self.normalized_value = None;
+        if !self.error_codes.is_empty() {
+            self.error_codes.clear();
+        }
+        self.notation = None;
+        if !self.base_uri.is_empty() {
+            self.base_uri.clear();
+        }
+        self.base_uri_set_by_xml_base = false;
+        self.schema_location_hint_start = 0;
+        self.no_namespace_schema_location_hint_start = 0;
+        #[cfg(feature = "xsd11")]
+        {
+            if !self.collected_attributes.is_empty() {
+                self.collected_attributes.clear();
+            }
+            self.assertion_element_ref = None;
+            if !self.incoming_inherited.is_empty() {
+                self.incoming_inherited.clear();
+            }
+            if !self.outgoing_inherited.is_empty() {
+                self.outgoing_inherited.clear();
+            }
+        }
+    }
+}
+
+/// What a run of [`ValidationRuntime`](super::ValidationRuntime) keeps for an
+/// open element, one after the other in its stack.
+///
+/// It has the fields of the public [`ElementValidationState`] without
+/// `content_state` (the content model's state is on a stack of its own), and
+/// with those that few elements write behind one pointer
+/// ([`ElementColdState`]). On a 64-bit target it takes about 160 bytes where
+/// the public struct takes some 550; a test bounds it at 192.
+#[derive(Debug)]
+pub(crate) struct RuntimeElementState {
+    pub(crate) ns_context: Option<crate::namespace::context::NamespaceContextSnapshot>,
+    pub(crate) seen_attributes: AttrNameSet,
+    pub(crate) text_content: String,
+    pub(crate) schema_type: Option<TypeKey>,
+    pub(crate) element_decl: Option<ElementKey>,
+    pub(crate) namespace: Option<NameId>,
+    pub(crate) element_serial: u64,
+    pub(crate) cold: Option<Box<ElementColdState>>,
+    pub(crate) local_name: NameId,
+    pub(crate) content_type: Option<ContentType>,
+    pub(crate) validity: SchemaValidity,
+    pub(crate) process_contents: ContentProcessing,
+    pub(crate) type_source: Option<TypeSource>,
+    pub(crate) is_nil: bool,
+    pub(crate) is_default: bool,
+    pub(crate) strictly_assessed: bool,
+    pub(crate) any_child_not_full: bool,
+    pub(crate) any_child_not_none: bool,
+    pub(crate) any_attr_not_full: bool,
+    pub(crate) any_attr_not_none: bool,
+    pub(crate) seen_id_attr: bool,
+    pub(crate) has_text: bool,
+    pub(crate) has_element_children: bool,
+    #[cfg(feature = "xsd11")]
+    pub(crate) cta_selected: bool,
+    #[cfg(feature = "xsd11")]
+    pub(crate) owns_assertion_buffer: bool,
+    #[cfg(feature = "xsd11")]
+    pub(crate) has_type_alternatives: bool,
+}
+
+impl RuntimeElementState {
+    #[inline]
+    pub(crate) fn new(
+        local_name: NameId,
+        namespace: Option<NameId>,
+        ns_context: &crate::namespace::context::NamespaceContextSnapshot,
+    ) -> Self {
+        Self {
+            ns_context: Some(ns_context.clone()),
+            seen_attributes: AttrNameSet::default(),
+            text_content: String::new(),
+            schema_type: None,
+            element_decl: None,
+            namespace,
+            element_serial: 0,
+            cold: None,
+            local_name,
+            content_type: None,
+            validity: SchemaValidity::NotKnown,
+            process_contents: ContentProcessing::Strict,
+            type_source: None,
+            is_nil: false,
+            is_default: false,
+            strictly_assessed: false,
+            any_child_not_full: false,
+            any_child_not_none: false,
+            any_attr_not_full: false,
+            any_attr_not_none: false,
+            seen_id_attr: false,
+            has_text: false,
+            has_element_children: false,
+            #[cfg(feature = "xsd11")]
+            cta_selected: false,
+            #[cfg(feature = "xsd11")]
+            owns_assertion_buffer: false,
+            #[cfg(feature = "xsd11")]
+            has_type_alternatives: false,
+        }
+    }
+
+    /// Makes this state, taken from the runtime's pool, the state of a newly
+    /// opened element: every field as [`new`](Self::new) gives it, in the
+    /// capacity that `ns_context.bindings`, `seen_attributes`, `text_content`
+    /// and the `cold` box already have. A field added to the struct is added
+    /// here too: `test_runtime_element_state_reset_and_size` names every
+    /// field and changes it before a reset, and does not compile until it
+    /// names the new one.
+    #[inline]
+    pub(crate) fn reset(
+        &mut self,
+        local_name: NameId,
+        namespace: Option<NameId>,
+        ns_context: &crate::namespace::context::NamespaceContextSnapshot,
+    ) {
+        if let Some(ref mut ctx) = self.ns_context {
+            ctx.default_ns = ns_context.default_ns;
+            ctx.bindings.clear();
+            if !ns_context.bindings.is_empty() {
+                ctx.bindings.extend_from_slice(&ns_context.bindings);
+            }
+        } else {
+            self.ns_context = Some(ns_context.clone());
+        }
+        if !self.seen_attributes.is_empty() {
+            self.seen_attributes.clear();
+        }
+        if !self.text_content.is_empty() {
+            self.text_content.clear();
+        }
+        self.schema_type = None;
+        self.element_decl = None;
+        self.namespace = namespace;
+        self.element_serial = 0;
+        if let Some(ref mut cold) = self.cold {
+            cold.reset();
+        }
+        self.local_name = local_name;
+        self.content_type = None;
+        self.validity = SchemaValidity::NotKnown;
+        self.process_contents = ContentProcessing::Strict;
+        self.type_source = None;
+        self.is_nil = false;
+        self.is_default = false;
+        self.strictly_assessed = false;
+        self.any_child_not_full = false;
+        self.any_child_not_none = false;
+        self.any_attr_not_full = false;
+        self.any_attr_not_none = false;
+        self.seen_id_attr = false;
+        self.has_text = false;
+        self.has_element_children = false;
+        #[cfg(feature = "xsd11")]
+        {
+            self.cta_selected = false;
+            self.owns_assertion_buffer = false;
+            self.has_type_alternatives = false;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cold(&self) -> Option<&ElementColdState> {
+        self.cold.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut ElementColdState {
+        self.cold
+            .get_or_insert_with(|| Box::new(ElementColdState::default()))
+    }
+
+    #[inline]
+    pub(crate) fn typed_value(&self) -> Option<&XmlValue> {
+        self.cold.as_deref().and_then(|c| c.typed_value.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn normalized_value(&self) -> Option<&str> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.normalized_value.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn notation(&self) -> Option<crate::ids::NotationKey> {
+        self.cold.as_deref().and_then(|c| c.notation)
+    }
+
+    #[inline]
+    pub(crate) fn error_codes(&self) -> &[&'static str] {
+        self.cold
+            .as_deref()
+            .map_or(&[], |c| c.error_codes.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn error_codes_len(&self) -> usize {
+        self.cold.as_deref().map_or(0, |c| c.error_codes.len())
+    }
+
+    #[inline]
+    pub(crate) fn push_error_code(&mut self, code: &'static str) {
+        self.cold_mut().error_codes.push(code);
+    }
+
+    #[inline]
+    pub(crate) fn take_error_codes_from(&mut self, start: usize) -> Vec<&'static str> {
+        let Some(cold) = self.cold.as_deref_mut() else {
+            return Vec::new();
+        };
+        if cold.error_codes.len() > start {
+            let sliced = cold.error_codes[start..].to_vec();
+            cold.error_codes.truncate(start);
+            sliced
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn base_uri(&self) -> &str {
+        self.cold.as_deref().map_or("", |c| c.base_uri.as_str())
+    }
+
+    /// Sets the base URI to `uri`, in the capacity it has; an empty `uri`
+    /// allocates nothing.
+    #[inline]
+    pub(crate) fn set_base_uri(&mut self, uri: &str) {
+        if uri.is_empty() {
+            if let Some(cold) = self.cold.as_deref_mut() {
+                if !cold.base_uri.is_empty() {
+                    cold.base_uri.clear();
+                }
+            }
+            return;
+        }
+        let cold = self.cold_mut();
+        cold.base_uri.clear();
+        cold.base_uri.push_str(uri);
+    }
+
+    /// Where this element's `xsi:schemaLocation` and
+    /// `xsi:noNamespaceSchemaLocation` hints start in the run's lists. Zero
+    /// for both, the case of a document without a hint so far, allocates
+    /// nothing: a `cold` created later starts at zero.
+    #[inline]
+    pub(crate) fn set_hint_starts(&mut self, sl_start: usize, nnsl_start: usize) {
+        if sl_start == 0 && nnsl_start == 0 {
+            if let Some(cold) = self.cold.as_deref_mut() {
+                cold.schema_location_hint_start = 0;
+                cold.no_namespace_schema_location_hint_start = 0;
+            }
+            return;
+        }
+        let cold = self.cold_mut();
+        cold.schema_location_hint_start = sl_start;
+        cold.no_namespace_schema_location_hint_start = nnsl_start;
+    }
+
+    #[cfg(feature = "xsd11")]
+    #[inline]
+    pub(crate) fn assertion_element_ref(&self) -> Option<u32> {
+        self.cold.as_deref().and_then(|c| c.assertion_element_ref)
+    }
+
+    #[cfg(feature = "xsd11")]
+    #[inline]
+    pub(crate) fn has_outgoing_inherited(&self) -> bool {
+        self.cold
+            .as_deref()
+            .is_some_and(|c| !c.outgoing_inherited.is_empty())
     }
 }
 
@@ -401,56 +721,121 @@ mod tests {
         assert_eq!(state.namespace, Some(NameId(10)));
     }
 
-    /// Drift guard for the pooling `reset()`: after mutating a representative
-    /// spread of fields (scalars, options, and every capacity-bearing
-    /// collection), `reset()` must leave the state observably identical to a
-    /// fresh `new()` — and it must not carry any stale collection entries.
-    /// `reset()` rebuilds via `Self::new`, so this also protects future fields.
+    /// After every field is changed (scalars, options, and every
+    /// capacity-bearing collection), `reset()` must leave the state observably
+    /// identical to a fresh `new()` while retaining collection capacities.
     #[test]
     fn test_reset_matches_new() {
         let mut state = ElementValidationState::new(NameId(1), None);
-        // Scalars / options to non-default values.
-        state.is_nil = true;
-        state.is_default = true;
-        state.validity = SchemaValidity::Invalid;
-        state.process_contents = ContentProcessing::Skip;
-        state.has_text = true;
-        state.has_element_children = true;
-        state.seen_id_attr = true;
-        state.base_uri_set_by_xml_base = true;
-        state.element_serial = 42;
-        state.schema_location_hint_start = 7;
-        state.no_namespace_schema_location_hint_start = 9;
-        state.normalized_value = Some("normalized".to_string());
-        state.content_state = ContentValidatorState::Simple;
-        // Every capacity-bearing collection populated.
-        state.error_codes.push("cvc-test");
-        state.base_uri.push_str("http://example.com/base");
-        state.text_content.push_str("some accumulated text");
-        state.seen_attributes.insert((None, NameId(100)));
-        #[cfg(feature = "xsd11")]
+        // Destructure every field so adding a field later fails to compile
+        // unless this drift test mutates it too.
         {
-            state.cta_selected = true;
-            state.owns_assertion_buffer = true;
-            state.has_type_alternatives = true;
-            state.assertion_element_ref = Some(3);
-            state
-                .collected_attributes
-                .push((None, NameId(1), "v".to_string()));
-            state.incoming_inherited.insert(
-                (None, NameId(2)),
-                InheritedAttributeValue {
-                    value: "a".to_string(),
-                    attribute_key: None,
-                },
-            );
-            state.outgoing_inherited.insert(
-                (None, NameId(3)),
-                InheritedAttributeValue {
-                    value: "b".to_string(),
-                    attribute_key: None,
-                },
-            );
+            let ElementValidationState {
+                local_name,
+                namespace,
+                element_decl,
+                schema_type,
+                content_state,
+                content_type,
+                is_nil,
+                is_default,
+                member_type,
+                typed_value,
+                normalized_value,
+                validity,
+                error_codes,
+                any_child_not_full,
+                any_child_not_none,
+                any_attr_not_full,
+                any_attr_not_none,
+                strictly_assessed,
+                notation,
+                ns_context,
+                element_serial,
+                process_contents,
+                base_uri,
+                base_uri_set_by_xml_base,
+                schema_location_hint_start,
+                no_namespace_schema_location_hint_start,
+                seen_attributes,
+                seen_id_attr,
+                text_content,
+                has_text,
+                has_element_children,
+                type_source,
+                #[cfg(feature = "xsd11")]
+                cta_selected,
+                #[cfg(feature = "xsd11")]
+                owns_assertion_buffer,
+                #[cfg(feature = "xsd11")]
+                has_type_alternatives,
+                #[cfg(feature = "xsd11")]
+                collected_attributes,
+                #[cfg(feature = "xsd11")]
+                assertion_element_ref,
+                #[cfg(feature = "xsd11")]
+                incoming_inherited,
+                #[cfg(feature = "xsd11")]
+                outgoing_inherited,
+            } = &mut state;
+
+            *local_name = NameId(99);
+            *namespace = Some(NameId(88));
+            *element_decl = Some(ElementKey::default());
+            *schema_type = Some(TypeKey::Simple(crate::ids::SimpleTypeKey::default()));
+            *content_state = ContentValidatorState::Simple;
+            *content_type = Some(ContentType::TextOnly);
+            *is_nil = true;
+            *is_default = true;
+            *member_type = Some(TypeKey::Simple(crate::ids::SimpleTypeKey::default()));
+            *typed_value = Some(XmlValue::string("v"));
+            *normalized_value = Some("normalized".to_string());
+            *validity = SchemaValidity::Invalid;
+            error_codes.push("cvc-test");
+            *any_child_not_full = true;
+            *any_child_not_none = true;
+            *any_attr_not_full = true;
+            *any_attr_not_none = true;
+            *strictly_assessed = true;
+            *notation = Some(crate::ids::NotationKey::default());
+            *ns_context = Some(crate::namespace::context::NamespaceContextSnapshot {
+                default_ns: Some(NameId(7)),
+                bindings: vec![(NameId(1), NameId(2))],
+            });
+            *element_serial = 42;
+            *process_contents = ContentProcessing::Skip;
+            base_uri.push_str("http://example.com/base");
+            *base_uri_set_by_xml_base = true;
+            *schema_location_hint_start = 7;
+            *no_namespace_schema_location_hint_start = 9;
+            seen_attributes.insert((None, NameId(100)));
+            *seen_id_attr = true;
+            text_content.push_str("some accumulated text");
+            *has_text = true;
+            *has_element_children = true;
+            *type_source = Some(TypeSource::XsiType);
+            #[cfg(feature = "xsd11")]
+            {
+                *cta_selected = true;
+                *owns_assertion_buffer = true;
+                *has_type_alternatives = true;
+                collected_attributes.push((None, NameId(1), "v".to_string()));
+                *assertion_element_ref = Some(3);
+                incoming_inherited.insert(
+                    (None, NameId(2)),
+                    InheritedAttributeValue {
+                        value: "a".to_string(),
+                        attribute_key: None,
+                    },
+                );
+                outgoing_inherited.insert(
+                    (None, NameId(3)),
+                    InheritedAttributeValue {
+                        value: "b".to_string(),
+                        attribute_key: None,
+                    },
+                );
+            }
         }
 
         state.reset(NameId(5), Some(NameId(10)));
@@ -474,6 +859,190 @@ mod tests {
         // Capacity is retained — the reason the pool exists.
         assert!(state.text_content.capacity() > 0);
         assert!(state.base_uri.capacity() > 0);
+    }
+
+    /// The reset of a [`RuntimeElementState`] and its [`ElementColdState`]
+    /// leaves what `new` gives, and the state stays under its size bound.
+    #[test]
+    fn test_runtime_element_state_reset_and_size() {
+        assert!(
+            std::mem::size_of::<RuntimeElementState>() <= 192,
+            "RuntimeElementState grew unexpectedly: {} bytes",
+            std::mem::size_of::<RuntimeElementState>()
+        );
+        assert!(
+            std::mem::size_of::<RuntimeElementState>()
+                < std::mem::size_of::<ElementValidationState>() / 2,
+            "RuntimeElementState ({}) should be under half of ElementValidationState ({})",
+            std::mem::size_of::<RuntimeElementState>(),
+            std::mem::size_of::<ElementValidationState>()
+        );
+
+        let ns1 = crate::namespace::context::NamespaceContextSnapshot {
+            default_ns: Some(NameId(7)),
+            bindings: vec![(NameId(1), NameId(2)), (NameId(3), NameId(4))],
+        };
+        let mut state = RuntimeElementState::new(NameId(1), None, &ns1);
+        // Every field of `RuntimeElementState` and `ElementColdState` is
+        // named: with a new field this does not compile until the field is
+        // named, and changed, here.
+        {
+            let RuntimeElementState {
+                ns_context: _,
+                seen_attributes,
+                text_content,
+                schema_type,
+                element_decl,
+                namespace: _,
+                element_serial,
+                cold,
+                local_name: _,
+                content_type,
+                validity,
+                process_contents,
+                type_source,
+                is_nil,
+                is_default,
+                strictly_assessed,
+                any_child_not_full,
+                any_child_not_none,
+                any_attr_not_full,
+                any_attr_not_none,
+                seen_id_attr,
+                has_text,
+                has_element_children,
+                #[cfg(feature = "xsd11")]
+                cta_selected,
+                #[cfg(feature = "xsd11")]
+                owns_assertion_buffer,
+                #[cfg(feature = "xsd11")]
+                has_type_alternatives,
+            } = &mut state;
+            *element_decl = Some(ElementKey::default());
+            *schema_type = Some(TypeKey::Simple(crate::ids::SimpleTypeKey::default()));
+            *content_type = Some(ContentType::TextOnly);
+            *is_nil = true;
+            *is_default = true;
+            *validity = SchemaValidity::Invalid;
+            *any_child_not_full = true;
+            *any_child_not_none = true;
+            *any_attr_not_full = true;
+            *any_attr_not_none = true;
+            *strictly_assessed = true;
+            *element_serial = 42;
+            *process_contents = ContentProcessing::Skip;
+            seen_attributes.insert((None, NameId(100)));
+            *seen_id_attr = true;
+            text_content.push_str("accumulated");
+            *has_text = true;
+            *has_element_children = true;
+            *type_source = Some(TypeSource::XsiType);
+            #[cfg(feature = "xsd11")]
+            {
+                *cta_selected = true;
+                *owns_assertion_buffer = true;
+                *has_type_alternatives = true;
+            }
+            let ElementColdState {
+                member_type,
+                typed_value,
+                normalized_value,
+                error_codes,
+                notation,
+                base_uri,
+                base_uri_set_by_xml_base,
+                schema_location_hint_start,
+                no_namespace_schema_location_hint_start,
+                #[cfg(feature = "xsd11")]
+                collected_attributes,
+                #[cfg(feature = "xsd11")]
+                assertion_element_ref,
+                #[cfg(feature = "xsd11")]
+                incoming_inherited,
+                #[cfg(feature = "xsd11")]
+                outgoing_inherited,
+            } = &mut **cold.get_or_insert_with(|| Box::new(ElementColdState::default()));
+            *member_type = Some(TypeKey::Simple(crate::ids::SimpleTypeKey::default()));
+            *typed_value = Some(XmlValue::string("v"));
+            *normalized_value = Some("norm".to_string());
+            error_codes.push("cvc-test");
+            *notation = Some(crate::ids::NotationKey::default());
+            base_uri.push_str("http://example.com/a/");
+            *base_uri_set_by_xml_base = true;
+            *schema_location_hint_start = 5;
+            *no_namespace_schema_location_hint_start = 6;
+            #[cfg(feature = "xsd11")]
+            {
+                collected_attributes.push((None, NameId(1), "v".to_string()));
+                *assertion_element_ref = Some(9);
+                incoming_inherited.insert(
+                    (None, NameId(2)),
+                    InheritedAttributeValue {
+                        value: "a".to_string(),
+                        attribute_key: None,
+                    },
+                );
+                outgoing_inherited.insert(
+                    (None, NameId(3)),
+                    InheritedAttributeValue {
+                        value: "b".to_string(),
+                        attribute_key: None,
+                    },
+                );
+            }
+        }
+
+        let ns2 = crate::namespace::context::NamespaceContextSnapshot {
+            default_ns: Some(NameId(9)),
+            bindings: vec![(NameId(5), NameId(6))],
+        };
+        state.reset(NameId(5), Some(NameId(10)), &ns2);
+
+        // As a new state for the same element, which is given its `cold`
+        // so that both print alike.
+        let mut fresh = RuntimeElementState::new(NameId(5), Some(NameId(10)), &ns2);
+        let _ = fresh.cold_mut();
+        assert_eq!(format!("{state:?}"), format!("{fresh:?}"));
+
+        // The reset kept the capacity of the collections.
+        assert!(state.ns_context.as_ref().unwrap().bindings.capacity() >= 2);
+        assert!(state.text_content.capacity() > 0);
+        assert!(state.cold.as_ref().unwrap().base_uri.capacity() > 0);
+
+        // `set_base_uri` writes into the capacity that is there.
+        let cap_before = state.cold.as_ref().unwrap().base_uri.capacity();
+        state.set_base_uri("http://example.com/");
+        assert_eq!(state.base_uri(), "http://example.com/");
+        assert_eq!(state.cold.as_ref().unwrap().base_uri.capacity(), cap_before);
+
+        // The setters leave nothing of what was set before, and setting
+        // what a new state has allocates nothing.
+        state.set_hint_starts(3, 4);
+        state.set_base_uri("");
+        assert_eq!(state.base_uri(), "");
+        state.set_hint_starts(0, 0);
+        let cold = state.cold.as_ref().unwrap();
+        assert_eq!(
+            (
+                cold.schema_location_hint_start,
+                cold.no_namespace_schema_location_hint_start
+            ),
+            (0, 0)
+        );
+        let mut new = RuntimeElementState::new(NameId(5), None, &ns2);
+        new.set_base_uri("");
+        new.set_hint_starts(0, 0);
+        assert!(new.cold.is_none());
+        assert_eq!(new.base_uri(), "");
+        new.set_hint_starts(0, 2);
+        let cold = new.cold.as_ref().unwrap();
+        assert_eq!(
+            (
+                cold.schema_location_hint_start,
+                cold.no_namespace_schema_location_hint_start
+            ),
+            (0, 2)
+        );
     }
 
     #[test]

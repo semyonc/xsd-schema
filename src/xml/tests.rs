@@ -258,6 +258,17 @@ fn namespace_scope_follows_the_elements() {
     assert!(read_all(ok.as_bytes(), &ParseLimits::none(), false).is_ok());
     many.push_str(" c:x7='1'/>");
     assert_eq!(rule_at(many.as_bytes(), false).0, R::AttributesUnique);
+    // What an empty element declares ends with its tag: the prefix is not
+    // declared after it, and a prefix it declared again has its binding of
+    // before.
+    let bad = b"<r><s xmlns:b='urn:u'/><b:t/></r>";
+    assert_eq!(rule_at(bad, false).0, R::PrefixDeclared);
+    let bad = b"<r><s xmlns:b='urn:u'/><t b:z='1'/></r>";
+    assert_eq!(rule_at(bad, false).0, R::PrefixDeclared);
+    let ok = b"<r xmlns:a='urn:u' xmlns:b='urn:v'><s xmlns:b='urn:u'/><t a:z='1' b:z='2'/></r>";
+    assert!(read_all(ok, &ParseLimits::none(), false).is_ok());
+    let bad = b"<r xmlns:a='urn:u' xmlns:b='urn:u'><s xmlns:b='urn:v'/><t a:z='1' b:z='2'/></r>";
+    assert_eq!(rule_at(bad, false).0, R::AttributesUnique);
 }
 
 #[test]
@@ -494,5 +505,132 @@ fn the_innermost_open_element_is_named_alike_by_both_sources() {
                 String::from_utf8_lossy(xml)
             );
         }
+    }
+}
+
+/// What a source tells of each start tag of `xml`, in document order: the
+/// offset of the colon in its name, the number of its attributes and how
+/// many of them are namespace declarations.
+fn start_tags<'i, B: BufRead, W>(mut r: WfReader<B, W>) -> Vec<(Option<usize>, usize, usize)>
+where
+    WfReader<B, W>: NextEvent<'i>,
+{
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        match r.next_event(&mut buf).expect("well-formed") {
+            Event::Eof => return out,
+            Event::Start(_) | Event::Empty(_) => out.push((
+                r.name_colon(),
+                r.attributes().len(),
+                r.namespace_declarations(),
+            )),
+            _ => {}
+        }
+    }
+}
+
+/// A start tag that is all name takes a path of its own in the reader. What
+/// the reader tells of such a tag is of that tag, not of the tag before it,
+/// whichever path the tag before took.
+#[test]
+fn what_is_told_of_a_start_tag_is_of_the_tag_returned_last() {
+    let xml: &[u8] = b"<p:r xmlns:p='urn:u' a='1'><child/><pq:s xmlns:pq='urn:v'><t></t>\
+        <uv w='1' x='2'/><plain/></pq:s><p:e/><last></last></p:r>";
+    let expected = vec![
+        (Some(1), 2, 1), // p:r
+        (None, 0, 0),    // child
+        (Some(2), 1, 1), // pq:s
+        (None, 0, 0),    // t
+        (None, 2, 0),    // uv
+        (None, 0, 0),    // plain
+        (Some(1), 0, 0), // p:e
+        (None, 0, 0),    // last
+    ];
+    let limits = ParseLimits::none();
+    assert_eq!(start_tags(WfReader::new(xml, &limits, false)), expected);
+    assert_eq!(
+        start_tags(SliceWfReader::from_slice(xml, &limits, false)),
+        expected
+    );
+}
+
+/// What a source tells of each text of `xml` inside the root element:
+/// whether it has a carriage return, and whether all of it is white space.
+fn texts<'i, B: BufRead, W>(mut r: WfReader<B, W>) -> Vec<(bool, bool)>
+where
+    WfReader<B, W>: NextEvent<'i>,
+{
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        match r.next_event(&mut buf).expect("well-formed") {
+            Event::Eof => return out,
+            Event::Text(_) => out.push(r.last_text_has_cr_and_all_ws()),
+            _ => {}
+        }
+    }
+}
+
+/// A caller leaves out its own pass over a text for what the reader tells of
+/// it, so the answer is of the whole text, however long, and of that text
+/// alone. Of a text of an XML 1.1 document the reader says that it has a
+/// carriage return and is not white space, which sends the caller to its own
+/// pass.
+#[test]
+fn what_is_told_of_a_text_is_true_of_the_whole_text() {
+    let spaces = " ".repeat(70);
+    let letters = "x".repeat(70);
+    // The one text in `r`, whether it has a carriage return, whether it is
+    // all white space.
+    let cases: Vec<(String, bool, bool)> = vec![
+        ("x".into(), false, false),
+        (" \t\n".into(), false, true),
+        (" \r\n".into(), true, true),
+        ("a\rb".into(), true, false),
+        (spaces.clone(), false, true),
+        (format!("{spaces}\r"), true, true),
+        (format!("\r{spaces}"), true, true),
+        (format!("{spaces}x"), false, false),
+        (format!("x{spaces}"), false, false),
+        (format!("{spaces}x{spaces}\r{spaces}"), true, false),
+        (format!("\r{letters}"), true, false),
+        (format!("{letters}\r"), true, false),
+        (letters.clone(), false, false),
+        // Not white space of XML: U+00A0, U+0085, U+2028.
+        ("\u{a0}".into(), false, false),
+        (format!("{spaces}\u{85}{spaces}"), false, false),
+        (format!("{spaces}\u{2028}"), false, false),
+    ];
+    let limits = ParseLimits::none();
+    for (text, has_cr, all_ws) in &cases {
+        // A text of the other kind stands before and after the one that is
+        // looked at: nothing of them is kept.
+        let other = if *all_ws { "y\ry" } else { " " };
+        let xml = format!("<r><a>{other}</a><b>{text}</b><c>{other}</c></r>");
+        let other_told = (other.contains('\r'), !*all_ws);
+        let expected = vec![other_told, (*has_cr, *all_ws), other_told];
+        assert_eq!(
+            texts(WfReader::new(xml.as_bytes(), &limits, false)),
+            expected,
+            "{text:?}"
+        );
+        assert_eq!(
+            texts(SliceWfReader::from_slice(xml.as_bytes(), &limits, false)),
+            expected,
+            "{text:?} (slice)"
+        );
+        let xml11 = format!("<?xml version='1.1'?>{xml}");
+        let expected11 = vec![(true, false); 3];
+        assert_eq!(
+            texts(WfReader::new(xml11.as_bytes(), &limits, false)),
+            expected11,
+            "{text:?} (XML 1.1)"
+        );
+        assert_eq!(
+            texts(SliceWfReader::from_slice(xml11.as_bytes(), &limits, false)),
+            expected11,
+            "{text:?} (XML 1.1, slice)"
+        );
     }
 }

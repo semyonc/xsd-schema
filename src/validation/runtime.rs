@@ -36,7 +36,7 @@ use super::content::CompiledContentModel;
 use super::content_fast::{
     CountedScratch, FastContentModel, FastContentState, LazyDfaPool, RunLazyDfas,
 };
-use super::context::{AttrNameSet, ElementValidationState, ValidatorState};
+use super::context::{AttrNameSet, RuntimeElementState, ValidatorState};
 use super::errors::{
     self, ExpandedName, InstancePath, PathStep, ValidationError, ValidationSubject,
 };
@@ -403,11 +403,10 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     pub(crate) flags: ValidationFlags,
     /// Sink for errors and warnings
     pub sink: S,
-    /// Stack of per-element validation states. Boxed: the state is several
-    /// hundred bytes and travels pool → stack → completion → pool once per
-    /// element, so each hop moves a pointer instead of copying the struct.
-    #[allow(clippy::vec_box)] // the boxes are moved between vectors, not the vectors
-    validation_stack: Vec<Box<ElementValidationState>>,
+    /// The states of the open elements, one after the other in the vector
+    /// (some 160 bytes each); what few elements write is behind a pointer
+    /// each (`ElementColdState`).
+    validation_stack: Vec<RuntimeElementState>,
     /// Parallel stack of per-element content-model execution states, kept in
     /// strict lockstep with `validation_stack`. Holds lightweight indices into
     /// `content_models.fast_models` (DFAs, inline counted NFAs, borrowed NFAs)
@@ -423,13 +422,13 @@ pub struct ValidationRuntime<'a, S: ValidationSink> {
     /// `content_models.type_plans`, so with what earlier runs of the
     /// validator prepared, and given back when the run is dropped.
     type_cache: RunTypePlans<'a>,
-    /// Free-list of `ElementValidationState` shells recycled on element close,
-    /// so a child element reuses the retained collection capacity
-    /// (`text_content`, `seen_attributes`, …) of a closed sibling/ancestor
-    /// instead of allocating fresh. Depth-bounded by the element nesting depth;
-    /// no cap needed. See `acquire_state` / the recycle in `validate_end_element`.
-    #[allow(clippy::vec_box)] // boxed for the same reason as `validation_stack`
-    state_pool: Vec<Box<ElementValidationState>>,
+    /// The states of closed elements, for the next element to open: it
+    /// reuses the capacity of their collections (`ns_context.bindings`,
+    /// `text_content`, `seen_attributes`, …) and allocates none. At most
+    /// `STATE_POOL_CAP` (256) are kept, so that the end of a very deep
+    /// document does not leave a second vector as long as `validation_stack`
+    /// was. See `acquire_state` / `recycle_state`.
+    state_pool: Vec<RuntimeElementState>,
     /// Current state machine state
     current_state: ValidatorState,
     /// Current source location (updated by caller)
@@ -737,9 +736,9 @@ pub(crate) type ContentModelMap =
 /// state, plus (under XSD 1.1) the assertion outcome the value-returning
 /// end-element path folds into the `SchemaInfo`.
 #[cfg(feature = "xsd11")]
-type FinishedElement = (Box<ElementValidationState>, Option<AssertionOutcome>);
+type FinishedElement = (RuntimeElementState, Option<AssertionOutcome>);
 #[cfg(not(feature = "xsd11"))]
-type FinishedElement = Box<ElementValidationState>;
+type FinishedElement = RuntimeElementState;
 
 /// Scalar outcome of the element-start step (`start_element_by_id`), shared by
 /// the value-returning and value-free entry points. `Start` carries exactly
@@ -863,7 +862,7 @@ fn invalidate(validity: &mut SchemaValidity) {
 /// or descendant is reported and is invalid itself); XSD 1.0 §3.3.5 alike.
 /// Under a strict wildcard (or the default strict root) such an element is an
 /// error, `cvc-elt.1`, and keeps the runtime's `Invalid`.
-fn assessed_validity(ev_state: &ElementValidationState) -> SchemaValidity {
+fn assessed_validity(ev_state: &RuntimeElementState) -> SchemaValidity {
     if !ev_state.strictly_assessed && ev_state.process_contents == ContentProcessing::Lax {
         SchemaValidity::NotKnown
     } else {
@@ -876,7 +875,7 @@ fn assessed_validity(ev_state: &ElementValidationState) -> SchemaValidity {
 /// context and content model; this sets the governing binding, the nil flag,
 /// the validity verdict and the assessment mode.
 fn init_declared_element_state(
-    ev_state: &mut ElementValidationState,
+    ev_state: &mut RuntimeElementState,
     elem_key: ElementKey,
     binding: DeclaredElementBinding,
     process_contents: ContentProcessing,
@@ -908,7 +907,7 @@ fn init_declared_element_state(
 
 impl DeclaredElementBinding {
     /// The start-side verdict, recorded both on the pushed
-    /// [`ElementValidationState`] and in the `SchemaInfo` the start event
+    /// [`RuntimeElementState`] and in the `SchemaInfo` the start event
     /// returns — the two must agree.
     ///
     /// `nillable_violation` is one of them. Element Locally Valid (Element)
@@ -999,6 +998,9 @@ pub(crate) struct PreparedContentModels {
     /// What the runs of the validator have prepared of the types they met
     /// (`type_plan`), kept between them.
     pub(crate) type_plans: TypePlanPool,
+    /// The buffers of the XML reader of a streaming run, kept for the reader
+    /// of the next (`lend_wf_buffers`, `return_wf_buffers`).
+    pub(crate) wf_buffers: crate::xml::reader::WfBufferPool,
     pub(crate) failures: HashMap<ComplexTypeKey, String, BuildHasherDefault<AHasher>>,
     /// XSD 1.1: the substitution groups with their abstract members, which
     /// the local bindings of a content model read
@@ -1066,6 +1068,7 @@ pub(crate) fn build_content_models(
             fast_index,
             lazy_dfas: LazyDfaPool::new(next_lazy_idx),
             type_plans: TypePlanPool::default(),
+            wf_buffers: crate::xml::reader::WfBufferPool::default(),
             failures,
             #[cfg(feature = "xsd11")]
             binding_subst_groups: std::cell::OnceCell::new(),
@@ -1107,6 +1110,7 @@ pub(crate) fn build_content_models(
         fast_index,
         lazy_dfas: LazyDfaPool::new(next_lazy_idx),
         type_plans: TypePlanPool::default(),
+        wf_buffers: crate::xml::reader::WfBufferPool::default(),
         failures,
         #[cfg(feature = "xsd11")]
         binding_subst_groups: std::cell::OnceCell::new(),
@@ -1810,7 +1814,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         // Save element_ref for potential CTA re-detection
         if let Some(ev) = self.validation_stack.last_mut() {
-            ev.assertion_element_ref = Some(element_ref);
+            ev.cold_mut().assertion_element_ref = Some(element_ref);
         }
 
         // Push assertion frame if this element has assertions
@@ -1880,7 +1884,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let element_ref = old_element_ref.or_else(|| {
             self.validation_stack
                 .last()
-                .and_then(|ev| ev.assertion_element_ref)
+                .and_then(|ev| ev.assertion_element_ref())
         });
 
         let Some(element_ref) = element_ref else {
@@ -1904,7 +1908,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
         if need_replay {
             let collected: Vec<_> = match self.validation_stack.last() {
-                Some(ev) => ev.collected_attributes.clone(),
+                Some(ev) => ev
+                    .cold()
+                    .map_or_else(Vec::new, |c| c.collected_attributes.clone()),
                 None => return,
             };
             for (ns, name, value) in &collected {
@@ -1929,10 +1935,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     fn report_assertion_errors(
         &mut self,
         assertion_errors: Vec<ValidationError>,
-        ev_state: &mut ElementValidationState,
+        ev_state: &mut RuntimeElementState,
     ) {
         for err in assertion_errors {
-            self.report_validation_error_to(err, &mut ev_state.error_codes);
+            self.report_validation_error_to(err, ev_state);
             ev_state.validity = SchemaValidity::Invalid;
         }
     }
@@ -2309,7 +2315,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // declaration of another name: invalid from the start.
         let start_invalid = edc_invalid || stipulated_name_mismatch;
 
-        // 9. Push ElementValidationState
+        // 9. Push RuntimeElementState
         let mut ev_state = self.acquire_state(local_name, namespace, ns_context);
         init_declared_element_state(
             &mut ev_state,
@@ -2852,7 +2858,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// collected into `deferred_errors` for emission after the push.
     fn apply_wildcard_child_type(
         &mut self,
-        ev_state: &mut ElementValidationState,
+        ev_state: &mut RuntimeElementState,
         matched_type: Option<TypeKey>,
         xsi_type: Option<&str>,
         process_contents: ContentProcessing,
@@ -3748,11 +3754,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // or skipped after the selection (`validate_deferred_attributes`).
         #[cfg(feature = "xsd11")]
         if deferred {
-            self.skipped_collected
-                .push(ev_state.collected_attributes.len());
-            ev_state
-                .collected_attributes
-                .push((namespace, local_name, value.to_string()));
+            let collected = &mut ev_state.cold_mut().collected_attributes;
+            self.skipped_collected.push(collected.len());
+            collected.push((namespace, local_name, value.to_string()));
             return SchemaInfo {
                 deferred_by_cta: true,
                 ..SchemaInfo::empty()
@@ -3910,9 +3914,11 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // Only collect the attribute data and perform type-independent checks.
         #[cfg(feature = "xsd11")]
         if ev_state.has_type_alternatives {
-            ev_state
-                .collected_attributes
-                .push((namespace, local_name, value.to_string()));
+            ev_state.cold_mut().collected_attributes.push((
+                namespace,
+                local_name,
+                value.to_string(),
+            ));
             self.current_state = ValidatorState::Attribute;
             // Post-process without type info (IC field matching still works;
             // ID/IDREF will be handled during deferred validation).
@@ -4025,16 +4031,19 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     fn apply_xml_base_attribute(&mut self, value: &str) {
         let mut xml_base_rebase = None;
         if let Some(ev) = self.validation_stack.last_mut() {
-            if !ev.base_uri_set_by_xml_base {
+            let already_set = ev.cold().is_some_and(|c| c.base_uri_set_by_xml_base);
+            if !already_set {
                 // xml:base is an xs:anyURI: white space collapse.
                 let xml_base = crate::types::facets::trim_xml_whitespace(value);
-                let base_uri = resolve_base_uri(xml_base, &ev.base_uri);
-                ev.base_uri = base_uri.clone();
-                ev.base_uri_set_by_xml_base = true;
+                let base_uri = resolve_base_uri(xml_base, ev.base_uri());
+                let cold = ev.cold_mut();
+                cold.base_uri.clear();
+                cold.base_uri.push_str(&base_uri);
+                cold.base_uri_set_by_xml_base = true;
                 xml_base_rebase = Some((
                     base_uri,
-                    ev.schema_location_hint_start,
-                    ev.no_namespace_schema_location_hint_start,
+                    cold.schema_location_hint_start,
+                    cold.no_namespace_schema_location_hint_start,
                 ));
             }
         }
@@ -4061,8 +4070,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let ec_snapshot = self
             .validation_stack
             .last()
-            .map(|ev| ev.error_codes.len())
-            .unwrap_or(0);
+            .map_or(0, |ev| ev.error_codes_len());
         self.attribute_fed_to_fields = false;
         let mut result = self.validate_xsi_attribute(local_name, value);
         if let Some(ev) = self.validation_stack.last_mut() {
@@ -4074,9 +4082,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             // required xsi:* attribute (saxon complex009/complex010).
             ev.seen_attributes.insert((namespace, local_name));
             // Extract attribute-specific error codes (mirrors normal attribute path)
-            if ev.error_codes.len() > ec_snapshot {
-                result.schema_error_codes = ev.error_codes[ec_snapshot..].to_vec();
-                ev.error_codes.truncate(ec_snapshot);
+            if ev.error_codes_len() > ec_snapshot {
+                result.schema_error_codes = ev.take_error_codes_from(ec_snapshot);
             }
             // Track attribute [validation attempted] on parent element (§3.3.5.1)
             match result.validation_attempted {
@@ -4208,7 +4215,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let ec_snapshot = self
             .validation_stack
             .last()
-            .map_or(0, |ev| ev.error_codes.len());
+            .map_or(0, |ev| ev.error_codes_len());
         let mut result = self.validate_attribute_against_type(ct_key, local_name, namespace, value);
         // ct-props-correct.5 (XSD 1.0 only) / cvc-complex-type per-element
         // ID attribute counting: an element instance may carry at most one
@@ -4224,9 +4231,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         });
         // Slice attribute-specific error codes and remove from parent
         if let Some(ev) = self.validation_stack.last_mut() {
-            if ev.error_codes.len() > ec_snapshot {
-                result.schema_error_codes = ev.error_codes[ec_snapshot..].to_vec();
-                ev.error_codes.truncate(ec_snapshot);
+            if ev.error_codes_len() > ec_snapshot {
+                result.schema_error_codes = ev.take_error_codes_from(ec_snapshot);
             }
             // Track attribute [validation attempted] on parent element
             match result.validation_attempted {
@@ -4543,13 +4549,19 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 // E's [attributes] when building the CTA XDM instance.
                 // Use incoming_inherited (the PSVI view) with the
                 // CTA-specific same-name exclusion.
-                let mut cta_attrs = ev_state.collected_attributes.clone();
+                let mut cta_attrs = ev_state
+                    .cold()
+                    .map_or_else(Vec::new, |c| c.collected_attributes.clone());
                 cta_attrs.extend(unlisted);
-                let explicit_names: HashSet<(Option<NameId>, NameId)> =
-                    cta_attrs.iter().map(|(ns, name, _)| (*ns, *name)).collect();
-                for ((ns, name), val) in &ev_state.incoming_inherited {
-                    if !explicit_names.contains(&(*ns, *name)) {
-                        cta_attrs.push((*ns, *name, val.value.clone()));
+                if let Some(cold) = ev_state.cold() {
+                    if !cold.incoming_inherited.is_empty() {
+                        let explicit_names: HashSet<(Option<NameId>, NameId)> =
+                            cta_attrs.iter().map(|(ns, name, _)| (*ns, *name)).collect();
+                        for ((ns, name), val) in &cold.incoming_inherited {
+                            if !explicit_names.contains(&(*ns, *name)) {
+                                cta_attrs.push((*ns, *name, val.value.clone()));
+                            }
+                        }
                     }
                 }
                 let (new_type, raised) = self.collect_expression_warnings(|| {
@@ -5301,7 +5313,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         );
         // Recycle the shell — its collection capacity (`text_content`,
         // `seen_attributes`, the inherited maps) is reused by the next element.
-        self.state_pool.push(ev_state);
+        self.recycle_state(ev_state);
         info
     }
 
@@ -5341,7 +5353,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // propagation) as the value path — only the `SchemaInfo` literal is skipped.
         let validation_attempted = self.finalize_element(&ev_state);
         let validity = assessed_validity(&ev_state);
-        self.state_pool.push(ev_state);
+        self.recycle_state(ev_state);
         (validity, validation_attempted)
     }
 
@@ -5470,7 +5482,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         }
         let validation_attempted = self.finalize_element(&ev_state);
         let validity = assessed_validity(&ev_state);
-        self.state_pool.push(ev_state);
+        self.recycle_state(ev_state);
         Some((validity, validation_attempted))
     }
 
@@ -5511,10 +5523,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         let received = receive(
             validity,
             validation_attempted,
-            ev_state.typed_value.as_ref(),
-            ev_state.normalized_value.as_deref(),
+            ev_state.typed_value(),
+            ev_state.normalized_value(),
         );
-        self.state_pool.push(ev_state);
+        self.recycle_state(ev_state);
         received
     }
 
@@ -5524,7 +5536,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// accept state; if not, report the "incomplete content" error.
     fn finish_content_model(
         &mut self,
-        ev_state: &mut ElementValidationState,
+        ev_state: &mut RuntimeElementState,
         content_state: &FastContentState,
     ) {
         // 1. Check content model completion
@@ -5549,7 +5561,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         ),
                         self.current_location.clone(),
                     );
-                    self.report_validation_error_to(err, &mut ev_state.error_codes);
+                    self.report_validation_error_to(err, ev_state);
                     ev_state.validity = SchemaValidity::Invalid;
                 }
                 _ => {}
@@ -5578,7 +5590,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// `keep_normalized`: whether the caller takes the element's values.
     fn try_fast_simple_content(
         &mut self,
-        ev_state: &mut ElementValidationState,
+        ev_state: &mut RuntimeElementState,
         schema_type: TypeKey,
         keep_normalized: bool,
     ) -> bool {
@@ -5625,7 +5637,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         match prep.validate_lexical_only(&ev_state.text_content) {
             Some(Ok(())) => true,
             Some(Err(err)) => {
-                self.report_validation_error_to(err, &mut ev_state.error_codes);
+                self.report_validation_error_to(err, ev_state);
                 ev_state.validity = SchemaValidity::Invalid;
                 true
             }
@@ -5644,7 +5656,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// with "neither element nor character [children]" that is not ·nilled·.
     /// (Mixed content without an emptiable particle fails the content model
     /// of the element, which has no children, `cvc-complex-type.2.4`.)
-    fn check_default_for_complex_override(&mut self, ev_state: &mut ElementValidationState) {
+    fn check_default_for_complex_override(&mut self, ev_state: &mut RuntimeElementState) {
         if ev_state.is_nil
             || ev_state.has_text
             || ev_state.has_element_children
@@ -5675,7 +5687,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             ),
             self.current_location.clone(),
         );
-        self.report_validation_error_to(err, &mut ev_state.error_codes);
+        self.report_validation_error_to(err, ev_state);
         ev_state.validity = SchemaValidity::Invalid;
     }
 
@@ -5686,9 +5698,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// the declaration's {value}. Not compared when the declared type has no
     /// value space of its own (`xs:anySimpleType`: an untyped {value}), or
     /// when the {value} is not known (the schema is then in error).
-    fn check_default_maps_to_value(&mut self, ev_state: &mut ElementValidationState) {
-        let (Some(elem_key), Some(value)) = (ev_state.element_decl, ev_state.typed_value.as_ref())
-        else {
+    fn check_default_maps_to_value(&mut self, ev_state: &mut RuntimeElementState) {
+        let (Some(elem_key), Some(value)) = (ev_state.element_decl, ev_state.typed_value()) else {
             return;
         };
         let Some(record) = self.schema_set.element_value_constraint(elem_key) else {
@@ -5712,7 +5723,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             ),
             self.current_location.clone(),
         );
-        self.report_validation_error_to(err, &mut ev_state.error_codes);
+        self.report_validation_error_to(err, ev_state);
         ev_state.validity = SchemaValidity::Invalid;
     }
 
@@ -5722,11 +5733,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// run simple-type validation, perform the QName/NOTATION prefix-binding
     /// check, and verify any fixed value (cvc-elt.5.2.2). Also enforces the
     /// mixed-content fixed-value rules (cvc-elt.5.2.2.1 / 5.2.2.2.1).
-    fn finish_simple_content(
-        &mut self,
-        ev_state: &mut ElementValidationState,
-        keep_normalized: bool,
-    ) {
+    fn finish_simple_content(&mut self, ev_state: &mut RuntimeElementState, keep_normalized: bool) {
         // Clause 5.1.1 for a governing type without simple content.
         self.check_default_for_complex_override(ev_state);
         // 2. For TextOnly: validate text content against simple type
@@ -5802,68 +5809,70 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         .filter(|_| ev_state.is_default)
                         .and_then(|k| schema_set.arenas.elements.get(k))
                         .and_then(|d| schema_set.value_constraint_namespaces(d.source.as_ref()));
-                    let qname_ctx = if ev_state.is_default {
-                        declaration_ctx
-                    } else {
-                        ev_state.ns_context.as_ref()
-                    };
-                    let names = &self.schema_set.name_table;
-                    let resolver = qname_ctx.map(|ns| super::simple::snapshot_prefixes(ns, names));
                     if let TypeKey::Simple(sk) = schema_type {
                         let _ = self.type_cache.get_simple(sk, self.schema_set);
                     }
-                    let (outcome, raised) = self.collect_expression_warnings(|| {
-                        let resolver = resolver
-                            .as_ref()
-                            .map(|r| r as super::simple::PrefixResolver<'_>);
-                        if let TypeKey::Simple(sk) = schema_type {
-                            if let Some(prep) = self.type_cache.peek_simple(sk) {
-                                if prep.variety == crate::parser::frames::SimpleTypeVariety::Atomic
-                                {
-                                    return super::simple::validate_atomic_type_prepared(
-                                        &ev_state.text_content,
-                                        sk,
-                                        prep,
-                                        self.schema_set,
-                                        resolver,
-                                        keep_normalized,
-                                        Some(&self.run_clock),
-                                    );
+                    let (outcome, raised) = {
+                        let qname_ctx = if ev_state.is_default {
+                            declaration_ctx
+                        } else {
+                            ev_state.ns_context.as_ref()
+                        };
+                        let names = &self.schema_set.name_table;
+                        let resolver =
+                            qname_ctx.map(|ns| super::simple::snapshot_prefixes(ns, names));
+                        self.collect_expression_warnings(|| {
+                            let resolver = resolver
+                                .as_ref()
+                                .map(|r| r as super::simple::PrefixResolver<'_>);
+                            if let TypeKey::Simple(sk) = schema_type {
+                                if let Some(prep) = self.type_cache.peek_simple(sk) {
+                                    if prep.variety
+                                        == crate::parser::frames::SimpleTypeVariety::Atomic
+                                    {
+                                        return super::simple::validate_atomic_type_prepared(
+                                            &ev_state.text_content,
+                                            sk,
+                                            prep,
+                                            self.schema_set,
+                                            resolver,
+                                            keep_normalized,
+                                            Some(&self.run_clock),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        if keep_normalized {
-                            super::simple::validate_simple_type_at(
-                                &ev_state.text_content,
-                                schema_type,
-                                self.schema_set,
-                                resolver,
-                                Some(&self.run_clock),
-                            )
-                        } else {
-                            super::simple::validate_simple_type_in_without_normalized(
-                                &ev_state.text_content,
-                                schema_type,
-                                self.schema_set,
-                                resolver,
-                                Some(&self.run_clock),
-                            )
-                        }
-                    });
+                            if keep_normalized {
+                                super::simple::validate_simple_type_at(
+                                    &ev_state.text_content,
+                                    schema_type,
+                                    self.schema_set,
+                                    resolver,
+                                    Some(&self.run_clock),
+                                )
+                            } else {
+                                super::simple::validate_simple_type_in_without_normalized(
+                                    &ev_state.text_content,
+                                    schema_type,
+                                    self.schema_set,
+                                    resolver,
+                                    Some(&self.run_clock),
+                                )
+                            }
+                        })
+                    };
                     match outcome {
                         Ok(result) => {
                             self.note_decimal_capacity(&result.typed_value);
                             self.note_seconds_capacity(&result.typed_value, &ev_state.text_content);
                             self.report_expression_warnings(raised);
-                            ev_state.member_type = result.member_type;
-                            ev_state.typed_value = Some(result.typed_value);
                             // §3.3.5.4 [schema normalized value] clause 1.1:
                             // "If clause 5.1 … has applied, then the {lexical
                             // form} of the {value constraint}" — the form read
                             // above under another type, else the attribute
                             // normalized for the declared type (as written for
                             // `xs:anySimpleType`, which normalizes nothing).
-                            ev_state.normalized_value = if !keep_normalized {
+                            let normalized_value = if !keep_normalized {
                                 None
                             } else if overridden {
                                 Some(ev_state.text_content.clone())
@@ -5874,6 +5883,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             } else {
                                 result.normalized_value
                             };
+                            let cold = ev_state.cold_mut();
+                            cold.member_type = result.member_type;
+                            cold.typed_value = Some(result.typed_value);
+                            cold.normalized_value = normalized_value;
 
                             // QName/NOTATION prefix-binding check (Datatypes
                             // §3.3.18 / §3.3.19): the simple-type validator
@@ -5884,24 +5897,29 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             // value; list members are checked one by one below.
                             // A union value holding a QName or NOTATION
                             // value is checked as the atomic value it holds.
-                            let needs_qname_check =
-                                ev_state.typed_value.as_ref().is_some_and(|v| {
-                                    !super::simple::holds_list(v)
-                                        && (matches!(
-                                            v.value,
-                                            crate::types::value::XmlValueKind::Atomic(_)
-                                        ) || super::simple::holds_lexical_qname(v))
-                                        && (v.type_code == XmlTypeCode::QName
-                                            || v.type_code == XmlTypeCode::Notation)
-                                });
+                            let needs_qname_check = ev_state.typed_value().is_some_and(|v| {
+                                !super::simple::holds_list(v)
+                                    && (matches!(
+                                        v.value,
+                                        crate::types::value::XmlValueKind::Atomic(_)
+                                    ) || super::simple::holds_lexical_qname(v))
+                                    && (v.type_code == XmlTypeCode::QName
+                                        || v.type_code == XmlTypeCode::Notation)
+                            });
                             if needs_qname_check && ev_state.validity == SchemaValidity::Valid {
-                                if let Some(ctx) = qname_ctx {
-                                    // Collapsed: XML white space only
-                                    // (U+1680 is a name character).
-                                    let raw = crate::types::facets::trim_xml_whitespace(
-                                        &ev_state.text_content,
-                                    );
-                                    if let Some(colon_pos) = raw.find(':') {
+                                let qname_err = {
+                                    let qname_ctx = if ev_state.is_default {
+                                        declaration_ctx
+                                    } else {
+                                        ev_state.ns_context.as_ref()
+                                    };
+                                    qname_ctx.and_then(|ctx| {
+                                        // Collapsed: XML white space only
+                                        // (U+1680 is a name character).
+                                        let raw = crate::types::facets::trim_xml_whitespace(
+                                            &ev_state.text_content,
+                                        );
+                                        let colon_pos = raw.find(':')?;
                                         let prefix = &raw[..colon_pos];
                                         let prefix_id = self.schema_set.name_table.add(prefix);
                                         if ctx.resolve_prefix(prefix_id).is_none() {
@@ -5910,39 +5928,52 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                                 .name_table
                                                 .resolve(ev_state.local_name)
                                                 .to_string();
-                                            let err = errors::error(
-                                            "cvc-datatype-valid.1.2.1",
-                                            format!(
-                                                "Element '{}' has QName value '{}' with undeclared prefix '{}'",
-                                                elem_name, raw, prefix
-                                            ),
-                                            self.current_location.clone(),
-                                        );
-                                            self.report_validation_error_to(
-                                                err,
-                                                &mut ev_state.error_codes,
-                                            );
-                                            ev_state.validity = SchemaValidity::Invalid;
+                                            Some(errors::error(
+                                                "cvc-datatype-valid.1.2.1",
+                                                format!(
+                                                    "Element '{}' has QName value '{}' with undeclared prefix '{}'",
+                                                    elem_name, raw, prefix
+                                                ),
+                                                self.current_location.clone(),
+                                            ))
+                                        } else {
+                                            None
                                         }
-                                    }
+                                    })
+                                };
+                                if let Some(err) = qname_err {
+                                    self.report_validation_error_to(err, ev_state);
+                                    ev_state.validity = SchemaValidity::Invalid;
                                 }
                             }
                             // The same check for every QName / NOTATION member
                             // of a list value (a list of `xs:QName`, or of a
                             // union with a QName or NOTATION member type).
-                            let list_value = ev_state
-                                .typed_value
-                                .as_ref()
-                                .filter(|v| super::simple::holds_list(v));
-                            if let (Some(value), Some(ctx), SchemaValidity::Valid) =
-                                (list_value, qname_ctx, ev_state.validity)
-                            {
-                                match resolve_list_qname_members(
-                                    value,
-                                    ctx,
-                                    &self.schema_set.name_table,
-                                ) {
-                                    Ok(Some(resolved)) => ev_state.typed_value = Some(resolved),
+                            let list_outcome = if ev_state.validity == SchemaValidity::Valid {
+                                let qname_ctx = if ev_state.is_default {
+                                    declaration_ctx
+                                } else {
+                                    ev_state.ns_context.as_ref()
+                                };
+                                ev_state
+                                    .typed_value()
+                                    .filter(|v| super::simple::holds_list(v))
+                                    .zip(qname_ctx)
+                                    .map(|(value, ctx)| {
+                                        resolve_list_qname_members(
+                                            value,
+                                            ctx,
+                                            &self.schema_set.name_table,
+                                        )
+                                    })
+                            } else {
+                                None
+                            };
+                            if let Some(res) = list_outcome {
+                                match res {
+                                    Ok(Some(resolved)) => {
+                                        ev_state.cold_mut().typed_value = Some(resolved);
+                                    }
                                     Ok(None) => {}
                                     Err(prefix) => {
                                         let elem_name = self
@@ -5962,10 +5993,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                             ),
                                             self.current_location.clone(),
                                         );
-                                        self.report_validation_error_to(
-                                            err,
-                                            &mut ev_state.error_codes,
-                                        );
+                                        self.report_validation_error_to(err, ev_state);
                                         ev_state.validity = SchemaValidity::Invalid;
                                     }
                                 }
@@ -5973,7 +6001,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         }
                         Err(err) => {
                             self.report_expression_warnings(raised);
-                            self.report_validation_error_to(err, &mut ev_state.error_codes);
+                            self.report_validation_error_to(err, ev_state);
                             ev_state.validity = SchemaValidity::Invalid;
                         }
                     }
@@ -6026,19 +6054,18 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     // (`fixed_compared_by_value`), so that both paths compare
                     // with the one {value}.
                     let by_record = ev_state.schema_type != Some(declared)
-                        || ev_state.typed_value.as_ref().is_some_and(|typed| {
+                        || ev_state.typed_value().is_some_and(|typed| {
                             self.fixed_compared_by_value(Some(declared), typed)
                         });
                     let declared_value = ev_state
-                        .typed_value
-                        .as_ref()
+                        .typed_value()
                         .filter(|_| !substituted_fixed && by_record)
                         .and_then(|_| schema_set.element_value_constraint_value(elem_key))
                         .filter(|record| record.1.type_code != XmlTypeCode::UntypedAtomic);
                     let matches = if substituted_fixed {
                         true
                     } else if let (Some(record), Some(typed)) =
-                        (&declared_value, &ev_state.typed_value)
+                        (&declared_value, ev_state.typed_value())
                     {
                         let (lexical, value) = (&record.0, &record.1);
                         if schema_set.is_xsd10() {
@@ -6060,7 +6087,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                 lexical,
                             )
                         }
-                    } else if let Some(ref typed) = ev_state.typed_value {
+                    } else if let Some(typed) = ev_state.typed_value() {
                         // The fixed literal is read with the declaration's
                         // namespace bindings (an `xs:QName` value by
                         // expanded name).
@@ -6093,7 +6120,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             ),
                             self.current_location.clone(),
                         );
-                        self.report_validation_error_to(err, &mut ev_state.error_codes);
+                        self.report_validation_error_to(err, ev_state);
                         ev_state.validity = SchemaValidity::Invalid;
                     }
                 }
@@ -6116,7 +6143,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             ),
                             self.current_location.clone(),
                         );
-                        self.report_validation_error_to(err, &mut ev_state.error_codes);
+                        self.report_validation_error_to(err, ev_state);
                         ev_state.validity = SchemaValidity::Invalid;
                     } else if ev_state.has_text && ev_state.text_content != *fixed {
                         // cvc-elt.5.2.2.2.1: initial value (concatenated text) must match fixed
@@ -6128,7 +6155,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             ),
                             self.current_location.clone(),
                         );
-                        self.report_validation_error_to(err, &mut ev_state.error_codes);
+                        self.report_validation_error_to(err, ev_state);
                         ev_state.validity = SchemaValidity::Invalid;
                     }
                 }
@@ -6145,7 +6172,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     #[cfg(feature = "xsd11")]
     fn finish_assertions(
         &mut self,
-        ev_state: &mut ElementValidationState,
+        ev_state: &mut RuntimeElementState,
     ) -> Option<AssertionOutcome> {
         let type_has_assertions = matches!(ev_state.schema_type,
             Some(TypeKey::Complex(ct_key)) if has_inherited_assertions(ct_key, &self.schema_set.arenas));
@@ -6192,8 +6219,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                             builder.pending_text(),
                             type_key,
                             self.schema_set,
-                            ev_state.typed_value.as_ref(),
-                            ev_state.normalized_value.as_deref(),
+                            ev_state.typed_value(),
+                            ev_state.normalized_value(),
                             Some(&self.run_clock),
                         );
                         if let Some(normalized) = normalized {
@@ -6203,7 +6230,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 }
                 // The element's id and idrefs entries come from the typed
                 // value this run gave it, not from a second validation.
-                if let Err(e) = builder.end_element_validated(ev_state.typed_value.as_ref()) {
+                if let Err(e) = builder.end_element_validated(ev_state.typed_value()) {
                     self.abort_assertion_buffer_op("end_element", e);
                     ev_state.validity = SchemaValidity::Invalid;
                     break 'assertion_eval;
@@ -6298,7 +6325,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                                 format!("Failed to finalize assertion fragment: {}", e),
                                 self.current_location.clone(),
                             );
-                            self.report_validation_error_to(err, &mut ev_state.error_codes);
+                            self.report_validation_error_to(err, ev_state);
                             ev_state.validity = SchemaValidity::Invalid;
                             assertion_outcome = Some(AssertionOutcome::Failed);
                         }
@@ -6334,34 +6361,36 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// scope it is against its own [identity-constraint table], pops the IC
     /// scope table and propagates key/unique tables to the parent (or saves
     /// the root tables).
-    fn finish_identity_constraints(&mut self, ev_state: &mut ElementValidationState) {
-        // 3. Identity constraint processing (field values + scope exit + keyref cross-ref)
-        // §3.11.4 Identity-constraint Satisfied clause 3: a field node must have
-        // a simple type or a complex type with simple content. Element-only,
-        // mixed, AND empty content types all lack a simple {variety} — an
-        // attribute-only complex type (ContentType::Empty) is equally invalid
-        // as a field value (msData idH006).
-        let is_complex_content = matches!(
-            ev_state.content_type,
-            Some(ContentType::ElementOnly) | Some(ContentType::Mixed) | Some(ContentType::Empty)
-        );
-        // Resolve QName/NOTATION typed values for IC comparison (namespace-aware).
-        // Use a separate copy to preserve the original PSVI typed_value.
-        let ic_typed_value = Self::resolve_ic_qname_value(
-            &ev_state.typed_value,
-            &ev_state.text_content,
-            ev_state.ns_context.as_ref(),
-            &self.schema_set.name_table,
-        );
-        let ic_ref = ic_typed_value.as_ref().or(ev_state.typed_value.as_ref());
-        self.process_constraints_end_element(
-            &ev_state.text_content,
-            ic_ref,
-            ev_state.is_nil,
-            is_complex_content,
-            &mut ev_state.error_codes,
-            &mut ev_state.validity,
-        );
+    fn finish_identity_constraints(&mut self, ev_state: &mut RuntimeElementState) {
+        // 3. Identity constraint processing (field values + scope exit + keyref cross-ref).
+        // With no constraint active there is nothing to advance, nothing
+        // deactivates and no keyref closes here, so all of it is left out.
+        if !self.active_constraints.is_empty() {
+            // §3.11.4 Identity-constraint Satisfied clause 3: a field node must have
+            // a simple type or a complex type with simple content. Element-only,
+            // mixed, AND empty content types all lack a simple {variety} — an
+            // attribute-only complex type (ContentType::Empty) is equally invalid
+            // as a field value (msData idH006).
+            let is_complex_content = matches!(
+                ev_state.content_type,
+                Some(ContentType::ElementOnly)
+                    | Some(ContentType::Mixed)
+                    | Some(ContentType::Empty)
+            );
+            // Resolve QName/NOTATION typed values for IC comparison (namespace-aware).
+            // Use a separate copy to preserve the original PSVI typed_value.
+            let ic_typed_value = Self::resolve_ic_qname_value(
+                ev_state.typed_value(),
+                &ev_state.text_content,
+                ev_state.ns_context.as_ref(),
+                &self.schema_set.name_table,
+            );
+            self.process_constraints_end_element(
+                ev_state,
+                ic_typed_value.as_ref(),
+                is_complex_content,
+            );
+        }
 
         // 3b. Pop scope table and propagate key/unique tables upward to parent
         // (§3.11.5 [node table] clause 1: the entries of the children's tables).
@@ -6394,12 +6423,12 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     ///
     /// Collects ID/IDREF bindings from this element's typed value — owner is the
     /// parent per §3.17.5.2 — and checks that ENTITY values are declared.
-    fn finish_id_bindings(&mut self, ev_state: &mut ElementValidationState) {
+    fn finish_id_bindings(&mut self, ev_state: &mut RuntimeElementState) {
         // 4. ID/IDREF collection from element text content.
         // Owner is the parent element per §3.17.5.2: the binding is to the
         // element that has the ID-typed child in its [children].
         // ev_state is the popped child; the parent is now the stack top.
-        if let Some(ref tv) = ev_state.typed_value {
+        if let Some(tv) = ev_state.typed_value() {
             let parent_serial = self
                 .validation_stack
                 .last()
@@ -6425,7 +6454,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// unresolved IDREF (cvc-id.1) is still reported by
     /// [`end_validation`](Self::end_validation) — only the root's
     /// `[validity]` is decided here, before the root's end event returns it.
-    fn finish_validation_root_ids(&mut self, root: &mut ElementValidationState) {
+    fn finish_validation_root_ids(&mut self, root: &mut RuntimeElementState) {
         let start = self.root_idref_start.min(self.pending_idrefs.len());
         let dangling_idref = self.pending_idrefs[start..]
             .iter()
@@ -6449,7 +6478,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// compute `[validation attempted]` (§3.3.5.1) and propagate it — and an
     /// invalid `[validity]` — to the parent. Returns the computed `[validation
     /// attempted]` so the value path can place it in the `SchemaInfo`.
-    fn finalize_element(&mut self, ev_state: &ElementValidationState) -> ValidationAttempted {
+    fn finalize_element(&mut self, ev_state: &RuntimeElementState) -> ValidationAttempted {
         // 5. Update element path
         self.pop_element_path();
         self.current_state = ValidatorState::EndElement;
@@ -6506,36 +6535,49 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
 
     fn assemble_schema_info(
         &mut self,
-        ev_state: &mut ElementValidationState,
+        ev_state: &mut RuntimeElementState,
         #[cfg(feature = "xsd11")] assertion_outcome: Option<AssertionOutcome>,
     ) -> SchemaInfo {
         let validation_attempted = self.finalize_element(ev_state);
         let validity = assessed_validity(ev_state);
 
+        // [nil] (§3.3.5.3): "true if clause 3.2.3 of Element Locally
+        // Valid (Element) … is satisfied" — not for a nilled element with
+        // character or element [children], whose clause 3.2.3.1 failed
+        // (`cvc-elt.3.2.1`), nor for one whose declaration has a fixed
+        // value, clause 3.2.3.2 (`cvc-elt.3.2.2`); both are recorded on
+        // the element's own codes.
+        let is_nil = ev_state.is_nil
+            && !ev_state
+                .error_codes()
+                .iter()
+                .any(|c| matches!(*c, "cvc-elt.3.2.1" | "cvc-elt.3.2.2"));
+        let (member_type, typed_value, normalized_value, schema_error_codes, notation) =
+            match ev_state.cold.as_deref_mut() {
+                Some(cold) => (
+                    cold.member_type,
+                    cold.typed_value.take(),
+                    cold.normalized_value.take(),
+                    std::mem::take(&mut cold.error_codes),
+                    cold.notation,
+                ),
+                None => (None, None, None, Vec::new(), None),
+            };
+
         SchemaInfo {
             element_decl: ev_state.element_decl,
             attribute_decl: None,
             schema_type: ev_state.schema_type,
-            member_type: ev_state.member_type,
+            member_type,
             validity,
             validation_attempted,
             is_default: ev_state.is_default,
-            // [nil] (§3.3.5.3): "true if clause 3.2.3 of Element Locally
-            // Valid (Element) … is satisfied" — not for a nilled element with
-            // character or element [children], whose clause 3.2.3.1 failed
-            // (`cvc-elt.3.2.1`), nor for one whose declaration has a fixed
-            // value, clause 3.2.3.2 (`cvc-elt.3.2.2`); both are recorded on
-            // the element's own codes.
-            is_nil: ev_state.is_nil
-                && !ev_state
-                    .error_codes
-                    .iter()
-                    .any(|c| matches!(*c, "cvc-elt.3.2.1" | "cvc-elt.3.2.2")),
+            is_nil,
             content_type: ev_state.content_type,
-            typed_value: ev_state.typed_value.take(),
-            normalized_value: ev_state.normalized_value.take(),
-            schema_error_codes: std::mem::take(&mut ev_state.error_codes),
-            notation: ev_state.notation,
+            typed_value,
+            normalized_value,
+            schema_error_codes,
+            notation,
             deferred_by_cta: false,
             type_source: ev_state.type_source,
             #[cfg(feature = "xsd11")]
@@ -6739,15 +6781,31 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         }
 
         let mut result = Vec::new();
-        for ((ns, name), val) in &ev_state.incoming_inherited {
-            result.push(InheritedAttribute {
-                local_name: *name,
-                namespace: *ns,
-                attribute_key: val.attribute_key,
-                value: val.value.clone(),
-            });
+        if let Some(cold) = ev_state.cold() {
+            for ((ns, name), val) in &cold.incoming_inherited {
+                result.push(InheritedAttribute {
+                    local_name: *name,
+                    namespace: *ns,
+                    attribute_key: val.attribute_key,
+                    value: val.value.clone(),
+                });
+            }
         }
         result
+    }
+
+    /// Buffers for the XML reader of this run: those a reader of an earlier
+    /// run of the validator gave back, or new ones.
+    #[inline]
+    pub(crate) fn lend_wf_buffers(&self) -> crate::xml::reader::WfBuffers {
+        self.content_models.wf_buffers.lend()
+    }
+
+    /// Gives the emptied buffers of this run's XML reader to the validator,
+    /// for the reader of a later run.
+    #[inline]
+    pub(crate) fn return_wf_buffers(&self, buffers: crate::xml::reader::WfBuffers) {
+        self.content_models.wf_buffers.give_back(buffers);
     }
 
     /// Get the content processing mode for the current element
@@ -6762,49 +6820,38 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    /// Obtain an `ElementValidationState` for a newly opened element, reusing a
-    /// recycled shell from `state_pool` (resetting it) when one is available,
-    /// else allocating a fresh one. The returned state is equivalent to
-    /// `ElementValidationState::new(local_name, namespace)` in every observable
-    /// field; only heap capacity is carried over.
+    /// Keeps the state of a closed element for the next one to open, unless
+    /// the pool already holds 256 (some 40 KiB): the elements of a very deep
+    /// document, closing one after the other, would otherwise leave a second
+    /// vector as long as `validation_stack` was.
+    #[inline]
+    fn recycle_state(&mut self, state: RuntimeElementState) {
+        const STATE_POOL_CAP: usize = 256;
+        if self.state_pool.len() < STATE_POOL_CAP {
+            self.state_pool.push(state);
+        }
+    }
+
+    /// The state of a newly opened element: one from `state_pool`, reset in
+    /// place (its collections keep their capacity, so an element with
+    /// prefixes in scope costs no allocation for them), or a new one.
     fn acquire_state(
         &mut self,
         local_name: NameId,
         namespace: Option<NameId>,
         ns_context: &NamespaceContextSnapshot,
-    ) -> Box<ElementValidationState> {
+    ) -> RuntimeElementState {
         match self.state_pool.pop() {
             Some(mut state) => {
-                // The recycled state's snapshot is filled again, in the
-                // capacity of its `bindings`: taken out before `reset()`
-                // would drop it, so that an element with prefixes in scope
-                // costs no allocation for them.
-                let mut salvaged = state.ns_context.take();
-                state.reset(local_name, namespace);
-                if let Some(ref mut ctx) = salvaged {
-                    ctx.default_ns = ns_context.default_ns;
-                    ctx.bindings.clear();
-                    ctx.bindings.extend_from_slice(&ns_context.bindings);
-                    state.ns_context = salvaged;
-                } else {
-                    state.ns_context = Some(ns_context.clone());
-                }
+                state.reset(local_name, namespace, ns_context);
                 state
             }
-            None => {
-                let mut state = Box::new(ElementValidationState::new(local_name, namespace));
-                state.ns_context = Some(ns_context.clone());
-                state
-            }
+            None => RuntimeElementState::new(local_name, namespace, ns_context),
         }
     }
 
     /// Push a new element onto the validation stack and update the element path
-    fn push_element(
-        &mut self,
-        mut ev_state: Box<ElementValidationState>,
-        content_state: FastContentState,
-    ) {
+    fn push_element(&mut self, mut ev_state: RuntimeElementState, content_state: FastContentState) {
         // Assign a unique serial for ID/IDREF owner-element binding (§3.17.5.2)
         ev_state.element_serial = self.next_element_serial;
         self.next_element_serial += 1;
@@ -6833,14 +6880,17 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         });
 
         // Inherit base URI from parent element, or from the document-level
-        // base URI for the root element.
-        ev_state.base_uri = match self.validation_stack.last() {
-            Some(parent) => parent.base_uri.clone(),
-            None => self.instance_base_uri.clone(),
+        // base URI for the root element. An empty one, the usual case,
+        // allocates nothing.
+        let parent_base_uri = match self.validation_stack.last() {
+            Some(parent) => parent.base_uri(),
+            None => self.instance_base_uri.as_str(),
         };
-        ev_state.schema_location_hint_start = self.schema_location_hints.len();
-        ev_state.no_namespace_schema_location_hint_start =
-            self.no_namespace_schema_location_hints.len();
+        ev_state.set_base_uri(parent_base_uri);
+        ev_state.set_hint_starts(
+            self.schema_location_hints.len(),
+            self.no_namespace_schema_location_hints.len(),
+        );
 
         self.validation_stack.push(ev_state);
         self.content_stack.push(content_state);
@@ -6858,9 +6908,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         //
         // Skipped entirely when the schema has no inheritable attributes (the
         // common case): the maps are then always empty and empty→empty
-        // propagation is the identity. The `!is_empty()` guard makes the same
-        // short-circuit hold dynamically for the (inheritable-declaring) schemas
-        // whose current parent simply carries nothing inheritable.
+        // propagation is the identity. The `has_outgoing_inherited()` guard
+        // makes the same short-circuit hold dynamically for schemas whose
+        // current parent simply carries nothing inheritable.
         #[cfg(feature = "xsd11")]
         if self.has_inheritable_attributes {
             let len = self.validation_stack.len();
@@ -6869,11 +6919,16 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 let child_pc = self.validation_stack[len - 1].process_contents;
                 if parent_pc != ContentProcessing::Skip
                     && child_pc != ContentProcessing::Skip
-                    && !self.validation_stack[len - 2].outgoing_inherited.is_empty()
+                    && self.validation_stack[len - 2].has_outgoing_inherited()
                 {
-                    let from_parent = self.validation_stack[len - 2].outgoing_inherited.clone();
-                    self.validation_stack[len - 1].incoming_inherited = from_parent.clone();
-                    self.validation_stack[len - 1].outgoing_inherited = from_parent;
+                    let from_parent = self.validation_stack[len - 2]
+                        .cold()
+                        .expect("has_outgoing_inherited implies cold")
+                        .outgoing_inherited
+                        .clone();
+                    let child_cold = self.validation_stack[len - 1].cold_mut();
+                    child_cold.incoming_inherited = from_parent.clone();
+                    child_cold.outgoing_inherited = from_parent;
                 }
             }
         }
@@ -6991,7 +7046,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     fn emit_error(&mut self, err: ValidationError) {
         let err = self.with_current_context(err);
         if let Some(ev) = self.validation_stack.last_mut() {
-            ev.error_codes.push(err.constraint);
+            ev.push_error_code(err.constraint);
         }
         self.sink.on_error(err);
     }
@@ -6999,9 +7054,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// Emit a validation error recording the code on an explicit target
     /// instead of the stack top. Used during `validate_end_element` where
     /// the element has already been popped.
-    fn emit_error_to(&mut self, err: ValidationError, codes: &mut Vec<&'static str>) {
+    fn emit_error_to(&mut self, err: ValidationError, ev_state: &mut RuntimeElementState) {
         let err = self.with_current_context(err);
-        codes.push(err.constraint);
+        ev_state.push_error_code(err.constraint);
         self.sink.on_error(err);
     }
 
@@ -7083,11 +7138,15 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     }
 
     /// Enrich `err` with current location/path and report it to an explicit
-    /// `codes` target (e.g. during `validate_end_element` after the element
+    /// element state (e.g. during `validate_end_element` after the element
     /// has been popped off the stack).
-    fn report_validation_error_to(&mut self, err: ValidationError, codes: &mut Vec<&'static str>) {
+    fn report_validation_error_to(
+        &mut self,
+        err: ValidationError,
+        ev_state: &mut RuntimeElementState,
+    ) {
         let err = self.enrich(err);
-        self.emit_error_to(err, codes);
+        self.emit_error_to(err, ev_state);
     }
 
     /// Enrich an existing `ValidationError` with location/path and report it.
@@ -7107,10 +7166,31 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// Reported only while [`ValidationFlags::REPORT_WARNINGS`] is set (the
     /// default); the typed value's shape (an `xs:decimal` type code with a
     /// string payload) tells a downstream consumer the same thing either way.
+    #[inline]
     fn note_decimal_capacity(&mut self, typed_value: &XmlValue) {
+        use crate::types::value::{XmlAtomicValue, XmlValueKind};
         if !self.flags.contains(ValidationFlags::REPORT_WARNINGS) {
             return;
         }
+        // The shapes `capacity_decimal` can find a value in, read here so
+        // that every other value costs no call: a decimal kept in lexical
+        // form, or a union or list that may hold one.
+        let maybe_overflow = matches!(
+            typed_value.value,
+            XmlValueKind::Union(_) | XmlValueKind::List { .. }
+        ) || (typed_value.type_code == XmlTypeCode::Decimal
+            && matches!(
+                typed_value.value,
+                XmlValueKind::Atomic(XmlAtomicValue::String(_))
+            ));
+        if maybe_overflow {
+            self.note_decimal_capacity_slow(typed_value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_decimal_capacity_slow(&mut self, typed_value: &XmlValue) {
         let Some(lexical) = super::simple::capacity_decimal(typed_value) else {
             return;
         };
@@ -7143,10 +7223,32 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// it cannot process the input data with assured correctness").
     ///
     /// Reported only while [`ValidationFlags::REPORT_WARNINGS`] is set.
+    #[inline]
     fn note_seconds_capacity(&mut self, typed_value: &XmlValue, text: &str) {
+        use crate::types::value::{XmlAtomicValue, XmlValueKind};
         if !self.flags.contains(ValidationFlags::REPORT_WARNINGS) {
             return;
         }
+        // The shapes `capacity_seconds` looks into: a value with a seconds
+        // field, or a union or list that may hold one.
+        let maybe_seconds = matches!(
+            typed_value.value,
+            XmlValueKind::Atomic(
+                XmlAtomicValue::DateTime(_)
+                    | XmlAtomicValue::Time(_)
+                    | XmlAtomicValue::Duration(_)
+                    | XmlAtomicValue::DayTimeDuration(_)
+            ) | XmlValueKind::Union(_)
+                | XmlValueKind::List { .. }
+        );
+        if maybe_seconds {
+            self.note_seconds_capacity_slow(typed_value, text);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_seconds_capacity_slow(&mut self, typed_value: &XmlValue, text: &str) {
         let Some(lexical) = super::simple::capacity_seconds(typed_value, text) else {
             return;
         };
@@ -7262,7 +7364,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     fn current_element_base_uri(&self) -> String {
         self.validation_stack
             .last()
-            .map(|ev| ev.base_uri.clone())
+            .map(|ev| ev.base_uri().to_string())
             .unwrap_or_else(|| self.instance_base_uri.clone())
     }
 
@@ -7739,29 +7841,24 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// deactivate finished constraints, and perform scope-local keyref
     /// cross-reference.
     ///
-    /// `validity` is the closing element's `[validity]`: a violation of a
-    /// constraint that element carries (its scope just closed, or a field or
-    /// selector match finished here) makes it invalid (§3.3.4.3 clause 6).
-    #[allow(clippy::too_many_arguments)]
+    /// `ev_state.validity` is the closing element's `[validity]`: a violation
+    /// of a constraint that element carries (its scope just closed, or a field
+    /// or selector match finished here) makes it invalid (§3.3.4.3 clause 6).
     fn process_constraints_end_element(
         &mut self,
-        text_content: &str,
-        typed_value: Option<&XmlValue>,
-        is_nil: bool,
+        ev_state: &mut RuntimeElementState,
+        resolved_ic_value: Option<&XmlValue>,
         is_complex_content: bool,
-        error_codes: &mut Vec<&'static str>,
-        validity: &mut SchemaValidity,
     ) {
         // 1. Advance all constraints (field value collection + key sequence
-        //    finalization). Gated on a non-empty active list so the common
-        //    constraint-free element end neither clones the element path nor
-        //    the location (P0 allocation gate, XSD_COMPILER_REWORK §12.1).
-        //    Steps 2–3 below still run: they own the scope-stack teardown and
-        //    are already no-ops when nothing deactivated.
-        if !self.active_constraints.is_empty() {
+        //    finalization). The caller found `active_constraints` not empty.
+        let mut ic_errors = Vec::new();
+        {
             let name_table = &self.schema_set.name_table;
             let location = self.current_location.clone();
-            let mut ic_errors = Vec::new();
+            let text_content = ev_state.text_content.as_str();
+            let typed_value = resolved_ic_value.or_else(|| ev_state.typed_value());
+            let is_nil = ev_state.is_nil;
             for cs in &mut self.active_constraints {
                 // The element path is attached below, only to the errors
                 // there are — not built for every element end.
@@ -7777,17 +7874,17 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 let owner_depth = cs.owner_depth;
                 ic_errors.extend(errs.into_iter().map(|err| (err, owner_depth)));
             }
-            if !ic_errors.is_empty() {
-                for (err, owner_depth) in ic_errors {
-                    // The placeholder `""` becomes the current element's path.
-                    let err = if err.element_path() == Some("") {
-                        self.with_current_context_and_path(err)
-                    } else {
-                        err
-                    };
-                    self.emit_error_to(err, error_codes);
-                    self.invalidate_ic_owner(owner_depth, validity);
-                }
+        }
+        if !ic_errors.is_empty() {
+            for (err, owner_depth) in ic_errors {
+                // The placeholder `""` becomes the current element's path.
+                let err = if err.element_path() == Some("") {
+                    self.with_current_context_and_path(err)
+                } else {
+                    err
+                };
+                self.emit_error_to(err, ev_state);
+                self.invalidate_ic_owner(owner_depth, &mut ev_state.validity);
             }
         }
 
@@ -7895,10 +7992,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                     }
                 };
                 if !errs.is_empty() {
-                    invalidate(validity);
+                    invalidate(&mut ev_state.validity);
                 }
                 for err in errs {
-                    self.emit_error_to(err, error_codes);
+                    self.emit_error_to(err, ev_state);
                 }
             }
         }
@@ -8364,7 +8461,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         if inheritable {
             if let Some(ev) = self.validation_stack.last_mut() {
                 use super::context::InheritedAttributeValue;
-                ev.outgoing_inherited.insert(
+                ev.cold_mut().outgoing_inherited.insert(
                     (namespace, local_name),
                     InheritedAttributeValue {
                         value: value.to_string(),
@@ -8445,7 +8542,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                         if decl.inheritable {
                             if let Some(ev) = self.validation_stack.last_mut() {
                                 use super::context::InheritedAttributeValue;
-                                ev.outgoing_inherited.insert(
+                                ev.cold_mut().outgoing_inherited.insert(
                                     (namespace, local_name),
                                     InheritedAttributeValue {
                                         value: value.to_string(),
@@ -8594,7 +8691,10 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         self.deferred_attribute_results.clear();
 
         let collected = match self.validation_stack.last_mut() {
-            Some(ev) => std::mem::take(&mut ev.collected_attributes),
+            Some(ev) => ev
+                .cold
+                .as_deref_mut()
+                .map_or_else(Vec::new, |c| std::mem::take(&mut c.collected_attributes)),
             None => return,
         };
         // The attributes the caller asked to skip: skipped now unless an
@@ -8666,16 +8766,15 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             let ec_snapshot = self
                 .validation_stack
                 .last()
-                .map_or(0, |ev| ev.error_codes.len());
+                .map_or(0, |ev| ev.error_codes_len());
             self.current_attribute = Some((*namespace, *local_name));
             let mut info =
                 self.validate_attribute_against_type(ct_key, *local_name, *namespace, value);
             self.current_attribute = None;
             self.fold_attribute_validity(&info);
             if let Some(ev) = self.validation_stack.last_mut() {
-                if ev.error_codes.len() > ec_snapshot {
-                    info.schema_error_codes = ev.error_codes[ec_snapshot..].to_vec();
-                    ev.error_codes.truncate(ec_snapshot);
+                if ev.error_codes_len() > ec_snapshot {
+                    info.schema_error_codes = ev.take_error_codes_from(ec_snapshot);
                 }
                 // Track attribute [validation attempted] on parent element
                 match info.validation_attempted {
@@ -8738,7 +8837,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 .last()
                 .and_then(|ev| ev.ns_context.as_ref());
             let ic_typed_value = Self::resolve_ic_qname_value(
-                &result.typed_value,
+                result.typed_value.as_ref(),
                 value,
                 ns_ctx,
                 &self.schema_set.name_table,
@@ -8795,12 +8894,12 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
                 let notation = self
                     .validation_stack
                     .last()
-                    .filter(|ev| ev.notation.is_none())
+                    .filter(|ev| ev.notation().is_none())
                     .and_then(|ev| ev.ns_context.as_ref())
                     .and_then(|ctx| self.resolve_notation_qname(value, ctx));
                 if let (Some(nk), Some(ev)) = (notation, self.validation_stack.last_mut()) {
-                    if ev.notation.is_none() {
-                        ev.notation = Some(nk);
+                    if ev.notation().is_none() {
+                        ev.cold_mut().notation = Some(nk);
                     }
                 }
             }
@@ -8934,13 +9033,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// value comparison, we need namespace-aware QNames. Returns a new resolved
     /// copy (does NOT mutate the original, preserving PSVI integrity).
     fn resolve_ic_qname_value(
-        typed_value: &Option<XmlValue>,
+        typed_value: Option<&XmlValue>,
         string_value: &str,
         ns_context: Option<&NamespaceContextSnapshot>,
         name_table: &crate::namespace::table::NameTable,
     ) -> Option<XmlValue> {
         use crate::types::value::{QNameValue, XmlAtomicValue, XmlValueKind};
-        let val = typed_value.as_ref()?;
+        let val = typed_value?;
         if val.type_code != XmlTypeCode::QName && val.type_code != XmlTypeCode::Notation {
             return None;
         }
@@ -9477,7 +9576,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         if let Some(ev) = self.validation_stack.last_mut() {
             for (ns, name, val, attr_key) in candidates {
                 if !ev.seen_attributes.contains(&(ns, name)) {
-                    ev.outgoing_inherited.insert(
+                    ev.cold_mut().outgoing_inherited.insert(
                         (ns, name),
                         InheritedAttributeValue {
                             value: val,

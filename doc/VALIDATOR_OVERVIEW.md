@@ -87,8 +87,10 @@ number of runs may start from it. Behind that it keeps three things that
 documents teach it: the automata of busy models, the step tables of counted
 ones, and what its runs prepared of the types they met (see *Prepared Types*).
 All three follow from the schema alone, so they change how long a step takes
-and never what it answers. A program that validates many documents should
-therefore keep one validator, not make one per document.
+and never what it answers. It also keeps the emptied buffers of the XML reader
+of a text driver for the reader of the next document (see *Drivers*). A program
+that validates many documents should therefore keep one validator, not make one
+per document.
 
 ### `ValidationRuntime`
 
@@ -241,6 +243,26 @@ the document has used before:
 The ids are those of the name table of the set the run validates against,
 whichever set the caller passed to the driver.
 
+**The reader under the text driver.** The well-formedness layer checks every
+event that quick-xml returns, and three things keep that from being a second
+full pass:
+
+- quick-xml returns the content of an event as text, so its UTF-8 is already
+  checked, and the layer looks only for what XML itself refuses: a character
+  that is not a `Char`, `]]>` in character data, `<` in an attribute value. Bytes
+  that are not UTF-8 never come as an event; the layer reports them from the
+  error quick-xml gives, at the place and with the rule it reports them with
+  everywhere else.
+- The scan of a text also notes whether the text has a carriage return and
+  whether all of it is white space. The driver asks the reader for both and
+  does not scan the text again. A text without a carriage return, in an XML 1.0
+  document, needs no line-end normalization and is used where it lies.
+- The reader's buffers (the namespace scope, the attributes of a start tag,
+  the names of the open elements) are taken from the validator when a driver
+  starts and given back emptied when it returns, also when it returns an error.
+  The validator keeps at most four sets, and none that holds more than 64 KiB:
+  what a very deep document made its reader allocate is freed with that reader.
+
 Rules for a change here:
 
 - The loop without a handler leaves out only what nobody can observe. Its
@@ -251,6 +273,16 @@ Rules for a change here:
   do not cover the other.
 - When a lexical step may be taken is decided in the runtime step, beside the
   list of what reads the value, and not in the driver.
+- A check of the well-formedness layer may take the bytes of an event for
+  UTF-8, because quick-xml hands them out as text (`Raw::of` takes them through
+  a `&str`, so this does not compile with a quick-xml that hands out bytes).
+  The checks of what quick-xml refused to decode may not, and have scans of
+  their own; the tests in `src/xml/reader.rs` compare the two kinds of scan on
+  made-up text.
+- What the reader tells the driver of a text, a carriage return and white
+  space alone, must be true of the whole text. For a text of an XML 1.1
+  document it says that the text has a carriage return and is not white space,
+  whatever the text holds, and the driver then finds out for itself.
 
 ---
 
@@ -258,21 +290,30 @@ Rules for a change here:
 
 Two stacks grow and shrink together:
 
-- `validation_stack` holds an `ElementValidationState` per open element: name,
-  declaration, governing type, content type, `xsi:nil`, the attributes seen, the
-  text so far, the base URI, the namespace bindings, the validity so far, and the
-  flags from which `[validation attempted]` is computed.
+- `validation_stack` holds the state of each open element, one after the other
+  in the vector: name, declaration, governing type, content type, `xsi:nil`, the
+  attributes seen, the text so far, the namespace bindings, the validity so far,
+  and the flags from which `[validation attempted]` is computed.
 - `content_stack` holds the content-model state of the same element, the private
   `FastContentState`: an index into the validator's models and, for most models,
   one or two integers.
 
-The element state is several hundred bytes, so it is boxed, and a closed
-element's box returns to a pool with its buffers emptied and their capacity kept.
-A document needs about as many boxes as it is deep.
+The state (the private `RuntimeElementState`) takes about 160 bytes on a 64-bit
+target, and a test bounds it at 192. What few elements write is kept apart,
+behind one pointer of the state, and allocated when an element first writes one
+of them: the codes of its errors, a typed or normalized value that is kept, the
+base URI, a notation, and with `xsd11` what type alternatives, assertions and
+inheritable attributes need. An element that is valid, has no value to keep and
+is under no `xml:base` writes none of them.
 
-`ElementValidationState` is a public type, but no method of the runtime hands out
-the state of an open element; what a host may read comes in `SchemaInfo`. Its
-field `content_state` is a placeholder that a run leaves at `Empty`.
+A closed element's state returns to a pool with its buffers emptied and their
+capacity kept, the part behind the pointer included, so the next element to open
+allocates nothing. The pool keeps 256 states at most, however deep the document
+was.
+
+`ElementValidationState` is a public type with the same fields in one struct.
+No run uses it and no method of the runtime hands one out; what a host may read
+of an element comes in `SchemaInfo`.
 
 **Validity.** An element's own failures set its state to invalid. When it closes,
 an invalid element that was strictly assessed makes a strictly assessed parent
@@ -651,6 +692,7 @@ driver can return an outcome for a document that was not assessed.
 | The validator | Substitution groups, content models, facts | By `SchemaValidator::new` |
 | The validator | Name lists and DFAs of counter-free models, step tables of counted ones | By the documents it validates, within the bounds above |
 | The validator | Prepared simple types, attribute tables and summaries of complex types | By the documents it validates, one entry per type they use |
+| The validator | The emptied buffers of the XML readers of the text drivers: four sets at most, none over 64 KiB | By the documents it validates |
 | The run | Both stacks, the pool of element states, compiled identity constraints, all tables of keys, IDs and IDREFs, paths, the assertion arena | As the document needs them |
 
 What the schema set keeps for validation follows from its components, whichever

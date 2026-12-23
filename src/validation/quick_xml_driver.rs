@@ -545,7 +545,12 @@ where
     R: BufRead,
     S: ValidationSink,
 {
-    let xml_reader = WfReader::new(reader, runtime.parse_limits(), false);
+    let xml_reader = WfReader::new_reusing(
+        reader,
+        runtime.parse_limits(),
+        false,
+        runtime.lend_wf_buffers(),
+    );
     let mut handler = NoopHandler;
     let outcome =
         drive_events::<_, _, _, _, true>(xml_reader, runtime, schema_set, &mut handler, buf)
@@ -602,7 +607,12 @@ pub fn drive_quick_xml_bytes<S>(
 where
     S: ValidationSink,
 {
-    let xml_reader = SliceWfReader::from_slice(input, runtime.parse_limits(), false);
+    let xml_reader = SliceWfReader::from_slice_reusing(
+        input,
+        runtime.parse_limits(),
+        false,
+        runtime.lend_wf_buffers(),
+    );
     let mut buf = Vec::new();
     let mut handler = NoopHandler;
     let outcome =
@@ -661,7 +671,12 @@ where
     S: ValidationSink,
     H: ValidationEventHandler,
 {
-    let xml_reader = WfReader::new(reader, runtime.parse_limits(), false);
+    let xml_reader = WfReader::new_reusing(
+        reader,
+        runtime.parse_limits(),
+        false,
+        runtime.lend_wf_buffers(),
+    );
     drive_events::<_, _, _, _, false>(xml_reader, runtime, schema_set, handler, buf)
 }
 
@@ -731,7 +746,12 @@ where
     S: ValidationSink,
     H: ValidationEventHandler,
 {
-    let xml_reader = SliceWfReader::from_slice(input, runtime.parse_limits(), false);
+    let xml_reader = SliceWfReader::from_slice_reusing(
+        input,
+        runtime.parse_limits(),
+        false,
+        runtime.lend_wf_buffers(),
+    );
     // Not written to: the events borrow `input`.
     let mut buf = Vec::new();
     drive_events::<_, _, _, _, false>(xml_reader, runtime, schema_set, handler, &mut buf)
@@ -749,6 +769,29 @@ where
 /// way.
 fn drive_events<'i, B, W, S, H, const NOOP: bool>(
     mut xml_reader: WfReader<B, W>,
+    runtime: &mut ValidationRuntime<'_, S>,
+    schema_set: &SchemaSet,
+    handler: &mut H,
+    buf: &mut Vec<u8>,
+) -> Result<DriveOutcome, DriveWithError<H::Error>>
+where
+    B: BufRead,
+    WfReader<B, W>: NextEvent<'i>,
+    S: ValidationSink,
+    H: ValidationEventHandler,
+{
+    let result =
+        drive_events_loop::<_, _, _, _, NOOP>(&mut xml_reader, runtime, schema_set, handler, buf);
+    // The reader's buffers go back to the validator for the reader of the
+    // next document, also when this one stopped at an error.
+    runtime.return_wf_buffers(xml_reader.into_buffers());
+    result
+}
+
+/// The loop of [`drive_events`], which keeps the reader to take its buffers
+/// when the loop is done.
+fn drive_events_loop<'i, B, W, S, H, const NOOP: bool>(
+    xml_reader: &mut WfReader<B, W>,
     runtime: &mut ValidationRuntime<'_, S>,
     _schema_set: &SchemaSet,
     handler: &mut H,
@@ -818,11 +861,13 @@ where
         // next read.
         let event = match read_event {
             ReadEvent::Input(Event::Text(e)) if depth > 0 => {
-                pending_text.push_input_text(e, xml_reader.quick_xml_version());
+                let (has_cr, all_ws) = xml_reader.last_text_has_cr_and_all_ws();
+                pending_text.push_input_text(e, xml_reader.quick_xml_version(), has_cr, all_ws);
                 continue;
             }
             ReadEvent::Buffered(Event::Text(e)) if depth > 0 => {
-                pending_text.push_buffered_text(e, xml_reader.quick_xml_version());
+                let (has_cr, all_ws) = xml_reader.last_text_has_cr_and_all_ws();
+                pending_text.push_buffered_text(e, xml_reader.quick_xml_version(), has_cr, all_ws);
                 continue;
             }
             ReadEvent::Input(Event::GeneralRef(e)) | ReadEvent::Buffered(Event::GeneralRef(e))
@@ -865,7 +910,7 @@ where
                 handler,
                 wants_values,
                 depth,
-                &xml_reader,
+                xml_reader,
             )?;
             if depth == 1 {
                 root_validity = Some(end_validity);
@@ -883,7 +928,7 @@ where
                     &e,
                     false,
                     event_start,
-                    &xml_reader,
+                    xml_reader,
                     runtime,
                     schema_set,
                     handler,
@@ -900,7 +945,7 @@ where
                     &e,
                     true,
                     event_start,
-                    &xml_reader,
+                    xml_reader,
                     runtime,
                     schema_set,
                     handler,
@@ -1046,20 +1091,6 @@ impl<'s> LocalNameCache<'s> {
     }
 }
 
-/// One pass over the bytes of a text event: whether it has a `\r` (the only
-/// character the line-end normalization of XML 1.0 changes, §2.11), and
-/// whether it is XML white space only (`' '`, `'\t'`, `'\n'`, `'\r'`).
-#[inline]
-fn scan_text_bytes(b: &[u8]) -> (bool, bool) {
-    let mut has_cr = false;
-    let mut all_ws = true;
-    for &x in b {
-        has_cr |= x == b'\r';
-        all_ws &= matches!(x, b' ' | b'\t' | b'\n' | b'\r');
-    }
-    (has_cr, all_ws)
-}
-
 /// Where the run of character data gathered so far is, and whether it is
 /// XML white space only.
 #[derive(Clone, Copy)]
@@ -1116,13 +1147,21 @@ impl<'i> PendingText<'i> {
     /// A text event of a slice source. XML 1.0 / 1.1 line-end normalization
     /// (§2.11) is applied where it can change the text: to a text with a
     /// `\r`, and to any text of an XML 1.1 document (which also normalizes
-    /// U+0085 and U+2028).
+    /// U+0085 and U+2028). `has_cr` and `all_ws` are what the reader found in
+    /// the text as it checked it
+    /// ([`WfReader::last_text_has_cr_and_all_ws`]); the text is not scanned
+    /// for them again.
     #[inline]
-    fn push_input_text(&mut self, e: BytesText<'i>, version: quick_xml::XmlVersion) {
+    fn push_input_text(
+        &mut self,
+        e: BytesText<'i>,
+        version: quick_xml::XmlVersion,
+        has_cr: bool,
+        all_ws: bool,
+    ) {
         if e.is_empty() {
             return;
         }
-        let (has_cr, all_ws) = scan_text_bytes(e.as_bytes());
         if !has_cr && version != quick_xml::XmlVersion::Explicit1_1 {
             let inner = e.into_inner();
             if matches!(self.state, PendingTextState::Empty) {
@@ -1143,11 +1182,16 @@ impl<'i> PendingText<'i> {
     /// always copied. Normalized as [`push_input_text`](Self::push_input_text)
     /// does.
     #[inline]
-    fn push_buffered_text(&mut self, e: BytesText<'_>, version: quick_xml::XmlVersion) {
+    fn push_buffered_text(
+        &mut self,
+        e: BytesText<'_>,
+        version: quick_xml::XmlVersion,
+        has_cr: bool,
+        all_ws: bool,
+    ) {
         if e.is_empty() {
             return;
         }
-        let (has_cr, all_ws) = scan_text_bytes(e.as_bytes());
         if !has_cr && version != quick_xml::XmlVersion::Explicit1_1 {
             let inner = e.into_inner();
             self.append_str(&inner, all_ws);
@@ -2236,6 +2280,8 @@ mod tests {
         p.push_input_text(
             BytesText::from_escaped("19.99"),
             quick_xml::XmlVersion::Implicit1_0,
+            false,
+            false,
         );
         assert!(matches!(
             p.state,
@@ -2254,6 +2300,8 @@ mod tests {
         p.push_input_text(
             BytesText::from_escaped(" \t\n "),
             quick_xml::XmlVersion::Implicit1_0,
+            false,
+            true,
         );
         assert!(matches!(
             p.state,
@@ -2276,6 +2324,8 @@ mod tests {
         p.push_input_text(
             BytesText::from_escaped("a\r\nb"),
             quick_xml::XmlVersion::Implicit1_0,
+            true,
+            false,
         );
         assert_eq!(p.as_slice(), Some(("a\nb", false)));
     }
@@ -2685,5 +2735,251 @@ mod tests {
         drop(runtime2);
         assert!(errors2.is_empty(), "expected no errors, got {errors2:?}");
         assert_eq!(outcome2.root_validity, Some(SchemaValidity::Valid));
+    }
+
+    /// White space between the children of an element with element-only
+    /// content is passed, with a carriage return or without and in a run of
+    /// any length, and other text there is refused (cvc-complex-type.2.3). In
+    /// an XML 1.1 document U+0085 and U+2028 are line ends, so white space;
+    /// in an XML 1.0 document they are characters like any other. Each of the
+    /// four drivers says so, and a handler gets every run with its line ends
+    /// as line feeds, named white space or characters.
+    #[test]
+    fn white_space_and_line_ends_between_children() {
+        const XSD: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="r">
+                <xs:complexType>
+                    <xs:sequence>
+                        <xs:element name="a" type="xs:string" maxOccurs="unbounded"/>
+                    </xs:sequence>
+                </xs:complexType>
+            </xs:element>
+        </xs:schema>"#;
+        // Longer than two of the blocks the reader scans a text in.
+        let long = " ".repeat(70);
+        // The text before and after `<a>`, whether the document is XML 1.1,
+        // and whether the text is white space there.
+        let cases: Vec<(String, bool, bool)> = vec![
+            (" ".into(), false, true),
+            ("\n\t ".into(), false, true),
+            ("\r".into(), false, true),
+            ("\r\n\t".into(), false, true),
+            (long.clone(), false, true),
+            (format!("{long}\r"), false, true),
+            (format!("\r{long}"), false, true),
+            (format!("{long}\r\n{long}"), false, true),
+            ("x".into(), false, false),
+            (format!("{long}x"), false, false),
+            (format!("x{long}"), false, false),
+            (format!("{long}\r\nx"), false, false),
+            ("\u{85}".into(), false, false),
+            ("\u{2028}".into(), false, false),
+            ("\u{a0}".into(), false, false),
+            (" ".into(), true, true),
+            ("\r\n".into(), true, true),
+            ("\u{85}".into(), true, true),
+            ("\r\u{85}".into(), true, true),
+            ("\u{2028}".into(), true, true),
+            (format!("{long}\u{85}{long}"), true, true),
+            (format!("{long}\r"), true, true),
+            (format!("{long}x"), true, false),
+            ("\u{a0}".into(), true, false),
+        ];
+        let line_ends_as_line_feeds = |text: &str, xml11: bool| {
+            let mut text = text.to_string();
+            if xml11 {
+                text = text
+                    .replace("\r\u{85}", "\n")
+                    .replace(['\u{85}', '\u{2028}'], "\n");
+            }
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        };
+
+        let schema_set = load_schema(XSD);
+        let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+        for (text, xml11, is_space) in &cases {
+            let declaration = if *xml11 {
+                "<?xml version=\"1.1\"?>"
+            } else {
+                ""
+            };
+            let xml = format!("{declaration}<r>{text}<a>v\r\nw</a>{text}</r>");
+            let case = format!("{xml:?}");
+            let delivered = line_ends_as_line_feeds(text, *xml11);
+            let kind = if *is_space { "ws" } else { "chars" };
+            let want_runs = vec![
+                (kind, delivered.clone()),
+                ("chars", "v\nw".to_string()),
+                (kind, delivered),
+            ];
+            for mode in 0..4 {
+                let mut errors = Vec::new();
+                let mut warnings: Vec<ValidationWarning> = Vec::new();
+                let mut runtime = validator.start_run(CollectingValidationSink {
+                    errors: &mut errors,
+                    warnings: &mut warnings,
+                });
+                let mut handler = TextRuns { runs: Vec::new() };
+                let bytes = xml.as_bytes();
+                let outcome = match mode {
+                    0 => drive_quick_xml(bytes, &mut runtime, &schema_set)
+                        .map_err(|e| format!("{e:?}")),
+                    1 => drive_quick_xml_bytes(bytes, &mut runtime, &schema_set)
+                        .map_err(|e| format!("{e:?}")),
+                    2 => drive_quick_xml_with(bytes, &mut runtime, &schema_set, &mut handler)
+                        .map_err(|e| format!("{e:?}")),
+                    _ => drive_quick_xml_with_bytes(bytes, &mut runtime, &schema_set, &mut handler)
+                        .map_err(|e| format!("{e:?}")),
+                }
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+                drop(runtime);
+                let constraints: Vec<&str> = errors.iter().map(|e| e.constraint).collect();
+                if *is_space {
+                    assert_eq!(
+                        outcome.root_validity,
+                        Some(SchemaValidity::Valid),
+                        "{case} mode {mode}: {constraints:?}"
+                    );
+                    assert!(
+                        constraints.is_empty(),
+                        "{case} mode {mode}: {constraints:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        outcome.root_validity,
+                        Some(SchemaValidity::Invalid),
+                        "{case} mode {mode}"
+                    );
+                    assert_eq!(
+                        constraints,
+                        ["cvc-complex-type.2.3", "cvc-complex-type.2.3"],
+                        "{case} mode {mode}"
+                    );
+                }
+                if mode >= 2 {
+                    assert_eq!(handler.runs, want_runs, "{case} mode {mode}");
+                }
+            }
+        }
+    }
+
+    /// The reader of a document gets the buffers of the reader before it and
+    /// nothing of its document: a prefix the earlier document bound is not
+    /// bound, its open elements are not open, and its XML declaration does
+    /// not make the next document XML 1.1. Each driver reports of a document
+    /// read second what it reports of it with a new validator.
+    #[test]
+    fn a_reader_knows_nothing_of_the_document_before_it() {
+        const XSD: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="r">
+                <xs:complexType>
+                    <xs:sequence>
+                        <xs:any processContents="skip" minOccurs="0" maxOccurs="unbounded"/>
+                    </xs:sequence>
+                    <xs:anyAttribute processContents="skip"/>
+                </xs:complexType>
+            </xs:element>
+        </xs:schema>"#;
+        // What a reader holds when it is done with each: bindings and open
+        // elements of a document that stops inside them, at its end or at an
+        // error; XML 1.1 and an undeclared prefix; nothing unusual.
+        let first = [
+            "<r xmlns:p='urn:p' xmlns='urn:d'><p:a xmlns:q='urn:q'><q:b>",
+            "<r xmlns:p='urn:p'><p:a p:x='1'>&nope;</p:a></r>",
+            "<?xml version='1.1'?><r xmlns:p='urn:p'><p:a xmlns:p=''/>\u{85}</r>",
+            "<r xmlns:p='urn:p'><p:a/></r>",
+        ];
+        // What the next document must be told: a prefix is not bound, in an
+        // element and in an attribute; two elements are open at the end; in
+        // XML 1.0 U+0085 is not white space and a prefix is not undeclared;
+        // and a valid document is valid.
+        let second = [
+            ("<r><p:a/></r>", "PrefixDeclared"),
+            ("<r p:x='1'/>", "PrefixDeclared"),
+            ("<r><a>", "2 elements"),
+            ("<r>\u{85}</r>", "cvc-complex-type.2.3"),
+            ("<r><a xmlns:p=''/></r>", "NotWellFormed"),
+            ("<r><a/></r>", "Some(Valid)"),
+        ];
+
+        let schema_set = load_schema(XSD);
+        let run = |validator: &SchemaValidator<'_>, mode: usize, xml: &str| -> String {
+            let mut errors = Vec::new();
+            let mut warnings: Vec<ValidationWarning> = Vec::new();
+            let mut runtime = validator.start_run(CollectingValidationSink {
+                errors: &mut errors,
+                warnings: &mut warnings,
+            });
+            let bytes = xml.as_bytes();
+            let mut handler = NoopHandler;
+            let result = match mode {
+                0 => format!("{:?}", drive_quick_xml(bytes, &mut runtime, &schema_set)),
+                1 => format!(
+                    "{:?}",
+                    drive_quick_xml_bytes(bytes, &mut runtime, &schema_set)
+                ),
+                2 => format!(
+                    "{:?}",
+                    drive_quick_xml_with(bytes, &mut runtime, &schema_set, &mut handler)
+                ),
+                _ => format!(
+                    "{:?}",
+                    drive_quick_xml_with_bytes(bytes, &mut runtime, &schema_set, &mut handler)
+                ),
+            };
+            drop(runtime);
+            let constraints: Vec<&str> = errors.iter().map(|e| e.constraint).collect();
+            format!("{result} {constraints:?}")
+        };
+        for mode in 0..4 {
+            for (xml, expected) in second {
+                let alone = run(
+                    &SchemaValidator::new(&schema_set, ValidationFlags::default()),
+                    mode,
+                    xml,
+                );
+                assert!(alone.contains(expected), "{xml} mode {mode}: {alone}");
+                for before in first {
+                    let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+                    run(&validator, mode, before);
+                    assert_eq!(
+                        run(&validator, mode, xml),
+                        alone,
+                        "{xml} after {before}, mode {mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The reader's buffers go back to the validator also when the document
+    /// is not well-formed and the loop stops at the error.
+    #[test]
+    fn wf_buffers_returned_on_early_error() {
+        let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="r" type="xs:string"/>
+        </xs:schema>"#;
+        let schema_set = crate::SchemaSetBuilder::new()
+            .add_source(xsd, "r.xsd")
+            .unwrap()
+            .compile()
+            .unwrap()
+            .into_schema_set();
+        let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+
+        // Not well-formed: the reader stops inside `<r>`, with its name kept.
+        let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+        let mut rt = validator.start_run(CollectingValidationSink {
+            errors: &mut errors,
+            warnings: &mut warnings,
+        });
+        let err = drive_quick_xml_bytes(b"<r>bad &unknown;</r>", &mut rt, &schema_set);
+        assert!(err.is_err());
+        // The buffers the reader grew are the ones lent next.
+        let pooled = rt.lend_wf_buffers();
+        assert!(
+            pooled.retained_bytes() > 0,
+            "the buffers of the reader that stopped at the error were not kept"
+        );
     }
 }
