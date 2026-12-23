@@ -5,7 +5,9 @@
 //! - [`PreparedSimpleType`]: the primitive type, the white space and the
 //!   effective facets of a simple type, and the check of a value's lexical
 //!   form alone ([`validate_lexical_only`](PreparedSimpleType::validate_lexical_only))
-//!   for a caller that needs the verdict and not the value.
+//!   for a caller that needs the verdict and not the value. The simple content
+//!   of a complex type has the record of the simple type that decides it
+//!   ([`PreparedTypeCache::get_simple_content`]).
 //! - [`ComplexAttrSummary`]: whether a complex type has an attribute use that
 //!   matters when the attribute is absent.
 //! - [`PreparedAttrTable`]: the attribute uses of a complex type by name, the
@@ -22,6 +24,7 @@
 //! leaves every other value (and, outside the string types, every error) to
 //! full validation.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,7 +33,9 @@ use ahash::AHasher;
 use rust_decimal::Decimal;
 
 use crate::ids::{AttributeKey, ComplexTypeKey, NameId, SimpleTypeKey, TypeKey};
-use crate::parser::frames::{AttributeUseKind, DerivationMethod, SimpleTypeVariety};
+use crate::parser::frames::{
+    AttributeUseKind, ComplexContentResult, DerivationMethod, SimpleTypeVariety,
+};
 use crate::parser::location::SourceRef;
 use crate::schema::attribute_uses::AttrNames;
 use crate::schema::SchemaSet;
@@ -78,6 +83,7 @@ pub(crate) struct PreparedIntegerPlan {
 /// base chain for the primitive type (`resolve_type_code`), does not take the
 /// lock of the schema set's facet cache (`SchemaSet::effective_facets`), and
 /// does not ask again which white space and which XSD 1.0 adjustments apply.
+#[derive(Clone)]
 pub(crate) struct PreparedSimpleType {
     pub(crate) variety: SimpleTypeVariety,
     pub(crate) type_code: Option<XmlTypeCode>,
@@ -535,6 +541,82 @@ fn is_valid_fast_date(s: &str) -> bool {
 }
 
 // ============================================================================
+// The simple content of a complex type
+// ============================================================================
+
+/// The simple type that alone decides the content of `ct_key`, a complex type
+/// with simple content; `None` where there is more to the content than one
+/// simple type, or no simple type.
+///
+/// An element of such a type is valid only if "the ·initial value· of E is
+/// ·valid· with respect to T.{content type}.{simple type definition}"
+/// (Structures 1.1 §3.4.4.2 clause 1.2), and §3.4.2.2 gives that {simple type
+/// definition}:
+///
+///  - for an `<extension>`, "3 If the {base type definition} is a complex type
+///    definition whose own {content type} has {variety} simple …, then the
+///    {simple type definition} of the {content type} of that complex type
+///    definition; 4 If the {base type definition} is a simple type
+///    definition …, then that simple type definition": an extension adds
+///    nothing to the content;
+///  - for a `<restriction>`, a new simple type whose base type B is "1.1 the
+///    simple type definition corresponding to the `<simpleType>` among the
+///    \[children\] of `<restriction>` if there is one; 1.2 otherwise …, the
+///    simple type definition which is the {simple type definition} of the
+///    {content type} of the {base type definition}", with "a set of facet
+///    components corresponding to the appropriate element information items
+///    among the `<restriction>`'s \[children\]". Without such facets its
+///    values are those of B.
+///
+/// So the chain is followed to its first simple type, as full validation
+/// follows it (`simple::validate_simple_type_in`). `None` for a restriction
+/// step with facets of its own, which full validation checks one step after
+/// another (a value may violate those of two steps, and the first is
+/// reported), and for a chain that leaves simple content or ends without a
+/// simple type (clauses 2 and 5: `xs:anySimpleType`).
+fn sole_simple_content_type(
+    ct_key: ComplexTypeKey,
+    schema_set: &SchemaSet,
+) -> Option<SimpleTypeKey> {
+    let mut current = ct_key;
+    let mut steps = 0;
+    while !schema_set.past_type_chain(steps) {
+        steps += 1;
+        let ct_data = schema_set.arenas.complex_types.get(current)?;
+        let ComplexContentResult::Simple(content) = &ct_data.content else {
+            return None;
+        };
+        if content.derivation == DerivationMethod::Restriction && !content.facets.is_empty() {
+            return None;
+        }
+        match ct_data
+            .resolved_simple_content_type
+            .or(ct_data.resolved_base_type)?
+        {
+            TypeKey::Simple(sk) => return Some(sk),
+            TypeKey::Complex(base) => current = base,
+        }
+    }
+    None
+}
+
+/// Whether `ct_key` or a type it derives from has an assertion (Structures
+/// 1.1 §3.4.2.1: the {assertions} of a type start with "the {assertions} of
+/// the {base type definition}").
+#[inline]
+fn has_assertions(ct_key: ComplexTypeKey, schema_set: &SchemaSet) -> bool {
+    #[cfg(feature = "xsd11")]
+    {
+        super::assertions::has_inherited_assertions(ct_key, &schema_set.arenas)
+    }
+    #[cfg(not(feature = "xsd11"))]
+    {
+        let _ = (ct_key, schema_set);
+        false
+    }
+}
+
+// ============================================================================
 // ComplexAttrSummary & PreparedAttrTable (separated & inheritance-sharing)
 // ============================================================================
 
@@ -882,10 +964,50 @@ fn scan_own_attr_summary(ct_key: ComplexTypeKey, schema_set: &SchemaSet) -> Comp
 // PreparedTypeCache (lent to a run by its validator)
 // ============================================================================
 
+/// The prepared simple types, each in the map itself. A validator made for
+/// one document prepares every type that document meets: sharing an entry
+/// with `simple_content` would take an allocation for each, which cost such a
+/// validator 0.3 to 0.5 % more instructions on small NF-e and FatturaPA
+/// documents.
+type SimpleTypes = FastHashMap<SimpleTypeKey, Option<PreparedSimpleType>>;
+
+/// The entry of `sk` in `simple`, prepared at the first call.
+#[inline]
+fn prepared_simple<'c>(
+    simple: &'c mut SimpleTypes,
+    sk: SimpleTypeKey,
+    schema_set: &SchemaSet,
+) -> Option<&'c PreparedSimpleType> {
+    simple
+        .entry(sk)
+        .or_insert_with(|| PreparedSimpleType::build(sk, schema_set))
+        .as_ref()
+}
+
+/// A copy of the entry of `simple` whose lexical check decides the content of
+/// `ct_key` ([`PreparedTypeCache::get_simple_content`]). The copy has the
+/// facets of the entry (an `Arc`) and its few scalars.
+#[cold]
+fn prepare_simple_content(
+    simple: &mut SimpleTypes,
+    ct_key: ComplexTypeKey,
+    schema_set: &SchemaSet,
+) -> Option<PreparedSimpleType> {
+    let sk = sole_simple_content_type(ct_key, schema_set)?;
+    if has_assertions(ct_key, schema_set) {
+        return None;
+    }
+    prepared_simple(simple, sk, schema_set)
+        .filter(|prepared| prepared.lexical_fast_eligible)
+        .cloned()
+}
+
 /// What has been prepared of the types of a schema set: a
 /// [`PreparedSimpleType`] for each simple type a value was validated against,
-/// a [`ComplexAttrSummary`] for each complex type an element had, and a
-/// [`PreparedAttrTable`] for each complex type an attribute was looked up in.
+/// the one that decides the simple content of each complex type whose content
+/// was checked, a [`ComplexAttrSummary`] for each complex type an element had,
+/// and a [`PreparedAttrTable`] for each complex type an attribute was looked
+/// up in.
 ///
 /// Nothing is prepared before a run meets the type, so a validator of a large
 /// schema set costs no more to build, and a document pays only for the types
@@ -898,7 +1020,11 @@ fn scan_own_attr_summary(ct_key: ComplexTypeKey, schema_set: &SchemaSet) -> Comp
 /// it back ([`TypePlanPool`], [`RunTypePlans`]).
 #[derive(Default)]
 pub(crate) struct PreparedTypeCache {
-    simple: FastHashMap<SimpleTypeKey, Option<PreparedSimpleType>>,
+    simple: SimpleTypes,
+    /// By complex type: a copy of the entry of `simple` that decides its
+    /// content, or `None` where full validation does. A copy, so that the
+    /// end of an element finds it in one lookup.
+    simple_content: FastHashMap<ComplexTypeKey, Option<PreparedSimpleType>>,
     complex_summary: FastHashMap<ComplexTypeKey, ComplexAttrSummary>,
     complex_attrs: FastHashMap<ComplexTypeKey, Arc<PreparedAttrTable>>,
     empty_attrs: Option<Arc<PreparedAttrTable>>,
@@ -925,7 +1051,10 @@ fn complex_base(ct_key: ComplexTypeKey, schema_set: &SchemaSet) -> Option<Comple
 impl PreparedTypeCache {
     /// Whether nothing has been prepared.
     fn is_empty(&self) -> bool {
-        self.simple.is_empty() && self.complex_summary.is_empty() && self.complex_attrs.is_empty()
+        self.simple.is_empty()
+            && self.simple_content.is_empty()
+            && self.complex_summary.is_empty()
+            && self.complex_attrs.is_empty()
     }
 
     #[inline]
@@ -934,10 +1063,54 @@ impl PreparedTypeCache {
         sk: SimpleTypeKey,
         schema_set: &SchemaSet,
     ) -> Option<&PreparedSimpleType> {
-        self.simple
-            .entry(sk)
-            .or_insert_with(|| PreparedSimpleType::build(sk, schema_set))
-            .as_ref()
+        prepared_simple(&mut self.simple, sk, schema_set)
+    }
+
+    /// The prepared type whose lexical check
+    /// ([`validate_lexical_only`](PreparedSimpleType::validate_lexical_only))
+    /// decides the content of `ct_key`, a complex type with simple content:
+    /// a copy of that of the simple type its content is
+    /// ([`sole_simple_content_type`]).
+    ///
+    /// `None`, for full validation to decide, where that check alone would
+    /// not: a type with other content, a restriction with facets of its own,
+    /// a type with an assertion (it reads the element's value, and is
+    /// evaluated at the element's end), and a simple type that the lexical
+    /// check does not cover.
+    ///
+    /// Kept out of line. Inlined into the end of an element, the lookup made
+    /// every end cost more, that of an element without text too: about 1 %
+    /// more instructions on documents of such elements. The call is paid
+    /// only where an element with text has a complex type.
+    #[inline(never)]
+    pub(crate) fn get_simple_content(
+        &mut self,
+        ct_key: ComplexTypeKey,
+        schema_set: &SchemaSet,
+    ) -> Option<&PreparedSimpleType> {
+        match self.simple_content.entry(ct_key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(slot) => {
+                slot.insert(prepare_simple_content(&mut self.simple, ct_key, schema_set))
+            }
+        }
+        .as_ref()
+    }
+
+    /// The prepared type whose lexical check decides the text of an element
+    /// that `type_key` governs: the simple type itself
+    /// ([`get_simple`](Self::get_simple)), or the simple content of a complex
+    /// type ([`get_simple_content`](Self::get_simple_content)).
+    #[inline]
+    pub(crate) fn get_text_type(
+        &mut self,
+        type_key: TypeKey,
+        schema_set: &SchemaSet,
+    ) -> Option<&PreparedSimpleType> {
+        match type_key {
+            TypeKey::Simple(sk) => self.get_simple(sk, schema_set),
+            TypeKey::Complex(ct_key) => self.get_simple_content(ct_key, schema_set),
+        }
     }
 
     /// The prepared type of `sk` if [`get_simple`](Self::get_simple) was
@@ -1193,6 +1366,15 @@ mod tests {
             .compile()
             .unwrap()
             .into_schema_set()
+    }
+
+    fn complex_type(set: &SchemaSet, name: &str) -> ComplexTypeKey {
+        set.arenas
+            .complex_types
+            .iter()
+            .find(|(_, ct)| ct.name.is_some_and(|n| set.name_table.resolve(n) == name))
+            .map(|(k, _)| k)
+            .unwrap_or_else(|| panic!("no complex type {name}"))
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1934,6 +2116,283 @@ mod tests {
         assert_eq!(pool.idle().len(), MAX_POOLED_TYPE_CACHES);
     }
 
+    /// What is known of the content of a complex type is kept for the next
+    /// run too, also when all that is known is that full validation decides.
+    #[test]
+    fn prepared_simple_content_of_a_run_serves_the_next_run() {
+        let set = compile_xsd(CONTENTS, false);
+        for (name, decided) in [("ext", true), ("ownFacet", false)] {
+            let ct_key = complex_type(&set, name);
+            let pool = TypePlanPool::default();
+            let mut first = RunTypePlans::new(&pool);
+            assert_eq!(first.get_simple_content(ct_key, &set).is_some(), decided);
+            drop(first);
+            assert_eq!(pool.idle().len(), 1, "{name}");
+            let second = RunTypePlans::new(&pool);
+            assert_eq!(second.simple_content[&ct_key].is_some(), decided, "{name}");
+        }
+    }
+
+    /// Complex types with simple content of every shape, and with other
+    /// content.
+    const CONTENTS: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="code">
+        <xs:restriction base="xs:token"><xs:maxLength value="4"/></xs:restriction>
+      </xs:simpleType>
+      <xs:simpleType name="either"><xs:union memberTypes="xs:int xs:token"/></xs:simpleType>
+
+      <xs:complexType name="ext">
+        <xs:simpleContent>
+          <xs:extension base="xs:token"><xs:attribute name="a" type="xs:string"/></xs:extension>
+        </xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extCode">
+        <xs:simpleContent><xs:extension base="code"/></xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extExt">
+        <xs:simpleContent>
+          <xs:extension base="ext"><xs:attribute name="b" type="xs:string"/></xs:extension>
+        </xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="attrsOnly">
+        <xs:simpleContent>
+          <xs:restriction base="extExt"><xs:attribute name="a" type="xs:string" use="required"/></xs:restriction>
+        </xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extAttrsOnly">
+        <xs:simpleContent><xs:extension base="attrsOnly"/></xs:simpleContent>
+      </xs:complexType>
+
+      <xs:complexType name="ownFacet">
+        <xs:simpleContent>
+          <xs:restriction base="ext"><xs:maxLength value="4"/></xs:restriction>
+        </xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="ownWhiteSpace">
+        <xs:simpleContent>
+          <xs:restriction base="extString"><xs:whiteSpace value="collapse"/></xs:restriction>
+        </xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extString">
+        <xs:simpleContent><xs:extension base="xs:string"/></xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extOwnFacet">
+        <xs:simpleContent><xs:extension base="ownFacet"/></xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="attrsOnlyOwnFacet">
+        <xs:simpleContent><xs:restriction base="extOwnFacet"/></xs:simpleContent>
+      </xs:complexType>
+
+      <xs:complexType name="inline">
+        <xs:simpleContent>
+          <xs:restriction base="ext">
+            <xs:simpleType><xs:restriction base="xs:token"><xs:maxLength value="2"/></xs:restriction></xs:simpleType>
+          </xs:restriction>
+        </xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extInline">
+        <xs:simpleContent><xs:extension base="inline"/></xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="inlineOwnFacet">
+        <xs:simpleContent>
+          <xs:restriction base="ext">
+            <xs:simpleType><xs:restriction base="xs:token"><xs:maxLength value="3"/></xs:restriction></xs:simpleType>
+            <xs:minLength value="1"/>
+          </xs:restriction>
+        </xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="mixed" mixed="true">
+        <xs:sequence><xs:element name="e" type="xs:string" minOccurs="0"/></xs:sequence>
+      </xs:complexType>
+      <xs:complexType name="ofMixed">
+        <xs:simpleContent>
+          <xs:restriction base="mixed">
+            <xs:simpleType><xs:restriction base="code"/></xs:simpleType>
+          </xs:restriction>
+        </xs:simpleContent>
+      </xs:complexType>
+
+      <xs:complexType name="extDouble">
+        <xs:simpleContent><xs:extension base="xs:double"/></xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extID">
+        <xs:simpleContent><xs:extension base="xs:ID"/></xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extQName">
+        <xs:simpleContent><xs:extension base="xs:QName"/></xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extList">
+        <xs:simpleContent><xs:extension base="xs:NMTOKENS"/></xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extUnion">
+        <xs:simpleContent><xs:extension base="either"/></xs:simpleContent>
+      </xs:complexType>
+      <xs:complexType name="extAny">
+        <xs:simpleContent><xs:extension base="xs:anySimpleType"/></xs:simpleContent>
+      </xs:complexType>
+
+      <xs:complexType name="empty"><xs:attribute name="a" type="xs:string"/></xs:complexType>
+      <xs:complexType name="elements">
+        <xs:sequence><xs:element name="e" type="xs:string"/></xs:sequence>
+      </xs:complexType>
+    </xs:schema>"#;
+
+    /// The record of a complex type's content is a copy of that of the simple
+    /// type its {content type} has; there is none where the lexical check of
+    /// one simple type does not decide.
+    #[test]
+    fn the_simple_content_of_a_complex_type_is_prepared_as_its_simple_type() {
+        let set = compile_xsd(CONTENTS, false);
+        let builtin = |code| set.get_built_in_simple_type_by_code(code).unwrap();
+        let named = |name: &str| {
+            set.arenas
+                .simple_types
+                .iter()
+                .find(|(_, st)| st.name.is_some_and(|n| set.name_table.resolve(n) == name))
+                .map(|(k, _)| k)
+                .unwrap()
+        };
+        let inline = |name: &str| {
+            let ct_data = &set.arenas.complex_types[complex_type(&set, name)];
+            let Some(TypeKey::Simple(sk)) = ct_data.resolved_simple_content_type else {
+                panic!("{name} has a <simpleType>");
+            };
+            sk
+        };
+        let token = builtin(XmlTypeCode::Token);
+
+        let mut cache = PreparedTypeCache::default();
+        for (name, expected) in [
+            ("ext", token),
+            ("extCode", named("code")),
+            ("extExt", token),
+            ("attrsOnly", token),
+            ("extAttrsOnly", token),
+            ("extString", builtin(XmlTypeCode::String)),
+            ("inline", inline("inline")),
+            ("extInline", inline("inline")),
+            ("ofMixed", inline("ofMixed")),
+        ] {
+            let ct_key = complex_type(&set, name);
+            assert_eq!(
+                sole_simple_content_type(ct_key, &set),
+                Some(expected),
+                "{name}"
+            );
+            assert!(cache.get_simple_content(ct_key, &set).is_some(), "{name}");
+            // What was prepared for the simple type, not prepared again.
+            let content = cache.simple_content[&ct_key].as_ref().unwrap();
+            let simple = cache.simple[&expected].as_ref().unwrap();
+            assert!(Arc::ptr_eq(&content.facets, &simple.facets), "{name}");
+            assert!(content.type_code == simple.type_code, "{name}");
+            assert!(content.effective_ws == simple.effective_ws, "{name}");
+            assert!(
+                content.integer_plan.is_some() == simple.integer_plan.is_some(),
+                "{name}"
+            );
+            assert!(content.lexical_fast_eligible, "{name}");
+        }
+
+        for name in [
+            // Facets of the restriction itself, here or further up.
+            "ownFacet",
+            "ownWhiteSpace",
+            "extOwnFacet",
+            "attrsOnlyOwnFacet",
+            "inlineOwnFacet",
+            // Simple types that the lexical check does not cover.
+            "extDouble",
+            "extID",
+            "extQName",
+            "extList",
+            "extUnion",
+            "extAny",
+            // Other content.
+            "empty",
+            "mixed",
+            "elements",
+        ] {
+            let ct_key = complex_type(&set, name);
+            assert!(cache.get_simple_content(ct_key, &set).is_none(), "{name}");
+            // Asked again, from the record.
+            assert!(cache.simple_content[&ct_key].is_none(), "{name}");
+            assert!(cache.get_simple_content(ct_key, &set).is_none(), "{name}");
+        }
+        let any_type = set.any_type_key();
+        assert!(cache.get_simple_content(any_type, &set).is_none());
+
+        // The two kinds of type an element can have, by one call.
+        for type_key in [
+            TypeKey::Simple(token),
+            TypeKey::Complex(complex_type(&set, "ext")),
+        ] {
+            let prepared = cache.get_text_type(type_key, &set).unwrap();
+            assert!(prepared.type_code == Some(XmlTypeCode::Token));
+            let facets = Arc::clone(&prepared.facets);
+            assert!(Arc::ptr_eq(
+                &facets,
+                &cache.peek_simple(token).unwrap().facets
+            ));
+        }
+    }
+
+    /// A type with an assertion, its own or one of a type it derives from,
+    /// goes through full validation, whether the run evaluates assertions or
+    /// not. An assertion on the simple type of the content does too.
+    #[cfg(feature = "xsd11")]
+    #[test]
+    fn simple_content_with_an_assertion_is_not_prepared() {
+        let set = compile_xsd(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:simpleType name="even">
+                <xs:restriction base="xs:integer"><xs:assertion test="$value mod 2 = 0"/></xs:restriction>
+              </xs:simpleType>
+              <xs:complexType name="plain">
+                <xs:simpleContent><xs:extension base="xs:integer"/></xs:simpleContent>
+              </xs:complexType>
+              <xs:complexType name="asserted">
+                <xs:simpleContent>
+                  <xs:extension base="plain"><xs:assert test="$value ge 0"/></xs:extension>
+                </xs:simpleContent>
+              </xs:complexType>
+              <xs:complexType name="extAsserted">
+                <xs:simpleContent>
+                  <xs:extension base="asserted"><xs:attribute name="a" type="xs:string"/></xs:extension>
+                </xs:simpleContent>
+              </xs:complexType>
+              <xs:complexType name="inlineOfAsserted">
+                <xs:simpleContent>
+                  <xs:restriction base="extAsserted">
+                    <xs:simpleType><xs:restriction base="xs:integer"/></xs:simpleType>
+                  </xs:restriction>
+                </xs:simpleContent>
+              </xs:complexType>
+              <xs:complexType name="extEven">
+                <xs:simpleContent><xs:extension base="even"/></xs:simpleContent>
+              </xs:complexType>
+              <xs:complexType name="ownAssertion">
+                <xs:simpleContent>
+                  <xs:restriction base="plain"><xs:assertion test="$value mod 2 = 0"/></xs:restriction>
+                </xs:simpleContent>
+              </xs:complexType>
+            </xs:schema>"#,
+            true,
+        );
+        let mut cache = PreparedTypeCache::default();
+        let plain = complex_type(&set, "plain");
+        assert!(cache.get_simple_content(plain, &set).is_some());
+        for name in [
+            "asserted",
+            "extAsserted",
+            "inlineOfAsserted",
+            "extEven",
+            "ownAssertion",
+        ] {
+            let ct_key = complex_type(&set, name);
+            assert!(cache.get_simple_content(ct_key, &set).is_none(), "{name}");
+        }
+    }
+
     /// A validator gives the same verdicts and messages in its second run,
     /// which starts with the prepared types of the first, as in its first.
     #[test]
@@ -2328,6 +2787,8 @@ mod tests {
     /// `validate_simple_type`, which prepares nothing: over types of every
     /// built-in type the check covers, with every kind of facet, and a few
     /// thousand values per schema version, most of them near a boundary.
+    /// Each value is also read as the content of a complex type that extends
+    /// the simple type, and of one that restricts that type without a facet.
     #[test]
     fn made_up_values_get_what_validation_without_preparation_gives() {
         use crate::validation::simple::validate_atomic_type_prepared;
@@ -2477,7 +2938,9 @@ mod tests {
         for (index, (base, facets)) in TYPES.iter().enumerate() {
             write!(
                 xsd,
-                r#"<xs:simpleType name="t{index}"><xs:restriction base="{base}">{facets}</xs:restriction></xs:simpleType><xs:element name="e{index}" type="t{index}"/>"#
+                r#"<xs:simpleType name="t{index}"><xs:restriction base="{base}">{facets}</xs:restriction></xs:simpleType><xs:element name="e{index}" type="t{index}"/>
+                <xs:complexType name="x{index}"><xs:simpleContent><xs:extension base="t{index}"><xs:attribute name="a" type="xs:string"/></xs:extension></xs:simpleContent></xs:complexType>
+                <xs:complexType name="r{index}"><xs:simpleContent><xs:restriction base="x{index}"><xs:attribute name="a" type="xs:token"/></xs:restriction></xs:simpleContent></xs:complexType>"#
             )
             .unwrap();
         }
@@ -2491,6 +2954,7 @@ mod tests {
         for &xsd11 in versions {
             let set = compile_xsd(&xsd, xsd11);
             let mut cache = PreparedTypeCache::default();
+            let mut contents = PreparedTypeCache::default();
             let mut rng = Repeatable(0x9E37_79B9_7F4A_7C15);
             let (mut accepted, mut refused, mut left) = (0_u32, 0_u32, 0_u32);
             for (index, (base, facets)) in TYPES.iter().enumerate() {
@@ -2501,6 +2965,10 @@ mod tests {
                     panic!("e{index} has a simple type");
                 };
                 let prep = cache.get_simple(sk, &set).unwrap();
+                let complex = [
+                    complex_type(&set, &format!("x{index}")),
+                    complex_type(&set, &format!("r{index}")),
+                ];
                 for _ in 0..250 {
                     let value = made_up_value(&mut rng);
                     let what = format!("{value:?} as {base} {facets} (xsd11: {xsd11})");
@@ -2524,6 +2992,26 @@ mod tests {
                     let prepared =
                         validate_atomic_type_prepared(&value, sk, prep, &set, None, true, None);
                     assert_eq!(format!("{prepared:?}"), format!("{full:?}"), "{what}");
+
+                    let alone = prep.validate_lexical_only(&value);
+                    for ct_key in complex {
+                        let content = contents
+                            .get_simple_content(ct_key, &set)
+                            .and_then(|prep| prep.validate_lexical_only(&value));
+                        assert_eq!(format!("{content:?}"), format!("{alone:?}"), "{what}");
+                        let full = validate_simple_type(&value, TypeKey::Complex(ct_key), &set);
+                        match (content, full) {
+                            (None, _) | (Some(Ok(())), Ok(_)) => {}
+                            (Some(Err(error)), Err(full)) => assert_eq!(
+                                (error.constraint, &error.message),
+                                (full.constraint, &full.message),
+                                "content: {what}"
+                            ),
+                            (content, full) => {
+                                panic!("content: {what}: {content:?} by its form, {full:?} in full")
+                            }
+                        }
+                    }
                 }
             }
             // Each of the three answers is exercised.

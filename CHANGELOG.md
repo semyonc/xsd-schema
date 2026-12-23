@@ -515,11 +515,20 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   `default`. A value of `xs:string`, `xs:normalizedString`, `xs:token`,
   `xs:boolean`, `xs:date`, `xs:decimal` or an integer type, or of a type
   restricting one of them, is then checked in its lexical form, facets
-  included, and what that check does not decide is validated as before. 0.4.0
-  did this for strings and numbers, and only with `BUILD_PSVI_TYPED_VALUES`
+  included, and what that check does not decide is validated as before. So is
+  the content of an element whose type is a complex type with simple content,
+  where one of these simple types decides that content: the complex type
+  extends it, or restricts such a complex type without facets of its own, and,
+  under XSD 1.1, neither it nor a type it derives from has an assertion. On a
+  UBL 2.1 invoice of 1,000 lines, where most elements with text have such a
+  type, the drivers that take no handler execute about a fifth fewer
+  instructions for it, and the handler-driven ones about a seventh fewer with
+  a handler that takes no values. 0.4.0 did this for strings and numbers, for
+  an element of a simple type, and only with `BUILD_PSVI_TYPED_VALUES`
   cleared. With that flag cleared, a caller that does take values gets `None`
-  for more of them than in 0.4.0: for `xs:boolean` and `xs:date`, and for
-  integers of more than 28 digits that fit 128 bits. Every verdict and every
+  for more of them than in 0.4.0: for `xs:boolean` and `xs:date`, for
+  integers of more than 28 digits that fit 128 bits, and for the content of
+  such a complex type, whose value 0.4.0 always built. Every verdict and every
   diagnostic is the same; the tests compare the prepared tables with the
   walks, and the lexical check with validation that prepares nothing, over
   hand-written types and made-up values
@@ -537,9 +546,10 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   it, and, under XSD 1.1, it is not inheritable, the element's type does not
   wait for a type alternative and no assertion is evaluated over it. And at
   `<e>text</e>` it validates the text and ends the element in one step: text
-  that is the whole content of an element of a simple type is checked where
-  the driver has it, in the input itself for a document in memory, and is not
-  copied.
+  that is the whole content of an element of a simple type, or of a complex
+  type with simple content that the entry above has checked in its lexical
+  form, is checked where the driver has it, in the input itself for a
+  document in memory, and is not copied.
 
   All the streaming drivers, the handler-driven ones included, keep the id of
   a namespace name with its binding and find the id of a local name in a cache
@@ -583,7 +593,7 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   element does nothing for identity constraints while none is active. A
   process that validates a document of 100,000 nested elements once takes
   48.6 MB at its highest instead of 96.6 MB, and the document takes 15.3 ms
-  instead of 26.6 ms. On macOS a process that validates several documents
+  instead of 26.7 ms. On macOS a process that validates several documents
   nested deeper than some 10,000 levels shows more than it did, 157 MB after
   four of 100,000 levels instead of 97 MB: the stack of open elements is one
   block that grows with the depth, and the system allocator keeps the blocks
@@ -600,34 +610,38 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   build, alternating, over a valid document in memory
   (`drive_quick_xml_bytes`), with one validator for all documents of a run;
   instructions are per document. An NF-e 4.00 document of 990 items (762 KB)
-  takes 12.7 ms instead of 30.4 ms (218 million instructions instead of 534
-  million), and one of 10 items 173 µs instead of 396 µs. A UBL 2.1 invoice of
-  1,000 lines (1.88 MB) takes 12.8 ms instead of 22.2 ms (218 million
+  takes 12.7 ms instead of 30.2 ms (218 million instructions instead of 534
+  million), and one of 10 items 173 µs instead of 395 µs. A UBL 2.1 invoice of
+  1,000 lines (1.88 MB) takes 9.5 ms instead of 22.2 ms (169 million
   instructions instead of 383 million), a FatturaPA 1.2 invoice of 1,000 lines
-  2.13 ms instead of 3.53 ms (40.6 million instead of 67.7 million), and the
+  2.14 ms instead of 3.53 ms (40.6 million instead of 67.8 million), and the
   README's catalog of 100,000 records (15.56 MB) 104 ms instead of 221 ms
   (2.03 billion instead of 4.20 billion). With the first three entries alone
-  the four take 13.2 ms, 13.5 ms, 2.30 ms and 116 ms. Entry by entry, in
+  the four take 13.3 ms, 10.1 ms, 2.31 ms and 116 ms. Entry by entry, in
   million instructions per document from 0.4.0 on: NF-e 534, 298, 262, 233 and
-  218; UBL 383, 352, 316, 236 and 218; FatturaPA 67.7, 64.0, 53.2, 44.7 and
-  40.6; the catalog 4,200, 3,942, 2,952, 2,320 and 2,031. The content models
-  give most of the gain on NF-e, whose models are large, and the other three
-  entries most of it on the other three documents. The handler-driven drivers
-  gain less from the third entry: on the NF-e, UBL and catalog documents they
-  execute 4 to 9 % fewer instructions than with the first two entries alone,
-  with a handler that does nothing, and the drivers that take no handler 10
-  to 25 % fewer. The fourth entry gives every streaming driver 5 to 12 %
-  fewer on the four documents, with a handler or without. The gain of the
-  content models grows with the number of names a model offers at once:
-  65,536 children of a repeated choice take 8.5 ms instead of 30.1 ms for 64
-  names and 9.7 ms instead of 97.9 ms for 300, and as many children in
-  records of 300 optional elements 12.6 ms instead of 54.9 ms.
+  218; FatturaPA 67.8, 64.0, 53.2, 44.7 and 40.6; the catalog 4,200, 3,942,
+  2,952, 2,320 and 2,030. UBL went 383, 352, 316, 236 and 218 before the
+  content of a complex type with simple content was checked in its lexical
+  form, and that check, which the second and third entries describe, takes
+  the last two figures to 187 and 169. The content models give most of the
+  gain on NF-e, whose models are large, and the other three entries most of
+  it on the other three documents. The handler-driven drivers gain less from
+  the third entry: on the NF-e, UBL and catalog documents they execute 4 to
+  9 % fewer instructions than with the first two entries alone, with a
+  handler that does nothing, and the drivers that take no handler 10 to 25 %
+  fewer (UBL without the check of such content). The fourth entry gives
+  every streaming driver 5 to 13 % fewer on the four documents, with a
+  handler or without. The gain of the content models grows with the number
+  of names a model offers at once: 65,536 children of a repeated choice take
+  8.4 ms instead of 30.0 ms for 64 names and 9.7 ms instead of 98.7 ms for
+  300, and as many children in records of 300 optional elements 12.4 ms
+  instead of 54.8 ms.
 
   One thing costs more, for the content models. `SchemaValidator::new`
   executes 3 to 5 % more instructions, so a document that gets a validator of
   its own gains less: with the validator made for each document, the NF-e
-  document of 10 items takes 526 µs instead of 704 µs, and the UBL 2.1 example
-  invoice (19.6 KB) 835 µs instead of 889 µs.
+  document of 10 items takes 526 µs instead of 706 µs, and the UBL 2.1 example
+  invoice (19.6 KB) 803 µs instead of 892 µs.
 - XPath: `|`, `intersect` and `except` sort their operands once and decide
   membership in one merge pass, instead of testing every node against every
   node already taken. `count(//row | //cell)` over a document of 600,000 nodes

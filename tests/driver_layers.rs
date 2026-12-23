@@ -24,14 +24,16 @@
 //! valid and invalid values of each kind of type, `fixed` and `default`
 //! values, IDs and IDREFs, fields of identity constraints on attributes and
 //! on element text, mixed, empty and simple content, elements and attributes
-//! a lax wildcard takes, and content out of order.
+//! a lax wildcard takes, and content out of order. A second set of documents
+//! holds leaf elements whose type is a complex type with simple content, made
+//! in each of the ways there are; a list of such leaves states the verdict too.
 
 use std::convert::Infallible;
 
 use xsd_schema::validation::{
     drive_quick_xml, drive_quick_xml_bytes, drive_quick_xml_with, drive_quick_xml_with_bytes,
-    CollectingValidationSink, DriveOutcome, NoopHandler, SchemaValidator, ValidationEventHandler,
-    ValidationFlags,
+    CollectingValidationSink, DriveOutcome, EndElementInfo, EndElementValues, NoopHandler,
+    SchemaValidator, ValidationEventHandler, ValidationFlags,
 };
 use xsd_schema::{SchemaSet, SchemaSetBuilder, XsdVersion};
 
@@ -1379,4 +1381,871 @@ fn layer_1_reports_what_layer_2_reports_where_xpath_reads_the_document() {
         "no cvc-datatype-valid among {:?}",
         tally.constraints
     );
+}
+
+/// Elements whose type is a complex type with simple content, of every way to
+/// make one.
+const LEAVES: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:simpleType name="Amount">
+    <xs:restriction base="xs:decimal">
+      <xs:totalDigits value="8"/><xs:fractionDigits value="2"/><xs:minInclusive value="-100"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="Code">
+    <xs:restriction base="xs:token">
+      <xs:pattern value="[A-Z][A-Za-z0-9 ]{0,7}"/><xs:maxLength value="6"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="Either"><xs:union memberTypes="xs:int xs:date"/></xs:simpleType>
+
+  <!-- An extension of a built-in type, and of types with facets. -->
+  <xs:complexType name="Money">
+    <xs:simpleContent>
+      <xs:extension base="xs:decimal">
+        <xs:attribute name="cur" type="xs:token" use="required"/>
+        <xs:attribute name="v" type="xs:int" default="1"/>
+      </xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Priced">
+    <xs:simpleContent>
+      <xs:extension base="Amount"><xs:attribute name="cur" type="xs:token"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Coded">
+    <xs:simpleContent>
+      <xs:extension base="Code"><xs:attribute name="list" type="xs:string" fixed="L"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Text">
+    <xs:simpleContent>
+      <xs:extension base="xs:string"><xs:attribute name="cur" type="xs:token"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <!-- Restrictions: facets of their own, attributes only, an inline type. -->
+  <xs:complexType name="Short">
+    <xs:simpleContent>
+      <xs:restriction base="Money"><xs:totalDigits value="4"/><xs:maxInclusive value="500"/></xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="ShortNoted">
+    <xs:simpleContent>
+      <xs:extension base="Short"><xs:attribute name="note" type="xs:string"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Trimmed">
+    <xs:simpleContent>
+      <xs:restriction base="Text"><xs:maxLength value="3"/><xs:whiteSpace value="collapse"/></xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="MoneyV">
+    <xs:simpleContent>
+      <xs:restriction base="Money"><xs:attribute name="v" type="xs:int" use="required"/></xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Listed">
+    <xs:simpleContent>
+      <xs:restriction base="Text">
+        <xs:simpleType>
+          <xs:restriction base="xs:string"><xs:enumeration value="red"/><xs:enumeration value="dark blue"/></xs:restriction>
+        </xs:simpleType>
+      </xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Tokened">
+    <xs:simpleContent>
+      <xs:restriction base="Text"><xs:simpleType><xs:restriction base="xs:token"/></xs:simpleType></xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Loose" mixed="true">
+    <xs:sequence><xs:element name="i" type="xs:int" minOccurs="0"/></xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="Tight">
+    <xs:simpleContent>
+      <xs:restriction base="Loose"><xs:simpleType><xs:restriction base="Code"/></xs:simpleType></xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Never" abstract="true">
+    <xs:simpleContent><xs:extension base="Money"/></xs:simpleContent>
+  </xs:complexType>
+  <!-- Contents that need the value, or a member or an item type. -->
+  <xs:complexType name="Number">
+    <xs:simpleContent>
+      <xs:extension base="xs:integer"><xs:attribute name="g" type="xs:token"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Named">
+    <xs:simpleContent>
+      <xs:extension base="xs:token"><xs:attribute name="id" type="xs:ID"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Pointer">
+    <xs:simpleContent>
+      <xs:extension base="xs:IDREF"><xs:attribute name="g" type="xs:token"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Identified">
+    <xs:simpleContent>
+      <xs:extension base="xs:ID"><xs:attribute name="g" type="xs:token"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Double">
+    <xs:simpleContent>
+      <xs:extension base="xs:double"><xs:attribute name="g" type="xs:token"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="OneOf">
+    <xs:simpleContent>
+      <xs:extension base="Either"><xs:attribute name="g" type="xs:token"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+
+  <xs:element name="money" type="Money"/>
+  <xs:element name="priced" type="Priced"/>
+  <xs:element name="coded" type="Coded"/>
+  <xs:element name="text" type="Text"/>
+  <xs:element name="short" type="Short"/>
+  <xs:element name="noted" type="ShortNoted"/>
+  <xs:element name="trimmed" type="Trimmed"/>
+  <xs:element name="moneyV" type="MoneyV"/>
+  <xs:element name="listed" type="Listed"/>
+  <xs:element name="tight" type="Tight"/>
+  <xs:element name="double" type="Double"/>
+  <xs:element name="oneOf" type="OneOf"/>
+  <xs:element name="fixed" type="Priced" fixed="1.5"/>
+  <xs:element name="fixedText" type="Text" fixed="F X"/>
+  <xs:element name="dflt" type="Coded" default="Abc"/>
+  <xs:element name="fixedSpaces" type="Text" fixed="a  b"/>
+  <xs:element name="dfltSpaces" type="Text" default="a  b"/>
+  <xs:element name="none" type="Priced" nillable="true"/>
+  <xs:element name="n" type="Number"/>
+  <xs:element name="ref" type="Number"/>
+  <xs:element name="named" type="Named"/>
+  <xs:element name="pointer" type="Pointer"/>
+  <xs:element name="identified" type="Identified"/>
+  <!-- The constraint's element is the leaf its field selects. -->
+  <xs:element name="own" type="Number">
+    <xs:key name="kOwn"><xs:selector xpath="."/><xs:field xpath="."/><xs:field xpath="@g"/></xs:key>
+  </xs:element>
+  <xs:element name="doc">
+    <xs:complexType>
+      <xs:choice minOccurs="0" maxOccurs="unbounded">
+        <xs:element ref="money"/><xs:element ref="priced"/><xs:element ref="coded"/>
+        <xs:element ref="text"/><xs:element ref="short"/><xs:element ref="noted"/>
+        <xs:element ref="trimmed"/><xs:element ref="moneyV"/><xs:element ref="listed"/>
+        <xs:element ref="tight"/><xs:element ref="double"/><xs:element ref="oneOf"/>
+        <xs:element ref="fixed"/><xs:element ref="fixedText"/><xs:element ref="dflt"/>
+        <xs:element ref="fixedSpaces"/><xs:element ref="dfltSpaces"/>
+        <xs:element ref="none"/><xs:element ref="n"/><xs:element ref="ref"/>
+        <xs:element ref="named"/><xs:element ref="pointer"/><xs:element ref="identified"/>
+        <xs:element ref="own"/>
+      </xs:choice>
+    </xs:complexType>
+    <xs:key name="kN"><xs:selector xpath="n"/><xs:field xpath="."/></xs:key>
+    <xs:keyref name="rN" refer="kN"><xs:selector xpath="ref"/><xs:field xpath="."/></xs:keyref>
+    <xs:unique name="uCoded"><xs:selector xpath="coded|tight"/><xs:field xpath="."/></xs:unique>
+  </xs:element>
+</xs:schema>"#;
+
+fn single_schema(version: XsdVersion, xsd: &str) -> SchemaSet {
+    SchemaSetBuilder::with_version(version)
+        .add_source(xsd, "file:///leaves.xsd")
+        .expect("the schema is accepted")
+        .compile()
+        .expect("the schema compiles")
+        .into_schema_set()
+}
+
+/// Drives each document every way: all must agree, and must find it valid
+/// (`""`) or report this constraint first.
+fn check_verdicts(
+    label: &str,
+    schema_set: &SchemaSet,
+    extra: ValidationFlags,
+    cases: &[(&str, &str)],
+) {
+    for (document, constraint) in cases {
+        // Declared here, to keep the cases short.
+        let name_end = document.find([' ', '>', '/']).expect("a start tag");
+        let (start, rest) = document.split_at(name_end);
+        let document = format!("{start} xmlns:xsi=\"{XSI}\"{rest}");
+        compare_all(label, schema_set, extra, &[document.clone().into_bytes()]);
+        let flags = ValidationFlags::default() | extra;
+        let seen = drive(schema_set, flags, document.as_bytes(), Way::Stream);
+        let as_expected = match seen.errors.first() {
+            None => constraint.is_empty() && seen.outcome.starts_with("Some(Valid)"),
+            Some(error) => {
+                !constraint.is_empty()
+                    && seen.outcome.starts_with("Some(Invalid)")
+                    && error.contains(&format!("constraint: \"{constraint}\""))
+            }
+        };
+        assert!(
+            as_expected,
+            "{label}: expected {constraint:?}, got {seen:?} for\n{document}"
+        );
+    }
+}
+
+/// Every way to make simple content, with a value that it takes and one that
+/// it does not, and everything else that can decide about such an element.
+#[test]
+fn a_leaf_with_simple_content_gets_the_verdict_of_its_content_type() {
+    let leaves = [
+        // An extension of a built-in type: the value, and the attributes.
+        ("<money cur='E'>1.50</money>", ""),
+        ("<money cur='E'> 1.50\n</money>", ""),
+        ("<money cur='E'>1.5O</money>", "cvc-datatype-valid"),
+        ("<money cur='E'></money>", "cvc-datatype-valid"),
+        ("<money cur='E'/>", "cvc-datatype-valid"),
+        ("<money cur='E'>1<!--c-->.5</money>", ""),
+        ("<money cur='E'>1<!--c-->.5.</money>", "cvc-datatype-valid"),
+        ("<money>1.50</money>", "cvc-complex-type.4"),
+        ("<money cur='E' v='x'>1.50</money>", "cvc-datatype-valid"),
+        (
+            "<money cur='E' w='x'>1.50</money>",
+            "cvc-complex-type.3.2.2",
+        ),
+        // Of a type with facets.
+        ("<priced>-100</priced>", ""),
+        ("<priced>-100.01</priced>", "cvc-minInclusive-valid"),
+        ("<priced>1.234</priced>", "cvc-fractionDigits-valid"),
+        ("<coded>  Ab  </coded>", ""),
+        ("<coded>ab</coded>", "cvc-pattern-valid"),
+        ("<coded>ABCDEFG</coded>", "cvc-maxLength-valid"),
+        ("<coded/>", "cvc-pattern-valid"),
+        // A restriction with facets of its own, and what derives from it:
+        // valid for the type below, not for this one.
+        ("<short cur='E'>500</short>", ""),
+        ("<short cur='E'>12345</short>", "cvc-totalDigits-valid"),
+        ("<short cur='E'>501</short>", "cvc-maxInclusive-valid"),
+        ("<noted cur='E'>500</noted>", ""),
+        ("<noted cur='E'>501</noted>", "cvc-maxInclusive-valid"),
+        ("<text>abcd</text>", ""),
+        ("<trimmed>  a  b </trimmed>", ""),
+        ("<trimmed>abcd</trimmed>", "cvc-maxLength-valid"),
+        // A restriction of the attributes only.
+        ("<moneyV cur='E' v='2'>1.50</moneyV>", ""),
+        ("<moneyV cur='E' v='2'>x</moneyV>", "cvc-datatype-valid"),
+        ("<moneyV cur='E'>1.50</moneyV>", "cvc-complex-type.4"),
+        // A restriction to an inline type, of simple and of mixed content.
+        ("<listed>dark blue</listed>", ""),
+        ("<listed>blue</listed>", "cvc-enumeration-valid"),
+        ("<tight>Ab</tight>", ""),
+        ("<tight>ab</tight>", "cvc-pattern-valid"),
+        // Contents that the lexical form does not decide.
+        ("<double>1e3</double>", ""),
+        ("<double>1e</double>", "cvc-datatype-valid"),
+        ("<oneOf>2024-02-29</oneOf>", ""),
+        ("<oneOf>2024-02-30</oneOf>", "cvc-simple-type"),
+        // A fixed value is compared by value, a default stands for nothing.
+        ("<fixed>1.50</fixed>", ""),
+        ("<fixed>1.6</fixed>", "cvc-elt.5.2.2"),
+        ("<fixed/>", ""),
+        ("<fixedText>F X</fixedText>", ""),
+        ("<fixedText>F  X</fixedText>", "cvc-elt.5.2.2"),
+        ("<dflt/>", ""),
+        ("<dflt></dflt>", ""),
+        ("<dflt><!--c--></dflt>", ""),
+        ("<dflt> </dflt>", "cvc-pattern-valid"),
+        ("<dflt>B</dflt>", ""),
+        ("<dflt>b</dflt>", "cvc-pattern-valid"),
+        ("<fixedSpaces>a  b</fixedSpaces>", ""),
+        ("<dfltSpaces/>", ""),
+        ("<dfltSpaces xsi:type='Tokened'/>", "cvc-elt.5.1.1"),
+        ("<dfltSpaces xsi:type='Tokened'>a  b</dfltSpaces>", ""),
+        // A nilled element has no content.
+        ("<none xsi:nil='true' cur='E'/>", ""),
+        ("<none xsi:nil='true' cur='E'></none>", ""),
+        ("<none xsi:nil='true'>1.5</none>", "cvc-elt.3.2.1"),
+        ("<none xsi:nil='false'>1.5</none>", ""),
+        ("<none xsi:nil='false'>x</none>", "cvc-datatype-valid"),
+        ("<none xsi:nil='false'/>", "cvc-datatype-valid"),
+        ("<money cur='E' xsi:nil='true'/>", "cvc-elt.3.1"),
+        // The type is the one that `xsi:type` names.
+        ("<money cur='E' xsi:type='Short'>500</money>", ""),
+        (
+            "<money cur='E' xsi:type='Short'>501</money>",
+            "cvc-maxInclusive-valid",
+        ),
+        (
+            "<money cur='E' xsi:type='MoneyV'>1.5</money>",
+            "cvc-complex-type.4",
+        ),
+        ("<money cur='E' v='1' xsi:type='MoneyV'>1.5</money>", ""),
+        ("<money cur='E' xsi:type='Never'>1.5</money>", "cvc-type.2"),
+        (
+            "<text xsi:type='Trimmed'>abcd</text>",
+            "cvc-maxLength-valid",
+        ),
+        ("<text xsi:type='Listed'>red</text>", ""),
+        (
+            "<text xsi:type='Listed'>abc</text>",
+            "cvc-enumeration-valid",
+        ),
+        // An element among the text.
+        ("<money cur='E'><b/>1</money>", "cvc-complex-type.2.4"),
+        ("<money cur='E'>1<b/></money>", "cvc-complex-type.2.4"),
+        // IDs and IDREFs, in the content and beside it.
+        ("<named id='a'>x</named>", ""),
+        ("<named id='1'>x</named>", "cvc-datatype-valid"),
+        ("<identified>a</identified>", ""),
+        ("<pointer>a</pointer>", "cvc-id.1"),
+        // A constraint of the leaf itself.
+        ("<own g='a'>1</own>", ""),
+        ("<own>1</own>", "cvc-identity-constraint.4.2.1"),
+    ];
+    let documents = [
+        // Fields are compared by value.
+        ("<doc><n>1</n><n>2</n><ref>01</ref><ref>+2</ref></doc>", ""),
+        (
+            "<doc><n>1</n><n>01</n></doc>",
+            "cvc-identity-constraint.4.2.2",
+        ),
+        (
+            "<doc><n g='a'>1</n><ref>2</ref></doc>",
+            "cvc-identity-constraint.4.3",
+        ),
+        (
+            "<doc><coded>A b</coded><tight>  A  b </tight></doc>",
+            "cvc-identity-constraint.4.2.2",
+        ),
+        ("<doc><own g='a'>1</own><own g='a'>1</own></doc>", ""),
+        ("<doc><named id='a'>x</named><pointer>a</pointer></doc>", ""),
+        (
+            "<doc><named id='a'>x</named><named id='a'>x</named></doc>",
+            "cvc-id.2",
+        ),
+        (
+            "<doc><named id='a'>x</named><identified>a</identified></doc>",
+            "cvc-id.2",
+        ),
+        (
+            "<doc><named id='a'>x</named><pointer>b</pointer></doc>",
+            "cvc-id.1",
+        ),
+    ];
+    for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
+        let label = format!("{version:?}");
+        let schema_set = single_schema(version, LEAVES);
+        let check = |cases: &[(&str, &str)]| {
+            check_verdicts(&label, &schema_set, ValidationFlags::empty(), cases);
+        };
+        // The leaf as the root, and under a parent.
+        check(&leaves);
+        for (leaf, constraint) in leaves {
+            check(&[(&format!("<doc>{leaf}</doc>"), constraint)]);
+        }
+        check(&documents);
+        // The value that the type named by `xsi:type` reads in the text is
+        // compared with the value of the declaration, which its own type
+        // reads (Structures 1.1 §3.3.4.3 clause 5.2.2.2.2).
+        if version == XsdVersion::V1_1 {
+            check(&[(
+                "<fixedSpaces xsi:type='Tokened'>a  b</fixedSpaces>",
+                "cvc-elt.5.2.2",
+            )]);
+        }
+    }
+}
+
+/// A handler that keeps the normalized value of each element, and whether it
+/// came with a typed value.
+struct KeepsValues(Vec<(Option<String>, bool)>);
+
+impl ValidationEventHandler for KeepsValues {
+    type Error = Infallible;
+    fn wants_typed_values(&self) -> bool {
+        true
+    }
+    fn after_end_element_values(
+        &mut self,
+        _: &EndElementInfo,
+        values: EndElementValues<'_>,
+        _: usize,
+    ) -> Result<(), Infallible> {
+        self.0.push((
+            values.normalized_value.map(str::to_string),
+            values.typed_value.is_some(),
+        ));
+        Ok(())
+    }
+}
+
+/// A handler that takes the values gets those of such a leaf as long as the
+/// run retains them, whatever a drive without one checks by its form alone.
+#[test]
+fn a_handler_gets_the_value_of_a_leaf_with_simple_content() {
+    let leaves = [
+        ("<money cur='E'> 1.50 </money>", Some("1.50")),
+        ("<priced>7</priced>", Some("7")),
+        ("<coded>  A  b </coded>", Some("A b")),
+        ("<text>  a </text>", Some("  a ")),
+        ("<short cur='E'>500</short>", Some("500")),
+        ("<moneyV cur='E' v='2'>1.50</moneyV>", Some("1.50")),
+        ("<listed>dark blue</listed>", Some("dark blue")),
+        ("<tight> Ab </tight>", Some("Ab")),
+        ("<fixed>1.50</fixed>", Some("1.50")),
+        ("<dflt/>", Some("Abc")),
+        ("<money cur='E'>x</money>", None),
+    ];
+    for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
+        let schema_set = single_schema(version, LEAVES);
+        let validator = SchemaValidator::new(&schema_set, ValidationFlags::default());
+        for (leaf, value) in leaves {
+            let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+            let mut runtime = validator.start_run(CollectingValidationSink {
+                errors: &mut errors,
+                warnings: &mut warnings,
+            });
+            let mut handler = KeepsValues(Vec::new());
+            drive_quick_xml_with_bytes(leaf.as_bytes(), &mut runtime, &schema_set, &mut handler)
+                .expect("well-formed");
+            assert_eq!(
+                handler.0,
+                [(value.map(str::to_string), value.is_some())],
+                "{version:?}: {leaf}"
+            );
+        }
+    }
+}
+
+/// One leaf of [`LEAVES`], with whatever attributes and text.
+fn leaf_with_simple_content(writer: &mut Writer<'_>, bad: u64) -> String {
+    let (name, kind) = [
+        ("money", "decimal"),
+        ("money", "decimal"),
+        ("priced", "Amount"),
+        ("coded", "Code"),
+        ("text", "string"),
+        ("short", "Amount"),
+        ("noted", "decimal"),
+        ("trimmed", "Colour"),
+        ("moneyV", "int"),
+        ("listed", "Colour"),
+        ("tight", "Code"),
+        ("double", "double"),
+        ("oneOf", "date"),
+        ("fixed", "Amount"),
+        ("fixedText", "Colour"),
+        ("dflt", "Code"),
+        ("none", "Amount"),
+        ("n", "integer"),
+        ("ref", "integer"),
+        ("named", "token"),
+        ("pointer", "ID"),
+        ("identified", "ID"),
+        ("own", "integer"),
+    ][writer.rng.below(23)];
+    let mut on = String::new();
+    let attributes: &[(&str, &str, u64)] = match name {
+        "money" | "short" | "noted" => &[("cur", "token", 95), ("v", "int", 25)],
+        "moneyV" => &[("cur", "token", 97), ("v", "int", 95)],
+        "coded" | "dflt" => &[("list", "Kept", 4)],
+        "named" => &[("id", "ID", 40)],
+        "own" => &[("g", "token", 90)],
+        "n" | "ref" | "double" | "oneOf" | "pointer" | "identified" => &[("g", "token", 30)],
+        _ => &[("cur", "token", 30)],
+    };
+    for (attribute, kind, percent) in attributes {
+        if writer.rng.chance(*percent) {
+            let value = writer.literal(kind, bad);
+            on.push_str(&format!(" {attribute}={}", writer.quoted(value)));
+        }
+    }
+    if writer.rng.chance(12) {
+        let type_name = match name {
+            "money" => writer
+                .rng
+                .pick(&["Short", "MoneyV", "Money", "ShortNoted", "Never"]),
+            "text" => writer.rng.pick(&["Trimmed", "Listed", "Text"]),
+            _ => writer.rng.pick(&["Priced", "xs:decimal", "Nope"]),
+        };
+        on.push_str(&format!(" xsi:type=\"{type_name}\""));
+    }
+    if writer.rng.chance(if name == "none" { 40 } else { 1 }) {
+        let nil = writer.rng.pick(&["true", "true", "1", "false", "bogus"]);
+        on.push_str(&format!(" xsi:nil=\"{nil}\""));
+        if writer.rng.chance(60) {
+            return format!("<{name}{on}/>");
+        }
+    }
+    let roll = writer.rng.below(100);
+    if (name == "short" || name == "noted") && roll < 50 {
+        let value = writer.rng.pick(&["500", "0.5", " 1 ", "501", "12345"]);
+        return format!("<{name}{on}>{}</{name}>", writer.text(value));
+    }
+    if name == "fixed" && roll < 70 {
+        let value = writer.rng.pick(&["1.5", "1.50", " +1.5 ", ""]);
+        return format!("<{name}{on}>{}</{name}>", writer.text(value));
+    }
+    if name == "fixedText" && roll < 70 {
+        return format!("<{name}{on}>{}</{name}>", writer.text("F X"));
+    }
+    if name == "dflt" && roll < 40 {
+        let body = writer.rng.pick(&["", "<!--c-->", "<![CDATA[]]>", " "]);
+        return format!("<{name}{on}>{body}</{name}>");
+    }
+    if (name == "n" && roll < 85) || (name == "ref" && roll < 70) {
+        // Numbers that meet: keys, duplicates and references to them.
+        let value = writer.rng.below(if name == "n" { 400 } else { 40 });
+        return format!("<{name}{on}>{value}</{name}>");
+    }
+    if roll < 2 {
+        let value = writer.literal(kind, bad);
+        let text = writer.text(value);
+        return format!(
+            "<{name}{on}>{text}<b/>{}</{name}>",
+            writer.rng.pick(&["", "1"])
+        );
+    }
+    writer.leaf(name, kind, "", bad, &on)
+}
+
+/// Documents of up to eight leaves; `around` gives the start tag and the end
+/// tag, `leaf` writes one of them, with invalid values so many times in a
+/// hundred.
+fn documents_of_leaves(
+    count: usize,
+    seed: u64,
+    around: impl Fn(&mut Rng) -> (String, String),
+    leaf: impl Fn(&mut Writer<'_>, u64) -> String,
+) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|index| {
+            let mut rng = Rng(seed.wrapping_mul(1_000_003).wrapping_add(index as u64));
+            let (mut document, end) = around(&mut rng);
+            let bad = [0, 0, 10, 30][rng.below(4)];
+            let leaves = 1 + rng.below(8);
+            let indent = rng.pick(&["", "\n  "]);
+            let mut writer = Writer {
+                rng: &mut rng,
+                index,
+                xml11: false,
+                style: "default",
+                xsi_at: "root",
+                xsi_prefix: "xsi",
+                other_at_root: false,
+                indent,
+                ids: Vec::new(),
+            };
+            for _ in 0..leaves {
+                document.push_str(writer.indent);
+                document.push_str(&leaf(&mut writer, bad));
+            }
+            document.push_str(&end);
+            document.into_bytes()
+        })
+        .collect()
+}
+
+/// The leaves of [`LEAVES`] in made-up documents: every spelling of their
+/// text, several to a document, with the fields and the IDs of all of them.
+#[test]
+fn layer_1_reports_what_layer_2_reports_of_leaves_with_simple_content() {
+    let documents = documents_of_leaves(
+        600,
+        3,
+        |_| {
+            let start =
+                format!("<doc xmlns:xsi=\"{XSI}\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">");
+            (start, "</doc>".to_string())
+        },
+        leaf_with_simple_content,
+    );
+    for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
+        let schema_set = single_schema(version, LEAVES);
+        let label = format!("{version:?}");
+        let tally = compare_all(&label, &schema_set, ValidationFlags::empty(), &documents);
+        assert!(tally.valid >= 60, "{label}: {} valid", tally.valid);
+        assert!(
+            tally.with_errors >= 200,
+            "{label}: {} with errors",
+            tally.with_errors
+        );
+        for code in [
+            "cvc-complex-type.2.4",
+            "cvc-complex-type.4",
+            "cvc-datatype-valid",
+            "cvc-elt.3.2.1",
+            "cvc-elt.5.2.2",
+            "cvc-enumeration-valid",
+            "cvc-fractionDigits-valid",
+            "cvc-id.1",
+            "cvc-id.2",
+            "cvc-identity-constraint.4.2.1",
+            "cvc-identity-constraint.4.2.2",
+            "cvc-identity-constraint.4.3",
+            "cvc-maxInclusive-valid",
+            "cvc-maxLength-valid",
+            "cvc-pattern-valid",
+            "cvc-totalDigits-valid",
+            "cvc-type.2",
+        ] {
+            assert!(
+                tally.constraints.contains(code),
+                "{label}: no {code} among {:?}",
+                tally.constraints
+            );
+        }
+    }
+}
+
+/// Under XSD 1.1: assertions of the leaf's type, of a type it derives from
+/// and of its parent, which read the value, and type alternatives, which
+/// decide what the content is.
+#[cfg(feature = "xsd11")]
+#[test]
+fn a_leaf_with_simple_content_gets_its_verdict_where_xpath_reads_the_document() {
+    const XSD: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:attribute name="unit" type="xs:token" inheritable="true"/>
+  <xs:complexType name="Number">
+    <xs:simpleContent>
+      <xs:extension base="xs:integer"><xs:attribute name="k" type="xs:token"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <!-- An assertion of the type; one that is inherited; one that is a facet. -->
+  <xs:complexType name="Even">
+    <xs:simpleContent>
+      <xs:extension base="Number"><xs:assert test="$value mod 2 = 0"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="EvenNoted">
+    <xs:simpleContent>
+      <xs:extension base="Even"><xs:attribute name="note" type="xs:string"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="EvenKeyed">
+    <xs:simpleContent>
+      <xs:restriction base="Even"><xs:attribute name="k" type="xs:token" use="required"/></xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="NotThirteen">
+    <xs:simpleContent>
+      <xs:restriction base="Number"><xs:assertion test="$value ne 13"/></xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:simpleType name="Odd">
+    <xs:restriction base="xs:integer"><xs:assertion test="$value mod 2 = 1"/></xs:restriction>
+  </xs:simpleType>
+  <xs:complexType name="OddNoted">
+    <xs:simpleContent>
+      <xs:extension base="Odd"><xs:attribute name="note" type="xs:string"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <!-- What the alternatives choose from. -->
+  <xs:complexType name="Limit">
+    <xs:simpleContent>
+      <xs:extension base="xs:decimal"><xs:attribute ref="unit"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="UpToTen">
+    <xs:simpleContent>
+      <xs:restriction base="Limit"><xs:maxInclusive value="10"/></xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Whole">
+    <xs:simpleContent>
+      <xs:restriction base="Limit">
+        <xs:simpleType><xs:restriction base="xs:integer"/></xs:simpleType>
+      </xs:restriction>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="AtLeastOne">
+    <xs:simpleContent>
+      <xs:extension base="Limit"><xs:assert test="$value ge 1"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="Word">
+    <xs:simpleContent>
+      <xs:extension base="xs:token"><xs:attribute name="k" type="xs:token"/></xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+
+  <xs:element name="number" type="Number"/>
+  <xs:element name="even" type="Even"/>
+  <xs:element name="evenNoted" type="EvenNoted"/>
+  <xs:element name="evenKeyed" type="EvenKeyed"/>
+  <xs:element name="notThirteen" type="NotThirteen"/>
+  <xs:element name="oddNoted" type="OddNoted"/>
+  <xs:element name="limit" type="Limit">
+    <xs:alternative test="@unit = 'ten'" type="UpToTen"/>
+    <xs:alternative test="@unit = 'whole'" type="Whole"/>
+    <xs:alternative test="@unit = 'one'" type="AtLeastOne"/>
+    <xs:alternative test="@unit = 'no'" type="xs:error"/>
+  </xs:element>
+  <xs:element name="word" type="Word"/>
+  <xs:element name="doc">
+    <xs:complexType>
+      <xs:choice minOccurs="0" maxOccurs="unbounded">
+        <xs:element ref="number"/><xs:element ref="even"/><xs:element ref="evenNoted"/>
+        <xs:element ref="evenKeyed"/><xs:element ref="notThirteen"/><xs:element ref="oddNoted"/>
+        <xs:element ref="limit"/><xs:element ref="word"/><xs:element ref="read"/>
+      </xs:choice>
+      <xs:attribute ref="unit"/>
+    </xs:complexType>
+  </xs:element>
+  <xs:element name="read">
+    <xs:complexType>
+      <xs:choice minOccurs="0" maxOccurs="unbounded">
+        <xs:element ref="number"/><xs:element ref="word"/>
+      </xs:choice>
+      <xs:attribute name="sum" type="xs:integer"/>
+      <xs:assert test="not(@sum) or sum(number) = @sum"/>
+      <xs:assert test="every $w in word satisfies string-length($w) le 5"/>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>"#;
+    let schema_set = single_schema(XsdVersion::V1_1, XSD);
+
+    let decided_without_assertions = [
+        ("<number>7</number>", ""),
+        ("<number>x</number>", "cvc-datatype-valid"),
+        ("<even>8</even>", ""),
+        ("<even>x</even>", "cvc-datatype-valid"),
+        ("<evenKeyed k='a'>8</evenKeyed>", ""),
+        ("<evenKeyed>8</evenKeyed>", "cvc-complex-type.4"),
+        // The type is the one of the alternative that the attributes choose,
+        // among them an inherited one.
+        ("<limit>10.5</limit>", ""),
+        ("<limit unit='m'>10.5</limit>", ""),
+        ("<limit unit='ten'>10</limit>", ""),
+        ("<limit unit='ten'>10.5</limit>", "cvc-maxInclusive-valid"),
+        ("<limit unit='whole'>10</limit>", ""),
+        ("<limit unit='whole'>10.5</limit>", "cvc-datatype-valid"),
+        ("<limit unit='one'>1</limit>", ""),
+        ("<doc unit='ten'><limit>10</limit></doc>", ""),
+        (
+            "<doc unit='ten'><limit>10.5</limit></doc>",
+            "cvc-maxInclusive-valid",
+        ),
+        ("<doc unit='ten'><limit unit='m'>10.5</limit></doc>", ""),
+        (
+            "<doc unit='whole'><limit>10.5</limit></doc>",
+            "cvc-datatype-valid",
+        ),
+    ];
+    let decided_by_assertions = [
+        ("<even>7</even>", "cvc-assertion"),
+        ("<evenNoted note='n'>8</evenNoted>", ""),
+        ("<evenNoted note='n'>7</evenNoted>", "cvc-assertion"),
+        ("<evenKeyed k='a'>7</evenKeyed>", "cvc-assertion"),
+        ("<notThirteen>12</notThirteen>", ""),
+        ("<notThirteen>13</notThirteen>", "cvc-assertion"),
+        ("<oddNoted>7</oddNoted>", ""),
+        ("<oddNoted>8</oddNoted>", "cvc-assertion"),
+        ("<limit unit='one'>0.5</limit>", "cvc-assertion"),
+        ("<doc unit='one'><limit>0.5</limit></doc>", "cvc-assertion"),
+        // The assertion of the parent reads the value of the leaf.
+        (
+            "<read sum='10'><number>7</number><number> 03 </number></read>",
+            "",
+        ),
+        (
+            "<read sum='11'><number>7</number><number>3</number></read>",
+            "cvc-assertion",
+        ),
+        ("<read><word k='a'>  ab  cd  </word></read>", ""),
+        ("<read><word k='a'>abc  de</word></read>", "cvc-assertion"),
+    ];
+    let with_assertions = ValidationFlags::PROCESS_ASSERTIONS;
+    let label = "with assertions";
+    check_verdicts(
+        label,
+        &schema_set,
+        with_assertions,
+        &decided_without_assertions,
+    );
+    check_verdicts(label, &schema_set, with_assertions, &decided_by_assertions);
+    check_verdicts(
+        "without assertions",
+        &schema_set,
+        ValidationFlags::empty(),
+        &decided_without_assertions,
+    );
+
+    let documents = documents_of_leaves(
+        500,
+        4,
+        |rng| {
+            let sum = 5 * rng.below(6);
+            let start = match rng.below(6) {
+                0 | 1 => "<doc>".to_string(),
+                2 => "<doc unit='ten'>".to_string(),
+                3 => "<doc unit='whole'>".to_string(),
+                4 => "<doc><read>".to_string(),
+                _ => format!("<doc unit='one'><read sum='{sum}'>"),
+            };
+            let end = if start.contains("<read") {
+                "</read></doc>"
+            } else {
+                "</doc>"
+            };
+            (start, end.to_string())
+        },
+        |writer, bad| {
+            let name = writer.rng.pick(&[
+                "number",
+                "number",
+                "number",
+                "word",
+                "word",
+                "even",
+                "evenNoted",
+                "evenKeyed",
+                "notThirteen",
+                "oddNoted",
+                "limit",
+                "limit",
+                "limit",
+            ]);
+            let mut on = String::new();
+            if name == "evenKeyed" || (name != "limit" && writer.rng.chance(15)) {
+                on.push_str(" k='a'");
+            }
+            if name == "limit" && writer.rng.chance(60) {
+                let unit = writer
+                    .rng
+                    .pick(&["ten", "whole", "one", "m", " ten ", "no"]);
+                on.push_str(&format!(" unit='{unit}'"));
+            }
+            if name == "word" {
+                return writer.leaf(name, "token", "", bad, &on);
+            }
+            if writer.rng.chance(20) {
+                return writer.leaf(name, "integer", "", bad, &on);
+            }
+            let value = match name {
+                "limit" => writer.rng.pick(&["1", "10", "10.5", "0.5", "7"]),
+                "even" | "evenNoted" | "evenKeyed" => writer.rng.pick(&["2", "4", "16", "3"]),
+                "oddNoted" => writer.rng.pick(&["1", "3", "5", "4"]),
+                _ => writer.rng.pick(&["5", "10", "15", "13"]),
+            };
+            format!("<{name}{on}>{}</{name}>", writer.text(value))
+        },
+    );
+    // Assertions that are facets of a simple type are evaluated either way.
+    for (label, extra) in [
+        (label, with_assertions),
+        ("without assertions", ValidationFlags::empty()),
+    ] {
+        let tally = compare_all(label, &schema_set, extra, &documents);
+        assert!(tally.valid >= 50, "{label}: {} valid", tally.valid);
+        assert!(
+            tally.with_errors >= 150,
+            "{label}: {} with errors",
+            tally.with_errors
+        );
+        for code in [
+            "cvc-assertion",
+            "cvc-datatype-valid",
+            "cvc-maxInclusive-valid",
+        ] {
+            assert!(
+                tally.constraints.contains(code),
+                "{label}: no {code} among {:?}",
+                tally.constraints
+            );
+        }
+    }
 }

@@ -222,8 +222,9 @@ and uses two steps the runtime has for it:
   form (*Simple Types And Facets*) and builds no value;
 - `validate_text_and_end_element_verdict` takes the text before an end tag and
   the end of the element together. Where that text is the whole content of an
-  element of a simple type, it is checked where the driver has it, in the input
-  itself for a document in memory, and is not copied into the element's state.
+  element of a simple type, or of a complex type with simple content, it is
+  checked where the driver has it, in the input itself for a document in memory,
+  and is not copied into the element's state.
 
 Each of the two gives an item it does not decide to the full step, and every
 error is reported by the full step, so both loops report the same.
@@ -504,6 +505,24 @@ primitive type take the full path, and so do the types whose value the run
 reads itself (`xs:ID`, `xs:IDREF`, `xs:ENTITY`, `xs:QName`, `xs:NOTATION`),
 which have their own primitive or built-in type here.
 
+An element of a complex type with simple content is checked like an element of a
+simple type, under the same conditions, where one such simple type alone decides
+its content. An extension adds attributes and leaves the content as it is, and
+so does a restriction that changes only the attributes; a restriction with a
+`<simpleType>` of its own has that type for its content. These complex types take
+the full path:
+
+- a type that restricts simple content with facets, or derives from one that
+  does. Full validation checks the base type first and then the facets of each
+  step, and reports the first that is violated;
+- a type with an assertion, its own or an inherited one, because the assertion
+  reads the value of the element;
+- a type whose content is one of the simple types that the check does not cover.
+
+The attributes of the element play no part in this. They have been dealt with
+before the text, the missing and the defaulted ones included, and a type
+alternative has by then given the element its type.
+
 ---
 
 ## Prepared Types
@@ -521,6 +540,12 @@ the type (`src/validation/type_plan.rs`, private):
   its range and `totalDigits` as plain numbers. Full validation of an atomic
   type starts from it (`validate_atomic_type_prepared`), and so does the check
   of the lexical form alone.
+- **The simple content of a complex type.** Which `PreparedSimpleType` decides
+  the content of the complex type by the lexical check, or that none does and
+  the full path is taken (`get_simple_content`). The record is a copy of the
+  simple type's own, with the same facets, so nothing is worked out twice and
+  the end of an element finds it in one lookup. It is made when the content of
+  an element of the complex type is first checked.
 - **`PreparedAttrTable`.** The attribute uses a complex type itself declares,
   by name, with a pointer to the table of its base type, which all types
   derived from that base share. A lookup goes level by level, as
@@ -560,16 +585,24 @@ Rules for a change in this area:
 - A summary flag may be set for a type whose walk finds no such use; the walk
   then runs and finds nothing. It is never clear for a type whose walk finds
   one.
+- A complex type has a record for its simple content only if the lexical check
+  of that one simple type gives the verdict, and the error, that
+  `validate_simple_type` gives for the complex type. When in doubt it has none:
+  the full path is always right.
 - A type is added to the lexical check only if nothing in the run reads its
   typed value: the readers are listed at `try_fast_simple_content`, and for an
   attribute at `try_fast_attribute_novalue`.
-- The tests in `type_plan.rs` compare each of the three with its reference: the
+- The tests in `type_plan.rs` compare each of these with its reference: the
   tables and summaries with the walks, over hand-written types and a chain of a
   hundred derivation steps; the lexical check and the prepared full validation
   with validation that prepares nothing, over types of every kind the check
-  covers and made-up values near their boundaries. They also compare the errors
-  of a second run of a validator with those of a first. A type or a facet added
-  to the check is added to these tests.
+  covers, complex types with that content, and made-up values near their
+  boundaries. They also compare the errors of a second run of a validator with
+  those of a first. A type or a facet added to the check is added to these
+  tests.
+- `tests/driver_layers.rs` holds a schema with every way to make simple content.
+  Its documents are driven with and without a handler, and all drives must
+  report the same. A list of leaf elements there states the verdict of each.
 
 ---
 

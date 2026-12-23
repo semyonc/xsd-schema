@@ -5328,8 +5328,8 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// simple content of an element that no field of an active identity
     /// constraint selects, and whose declaration has no `fixed` or `default`
     /// value, is validated in its lexical form when its type is a string,
-    /// boolean, date, decimal or integer type and that form decides. The
-    /// verdict and the errors are those of
+    /// boolean, date, decimal or integer type, or a complex type with such
+    /// content, and that form decides. The verdict and the errors are those of
     /// [`validate_end_element`](Self::validate_end_element).
     pub fn validate_end_element_novalue(&mut self) -> SchemaValidity {
         self.validate_end_element_verdict().0
@@ -5364,9 +5364,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     /// with the same errors, warnings and verdict. For the streaming driver's
     /// layer 1, at `<e>text</e>`.
     ///
-    /// Where `text` is the whole content of an element of a simple type and
-    /// its lexical form shows it valid, the element is ended without the
-    /// text being copied into the run
+    /// Where `text` is the whole content of an element of a simple type, or
+    /// of a complex type with simple content, and its lexical form shows it
+    /// valid, the element is ended without the text being copied into the run
     /// ([`try_fast_text_and_end_element_verdict`](Self::try_fast_text_and_end_element_verdict)).
     pub(crate) fn validate_text_and_end_element_verdict(
         &mut self,
@@ -5385,16 +5385,24 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     }
 
     /// Ends the open element if `text`, its whole content, is valid for its
-    /// simple type by the lexical form alone
+    /// type by the lexical form alone
     /// ([`PreparedSimpleType::validate_lexical_only`](super::type_plan::PreparedSimpleType::validate_lexical_only)).
     /// Returns `None`, with nothing changed, for the caller to take the two
     /// steps in full.
     ///
     /// It is taken only where the end of the element has nothing else to do
     /// with the text:
-    ///  - the element's type is a simple type, it is not nilled, and no
-    ///    character data came before `text` (a comment or a CDATA section
-    ///    splits a run);
+    ///  - the element's type is a simple type, or a complex type whose
+    ///    content the lexical check of one simple type decides
+    ///    ([`PreparedTypeCache::get_simple_content`](super::type_plan::PreparedTypeCache::get_simple_content)):
+    ///    no facets of a restriction of simple content, no assertion of the
+    ///    type or of a type it derives from;
+    ///  - the end of its attributes was signalled (text is not allowed
+    ///    before it): the missing and the defaulted attributes are dealt
+    ///    with, and a type alternative has given the element the type read
+    ///    here;
+    ///  - it is not nilled, and no character data came before `text` (a
+    ///    comment or a CDATA section splits a run);
     ///  - the declaration has no `fixed` value (compared by value). A
     ///    `default` does not matter here: `text` is not empty, so the element
     ///    does not take it;
@@ -5403,12 +5411,13 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
     ///    key sequence is compared by value).
     ///
     /// The steps of [`finish_top_element`](Self::finish_top_element) that are
-    /// left out do nothing for such an element: a simple type has no content
+    /// left out do nothing for such an element: simple content has no content
     /// model to complete, no assertion is evaluated at this end tag (none is
     /// buffered), and the ID / IDREF bookkeeping reads a typed value of a
-    /// kind that a type the lexical check accepts never has. The identity
-    /// constraints, the root's ID / IDREF verdict and the element's
-    /// assessment are finished as in the full step.
+    /// kind that a type the lexical check accepts never has (the element's
+    /// attributes were entered as they came). The identity constraints, the
+    /// root's ID / IDREF verdict and the element's assessment, which its
+    /// attributes take part in, are finished as in the full step.
     #[inline]
     fn try_fast_text_and_end_element_verdict(
         &mut self,
@@ -5424,7 +5433,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         if self.is_buffering_assertions() || self.fragment_builder.is_some() {
             return None;
         }
-        let sk = {
+        let schema_type = {
             let ev_state = self.validation_stack.last()?;
             let content_state = self.content_stack.last()?;
             if ev_state.content_type != Some(ContentType::TextOnly)
@@ -5445,10 +5454,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             {
                 return None;
             }
-            match ev_state.schema_type {
-                Some(TypeKey::Simple(sk)) => sk,
-                _ => return None,
-            }
+            ev_state.schema_type?
         };
 
         if !self.active_constraints.is_empty()
@@ -5460,7 +5466,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
             return None;
         }
 
-        let prep = self.type_cache.get_simple(sk, self.schema_set)?;
+        let prep = self
+            .type_cache
+            .get_text_type(schema_type, self.schema_set)?;
         if !matches!(prep.validate_lexical_only(text), Some(Ok(()))) {
             return None;
         }
@@ -5610,6 +5618,9 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         // idrefs indexes of an assertion's fragment
         // (`end_element_validated`); that fragment takes the element's
         // normalized text from the type's whiteSpace, not from the value.
+        // That holds for the simple content of a complex type as for a
+        // simple type. A complex type with an assertion of its own, which
+        // reads the value, is not checked here (`get_simple_content`).
         if keep_normalized && !self.psvi_retention_disabled() {
             return false;
         }
@@ -5628,10 +5639,7 @@ impl<'a, S: ValidationSink> ValidationRuntime<'a, S> {
         if has_fixed_or_default {
             return false;
         }
-        let TypeKey::Simple(sk) = schema_type else {
-            return false;
-        };
-        let Some(prep) = self.type_cache.get_simple(sk, self.schema_set) else {
+        let Some(prep) = self.type_cache.get_text_type(schema_type, self.schema_set) else {
             return false;
         };
         match prep.validate_lexical_only(&ev_state.text_content) {
