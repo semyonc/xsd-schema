@@ -189,6 +189,15 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   that the `xsd11` feature takes (0.4.0 of this crate takes 0.4.0 of it or
   later). It gives the answers 0.4.0 of it gives, on the same Rust and with
   the same dependencies; what it changes is under *Performance*.
+- `rust_decimal` is built without its default features, with `std` alone.
+  The default features turn on `serde`, which this crate does not use, so
+  `serde` and `serde_core` were among the dependencies of every project that
+  depends on this crate; in no feature set are they now
+  ([#43](https://github.com/semyonc/xsd-schema/issues/43)). Nothing in this
+  crate's API changes, and the resolved version of `rust_decimal` does not.
+  A project that serializes a `Decimal` it got from this crate through serde
+  and does not name `rust_decimal` among its own dependencies has to name it
+  there (the default features of `rust_decimal` include `serde`).
 
 ### Fixed
 

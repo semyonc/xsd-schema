@@ -39,7 +39,9 @@ thiserror = "1.0"            # Error derive macros
 regex = "1.10"               # Pattern facet validation
 
 # Precision decimals (for Phase 2 - type system)
-rust_decimal = "1.33"        # xs:decimal precision
+# Without its default features: they turn on `serde`, which this crate does
+# not use and which would otherwise be in every dependent's graph.
+rust_decimal = { version = "1.33", default-features = false, features = ["std"] }  # xs:decimal precision
 
 # XSD atomic value parsing/formatting
 num-bigint = "0.4"           # Unbounded integers for xs:integer
