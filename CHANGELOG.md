@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
 This release fixes the validator where 0.4.0 refused what the specifications
 allow or accepted what they refuse (*Fixed*), makes validation and XPath
 operations faster without changing any result (*Performance*; the one
@@ -140,6 +142,27 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   attributes of a document into a builder executes 2,233 instructions per
   element through the id entries and 3,823 through the text entries (medians
   of five runs).
+- XPath (`xsd11`): `XPathContext::with_early_exit(self, on: bool) -> Self` and
+  `XPathContext::early_exit(&self) -> bool`, a switch of the static context,
+  off by default, that lets an evaluation stop reading the nodes of a path
+  once its result is decided, though a node it did not read could have raised
+  an error. With it on, `fn:exists`, `fn:empty`, `fn:boolean` and `fn:not` of
+  a path whose last step has a predicate may stop at the first node that
+  passes it, and a step `[p][n]` may stop at the `n`th node of its run that
+  passes `p` (XPath 2.0 §2.3.4). Only errors are skipped: an evaluation that
+  raises no error with the switch off gives the same value, warnings and calls
+  of a host's functions and collations with it on. One that raises an error
+  with the switch off does one of three things with it on: it raises the same
+  error; it returns the value it gives when the nodes it did not read raise
+  none; or it raises another error, one that a later part of the expression
+  raises (XPath 2.0 §2.3.1 leaves open which error is reported). The
+  evaluation stops only at a predicate that holds no arithmetic and calls no
+  function but a few built-ins that neither warn nor call a host; the stop
+  needs the built-in function evaluator, the codepoint collation as the
+  default collation and plain XPath 2.0 (not XPath 1.0 compatibility mode),
+  and an expression compiled and evaluated with the switch on. It can change
+  the outcome of an XSD 1.1 assertion or type alternative whose test raises
+  (Structures §3.13.4.1), so the schema validator never turns it on.
 
 ### Changed
 
@@ -449,6 +472,12 @@ name as 0.4.0, and the XPath 2.0 tests of XQTS 8,047 of 8,047; the GAEB DA XML
   roxmltree document has no id index: each token of `fn:id` scans the
   document. Only `xml:id` makes an element answer, since the navigator reads
   no DTD attribute type and no schema type.
+- XPath (`xsd11`): a predicate that raised an error left the focus of the
+  `DynamicContext` on the node it was testing: the error was returned before
+  the caller's context item, position and size were put back. An evaluation
+  that went on with the same dynamic context (`xpath::eval_node` called again
+  after the error) started from that node and could give a value instead of
+  the error. The focus is now restored before the error is returned.
 - The test `tests/plan_differential.rs` (feature `plan-build`), which is in
   the published package, did not compile with Rust 1.88, the crate's
   `rust-version` (8 errors, E0277 and E0308): in four calls the element type
@@ -806,6 +835,77 @@ both, and the XPath 2.0 tests of XQTS pass 8,047 of 8,047 as before.
   5,661 instead of 5,979; `@sku` 2,769 instructions and one allocation
   instead of 3,375 and two, `self::item` 2,207 and one instead of 2,816 and
   two, and `../@id` 4,445 and two instead of 5,195 and three.
+- XPath: compiling an expression decides, once, what its evaluation can skip,
+  and every evaluation follows that. A path that starts with `//` and then
+  names elements or `node()`, with no predicate (`//item`, `//*`, `//a:*`,
+  `//node()`, and paths that go on from there, as `//item/..` or
+  `//item/@sku`), runs as one `descendant::` step from the document node
+  instead of visiting every node for its children and sorting what that gives.
+  Parentheses around one expression, and a step that is only `.` or a literal,
+  are no longer evaluated as a layer of their own. A predicate on either step
+  (`//item[1]`, which takes the first item of each parent), a predicate on a
+  step that follows them (`//item/x[1]`, `//*/*[@a]`), and `//` anywhere but
+  at the start of a path keep their evaluation, and an `AstArena` built or
+  changed by hand is evaluated as before. Compiling costs about 3 % more
+  instructions, and a compiled `XPathExpr` holds 32 bytes more, and 8 bytes
+  more per node of its tree. The figures of this entry and of the four after
+  it compare the code without and with the entry's own change, in instructions
+  per evaluation over a `BufferDocument` of 10,000 orders and 29,975 items
+  (medians of three runs); in all five, values, their order, node identity,
+  types, errors, warnings and the calls a host's function evaluator, collation
+  resolver and collations receive are the same, in XPath 2.0 and XPath 1.0
+  modes. `count(//*)` takes 31 million instructions instead of 111 million
+  (1.7 ms instead of 6.4 ms, and over roxmltree 1.5 ms instead of 9.7 ms),
+  `count(//node())` 38 million instead of 193 million, `count(//item)` 31
+  million instead of 93 million, `count(//item/..)` 51 million instead of 100
+  million, and `.` alone 639 instead of 777.
+- XPath: `count`, `exists` and `empty` of a path whose last step is an axis
+  step without a predicate, in document order without duplicates, take their
+  answer from that step as the axis gives it: no vector is built, and `exists`
+  and `empty` stop at the first node. This applies with the built-in function
+  evaluator in plain XPath 2.0; a host's `FunctionEvaluator` and XPath 1.0
+  (compatibility mode or the 1.0 language) get the finished argument as
+  before. Every axis step is drained by one loop, a step that gives one node
+  passes it on without a vector of one item, and a `node()` step no longer
+  runs a type test on each node. `count(//node())` takes 19 million
+  instructions instead of 38 million, `count(//*)` 28 million instead of 31
+  million, `count(item)` per order 3,400 instead of 5,000, and
+  `exists(//item)` 0.45 million instead of 31 million; `count(//node())`,
+  `count(//*)` and `count(item)` allocate nothing. `@sku` per item takes 2,279
+  instructions instead of 2,766 and `../@id` 3,501 instead of 4,458.
+- XPath: a general comparison of an attribute named exactly with a string or
+  numeric literal, such as `@sku = 'P0001'` or `@qty > 0`, evaluated from a
+  context node outside XPath 1.0 compatibility mode and under the codepoint
+  default collation, finds the attribute directly and no longer goes through
+  the comparison cache (under another default collation it is made as before,
+  with the same calls to the host's collation). An attribute without a type
+  annotation is compared as text with a string literal (`=` and `!=`) and as
+  an `xs:double` with an integer or double literal; any other case is compared
+  by the general comparison's own rules, and a decimal literal that does not
+  fit `xs:decimal`, and so raises, leaves the comparison as it was.
+  `attribute::name` (`@name`) from one node walks that node's attributes
+  instead of running the attribute axis, and gives every attribute of the name
+  as the axis does. Per item, `@sku = 'P0001'` takes 1,452 instructions
+  instead of 5,122 and allocates nothing (4 allocations before), `@qty > 0`
+  1,719 instead of 4,262 and `@sku` 1,525 instead of 2,179; `count(//item[@sku
+  = 'P0001'])` takes 104 million instead of 264 million.
+- XPath: a path step with one predicate that reads neither `fn:position()` nor
+  `fn:last()`, calls no function that is not a built-in, and holds no
+  predicate of its own evaluates it on each node as the axis gives it and
+  keeps the nodes that pass, instead of collecting the step's nodes first; a
+  second predicate that selects by position (`[n]`, `[last()]`, `[position() =
+  n]`) keeps the node of each run it selects. `fn:count`, `fn:exists` and
+  `fn:empty` of a path whose last step is such a step count or test the nodes
+  that pass without collecting them. Every node's predicate is still
+  evaluated, in the order it was; with a host's function evaluator, a
+  predicate that calls a function is evaluated as before. `item[@qty > 10]`
+  per order takes 5,937 instructions instead of 10,271, `exists(item[@qty >
+  15])` 5,438 instead of 11,005 (4,499 with `XPathContext::with_early_exit`,
+  see *Added*), and `count(//item[@qty > 10])` 89.7 million instead of 123.7
+  million.
+- XPath: `fn:boolean` and `fn:not` of a path whose last step needs no sort
+  test it as `fn:exists` and `fn:empty` do, stopping at its first node when
+  its last step has no predicate.
 
 ## [0.4.0] - 2026-12-05
 
@@ -5190,7 +5290,8 @@ Performance-focused release. No breaking changes to the public API.
 Initial release: XML Schema (XSD 1.0/1.1) validator with PSVI and a built-in
 XPath 2.0 engine.
 
-[Unreleased]: https://github.com/semyonc/xsd-schema/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/semyonc/xsd-schema/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/semyonc/xsd-schema/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/semyonc/xsd-schema/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/semyonc/xsd-schema/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/semyonc/xsd-schema/compare/v0.3.0...v0.3.1
